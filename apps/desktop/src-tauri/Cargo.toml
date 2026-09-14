@@ -18,5 +18,15 @@ tauri-build = { version = "2", features = [] }
 engine = { path = "../../../crates/engine" }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
+# KTD8: native drag-out. The plugin registers the JS `startDrag` API; the
+# `drag` crate is the same engine the plugin wraps, called directly from
+# `drag.rs` so the Windows watchdog can observe the drag lifecycle.
+tauri-plugin-drag = "2"
+drag = "2"
+base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+# Same major as the `drag` crate pins, so only one `windows` build is linked.
+windows = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse"] }
