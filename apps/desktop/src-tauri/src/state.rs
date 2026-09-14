@@ -1,0 +1,218 @@
+//! Engine handles held in Tauri managed state. The app never touches SQLite
+//! directly: every command goes through the [`engine::Library`], the
+//! pipeline handle, the watcher, or the player (KTD11).
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use engine::db::{Library, RootId, RootState};
+use engine::scan::{ScanEvent, Watcher};
+use engine::{Pipeline, PipelineHandle, Progress};
+use serde::Serialize;
+use tauri::ipc::Channel;
+
+/// How often batched scan events are flushed to subscribers.
+const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
+pub struct AppState {
+    pub library: Arc<Library>,
+    /// Kept so it can be stopped on exit; the handle is what commands use.
+    pub pipeline: Mutex<Option<Pipeline>>,
+    pub handle: PipelineHandle,
+    pub watcher: Watcher,
+    pub player: engine::player::Player,
+    /// Live progress subscribers (one per mounted frontend listener).
+    subscribers: Mutex<Vec<Channel<ProgressEvent>>>,
+}
+
+/// One event on the progress channel: either a pipeline progress snapshot or
+/// a batch of scanner events.
+#[derive(Serialize, Clone, Debug)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ProgressEvent {
+    Progress { roots: Vec<RootProgressDto> },
+    Scan { events: Vec<ScanEventDto> },
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RootProgressDto {
+    pub root: i64,
+    pub waiting: u64,
+    pub done: u64,
+    pub failed: u64,
+}
+
+/// Scanner events as the frontend sees them. Per-file `Observed` and
+/// `Missing` events are collapsed into one `Changed` per flush so a 5,000
+/// file scan does not send 5,000 IPC messages.
+#[derive(Serialize, Clone, Debug)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ScanEventDto {
+    #[serde(rename_all = "camelCase")]
+    RootReconciled {
+        root: i64,
+        state: String,
+        seen: usize,
+        added: usize,
+        changed: usize,
+        moved: usize,
+        missing: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    RootState { root: i64, state: String },
+    #[serde(rename_all = "camelCase")]
+    Changed { roots: Vec<i64>, files: usize },
+    #[serde(rename_all = "camelCase")]
+    Error { root: Option<i64>, message: String },
+}
+
+pub fn root_state_str(state: RootState) -> String {
+    state.as_str().to_string()
+}
+
+pub fn progress_dto(p: &[engine::progress::RootProgress]) -> Vec<RootProgressDto> {
+    p.iter()
+        .map(|r| RootProgressDto {
+            root: r.root.0,
+            waiting: r.waiting,
+            done: r.done,
+            failed: r.failed,
+        })
+        .collect()
+}
+
+impl AppState {
+    pub fn new(
+        library: Arc<Library>,
+        pipeline: Pipeline,
+        watcher: Watcher,
+        player: engine::player::Player,
+    ) -> Self {
+        Self {
+            library,
+            handle: pipeline.handle(),
+            pipeline: Mutex::new(Some(pipeline)),
+            watcher,
+            player,
+            subscribers: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Registers a frontend channel and immediately sends it the current
+    /// progress snapshot so a late subscriber is never blank.
+    pub fn subscribe(&self, channel: Channel<ProgressEvent>) {
+        if let Ok(p) = self.library.analysis_progress() {
+            let _ = channel.send(ProgressEvent::Progress {
+                roots: progress_dto(&p),
+            });
+        }
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(channel);
+    }
+
+    fn broadcast(&self, event: ProgressEvent) {
+        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|c| c.send(event.clone()).is_ok());
+    }
+
+    /// Stops the pipeline (joining its threads) on exit.
+    pub fn shutdown(&self) {
+        if let Some(p) = self
+            .pipeline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            p.stop();
+        }
+    }
+}
+
+/// Forwards pipeline progress and batched scanner events to every
+/// subscriber. Ends when both senders are gone.
+pub fn spawn_forwarder(
+    state: Arc<AppState>,
+    progress: Receiver<Progress>,
+    scan: Receiver<ScanEvent>,
+) {
+    thread::Builder::new()
+        .name("app-progress-forwarder".into())
+        .spawn(move || {
+            let mut pending: Vec<ScanEventDto> = Vec::new();
+            let mut changed_roots: Vec<RootId> = Vec::new();
+            let mut changed_files = 0usize;
+            let mut last_flush = Instant::now();
+            let mut scan_open = true;
+            let mut progress_open = true;
+            while scan_open || progress_open {
+                if progress_open {
+                    match progress.recv_timeout(Duration::from_millis(50)) {
+                        Ok(p) => state.broadcast(ProgressEvent::Progress {
+                            roots: progress_dto(&p.roots),
+                        }),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => progress_open = false,
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                while scan_open {
+                    match scan.try_recv() {
+                        Ok(ev) => match ev {
+                            ScanEvent::RootReconciled { root, report } => {
+                                pending.push(ScanEventDto::RootReconciled {
+                                    root: root.0,
+                                    state: root_state_str(report.state),
+                                    seen: report.seen,
+                                    added: report.added,
+                                    changed: report.changed,
+                                    moved: report.moved,
+                                    missing: report.missing,
+                                })
+                            }
+                            ScanEvent::RootState { root, state } => {
+                                pending.push(ScanEventDto::RootState {
+                                    root: root.0,
+                                    state: root_state_str(state),
+                                })
+                            }
+                            ScanEvent::Observed { root, .. } | ScanEvent::Missing { root, .. } => {
+                                if !changed_roots.contains(&root) {
+                                    changed_roots.push(root);
+                                }
+                                changed_files += 1;
+                            }
+                            ScanEvent::Error { root, message } => {
+                                pending.push(ScanEventDto::Error {
+                                    root: root.map(|r| r.0),
+                                    message,
+                                })
+                            }
+                        },
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => scan_open = false,
+                    }
+                }
+                if last_flush.elapsed() >= FLUSH_INTERVAL
+                    && (!pending.is_empty() || !changed_roots.is_empty())
+                {
+                    if !changed_roots.is_empty() {
+                        pending.push(ScanEventDto::Changed {
+                            roots: changed_roots.drain(..).map(|r| r.0).collect(),
+                            files: std::mem::take(&mut changed_files),
+                        });
+                    }
+                    state.broadcast(ProgressEvent::Scan {
+                        events: std::mem::take(&mut pending),
+                    });
+                    last_flush = Instant::now();
+                }
+            }
+        })
+        .expect("spawn app-progress-forwarder");
+}

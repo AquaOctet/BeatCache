@@ -1,0 +1,705 @@
+//! Tauri commands: one thin wrapper per engine call. Every command is async
+//! and runs the (synchronous) engine call on the blocking pool so the
+//! webview never waits on analysis or disk (R11, AE2). Ids cross the bridge
+//! as plain `i64`; analysis states are collapsed to the four the producer
+//! sees (waiting, analyzed, failed, missing; R22).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use engine::analyze::category::{self, CONFIDENCE_FLOOR};
+use engine::analyze::taxonomy::Category;
+use engine::db::{AnalysisState, Library, RootId, Sample, SampleId};
+use engine::search::{Filter, Scope, Sort, SortKey};
+use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
+use tauri::State;
+
+use crate::state::{root_state_str, AppState, ProgressEvent};
+
+type AppStateRef<'a> = State<'a, Arc<AppState>>;
+
+/// Runs `f` on the blocking pool with a clone of the app state.
+async fn blocking<T, F>(state: &AppStateRef<'_>, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> Result<T, String> + Send + 'static,
+{
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || f(&st))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+// ---- DTOs -----------------------------------------------------------------
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RootDto {
+    pub id: i64,
+    pub path: String,
+    pub state: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderNodeDto {
+    pub name: String,
+    pub path: String,
+    pub sample_count: usize,
+    pub waiting: usize,
+    pub analyzed: usize,
+    pub failed: usize,
+    pub missing: usize,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SampleRowDto {
+    pub sample_id: i64,
+    pub root_id: i64,
+    pub rel_path: String,
+    pub name: String,
+    /// "waiting" | "analyzed" | "failed" | "missing".
+    pub state: String,
+    /// Effective category; `None` while unanalyzed or when the prediction is
+    /// uncertain (the frontend tells those apart by `state`).
+    pub category: Option<String>,
+    pub duration: Option<f64>,
+    pub bpm: Option<f64>,
+    pub key: Option<String>,
+    pub loudness_lufs: Option<f64>,
+    pub brightness: Option<f64>,
+    pub is_loop: Option<bool>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PageDto {
+    pub rows: Vec<SampleRowDto>,
+    pub total: usize,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeSummaryDto {
+    pub total: usize,
+    pub analyzed: usize,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarRowDto {
+    pub row: SampleRowDto,
+    pub distance: f32,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarDto {
+    pub neighbors: Vec<SimilarRowDto>,
+    pub excluded_without_vector: usize,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SampleDetailDto {
+    pub sample_id: i64,
+    pub state: String,
+    pub has_vector: bool,
+    pub failure_reason: Option<String>,
+    pub predicted_category: Option<String>,
+    pub category_confidence: Option<f64>,
+    pub corrected_category: Option<String>,
+    pub uncertain: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedSampleDto {
+    pub sample_id: i64,
+    pub root_id: Option<i64>,
+    pub rel_path: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryDto {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerStateDto {
+    pub playing: Option<String>,
+}
+
+/// `root == None` means the whole library; `folder == None` the whole root.
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeDto {
+    pub root: Option<i64>,
+    pub folder: Option<String>,
+}
+
+impl ScopeDto {
+    fn to_scope(&self) -> Scope {
+        match self.root {
+            None => Scope::Library,
+            Some(r) => match self.folder.as_deref() {
+                Some(f) if !f.is_empty() => Scope::folder(RootId(r), f),
+                _ => Scope::root(RootId(r)),
+            },
+        }
+    }
+}
+
+/// Mirrors [`engine::search::Filter`]; `show_missing` expands to every
+/// analysis state (missing samples are hidden by default, AE8).
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterDto {
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub is_loop: Option<bool>,
+    #[serde(default)]
+    pub bpm: Option<(f64, f64)>,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub duration: Option<(f64, f64)>,
+    #[serde(default)]
+    pub loudness: Option<(f64, f64)>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub show_missing: bool,
+}
+
+impl FilterDto {
+    fn to_filter(&self) -> Filter {
+        Filter {
+            categories: self.categories.clone(),
+            is_loop: self.is_loop,
+            bpm: self.bpm,
+            keys: self.keys.clone(),
+            duration: self.duration,
+            loudness: self.loudness,
+            analysis_states: if self.show_missing {
+                vec![
+                    AnalysisState::Listed,
+                    AnalysisState::Described,
+                    AnalysisState::Embedded,
+                    AnalysisState::Categorized,
+                    AnalysisState::Failed,
+                    AnalysisState::Missing,
+                ]
+            } else {
+                Vec::new()
+            },
+            text: self.text.clone().filter(|t| !t.trim().is_empty()),
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SortDto {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub descending: bool,
+}
+
+impl SortDto {
+    fn to_sort(&self) -> Sort {
+        let key = match self.key.as_str() {
+            "name" => SortKey::Name,
+            "duration" => SortKey::Duration,
+            "bpm" => SortKey::Bpm,
+            "loudness" => SortKey::Loudness,
+            "category" => SortKey::Category,
+            "state" => SortKey::AnalysisState,
+            _ => SortKey::Path,
+        };
+        Sort::new(key, self.descending)
+    }
+}
+
+/// The producer-facing state (R22): waiting covers Listed, Described, and
+/// Embedded.
+pub fn ui_state(s: AnalysisState) -> &'static str {
+    match s {
+        AnalysisState::Listed | AnalysisState::Described | AnalysisState::Embedded => "waiting",
+        AnalysisState::Categorized => "analyzed",
+        AnalysisState::Failed => "failed",
+        AnalysisState::Missing => "missing",
+    }
+}
+
+fn file_name(rel_path: &str) -> String {
+    rel_path.rsplit('/').next().unwrap_or(rel_path).to_string()
+}
+
+fn row_dto(r: engine::search::SampleRow) -> SampleRowDto {
+    SampleRowDto {
+        sample_id: r.sample_id.0,
+        root_id: r.root_id.0,
+        name: file_name(&r.rel_path),
+        rel_path: r.rel_path,
+        state: ui_state(r.analysis_state).to_string(),
+        category: r.category,
+        duration: r.duration,
+        bpm: r.bpm,
+        key: r.key,
+        loudness_lufs: r.loudness_lufs,
+        brightness: r.brightness,
+        is_loop: r.is_loop,
+    }
+}
+
+/// Builds a listing row from a sample and its first present path.
+fn row_for_sample(lib: &Library, s: &Sample) -> Result<Option<SampleRowDto>, String> {
+    let paths = lib.paths_for_sample(s.id).map_err(err)?;
+    let Some(p) = paths.iter().find(|p| p.present).or(paths.first()) else {
+        return Ok(None);
+    };
+    Ok(Some(SampleRowDto {
+        sample_id: s.id.0,
+        root_id: p.root_id.0,
+        name: file_name(&p.rel_path),
+        rel_path: p.rel_path.clone(),
+        state: ui_state(s.analysis_state).to_string(),
+        category: category::effective_category(s).map(|c| c.as_str().to_string()),
+        duration: s.duration,
+        bpm: s.descriptors.bpm,
+        key: s.descriptors.key.clone(),
+        loudness_lufs: s.descriptors.loudness_lufs,
+        brightness: s.descriptors.brightness,
+        is_loop: s.descriptors.is_loop,
+    }))
+}
+
+/// Absolute path of a sample's first present path.
+fn sample_path(lib: &Library, id: SampleId) -> Result<PathBuf, String> {
+    let paths = lib.paths_for_sample(id).map_err(err)?;
+    let p = paths
+        .iter()
+        .find(|p| p.present)
+        .ok_or_else(|| format!("sample {} has no present path", id.0))?;
+    lib.full_path(p.root_id, &p.rel_path).map_err(err)
+}
+
+fn root_dto(r: engine::db::Root) -> RootDto {
+    RootDto {
+        id: r.id.0,
+        path: r.path.to_string_lossy().into_owned(),
+        state: root_state_str(r.state),
+    }
+}
+
+// ---- roots ----------------------------------------------------------------
+
+/// Registers a root and reconciles it on a background thread; the tree
+/// fills in through scan events while the walk runs (F1).
+#[tauri::command]
+pub async fn add_root(state: AppStateRef<'_>, path: String) -> Result<RootDto, String> {
+    let st = Arc::clone(state.inner());
+    blocking(&state, move |s| {
+        let id = s.library.add_root(&PathBuf::from(path)).map_err(err)?;
+        let root = s
+            .library
+            .get_root(id)
+            .map_err(err)?
+            .ok_or_else(|| "root vanished after add".to_string())?;
+        spawn_reconcile(st, id);
+        Ok(root_dto(root))
+    })
+    .await
+}
+
+fn spawn_reconcile(st: Arc<AppState>, id: RootId) {
+    std::thread::Builder::new()
+        .name(format!("app-reconcile-{}", id.0))
+        .spawn(move || {
+            if let Err(e) = st.watcher.reconcile_now(id) {
+                eprintln!("[app] reconcile of root {} failed: {e}", id.0);
+            }
+            if let Err(e) = st.handle.enqueue_pending() {
+                eprintln!("[app] enqueue after reconcile failed: {e}");
+            }
+        })
+        .expect("spawn reconcile thread");
+}
+
+#[tauri::command]
+pub async fn remove_root(state: AppStateRef<'_>, root: i64) -> Result<(), String> {
+    blocking(&state, move |s| {
+        let _ = s.watcher.unwatch(RootId(root));
+        s.library.remove_root(RootId(root)).map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_roots(state: AppStateRef<'_>) -> Result<Vec<RootDto>, String> {
+    blocking(&state, |s| {
+        Ok(s.library
+            .list_roots()
+            .map_err(err)?
+            .into_iter()
+            .map(root_dto)
+            .collect())
+    })
+    .await
+}
+
+/// Manual rescan (R21): a full reconcile of one root, which also brings an
+/// offline root back and starts watching it (AE9).
+#[tauri::command]
+pub async fn rescan_root(state: AppStateRef<'_>, root: i64) -> Result<(), String> {
+    spawn_reconcile(Arc::clone(state.inner()), RootId(root));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rescan_all(state: AppStateRef<'_>) -> Result<(), String> {
+    blocking(&state, |s| s.watcher.rescan_all().map_err(err)).await
+}
+
+// ---- browsing --------------------------------------------------------------
+
+#[tauri::command]
+pub async fn folder_tree(
+    state: AppStateRef<'_>,
+    root: i64,
+    prefix: Option<String>,
+) -> Result<Vec<FolderNodeDto>, String> {
+    blocking(&state, move |s| {
+        let nodes = s
+            .library
+            .folder_tree(RootId(root), prefix.as_deref().filter(|p| !p.is_empty()))
+            .map_err(err)?;
+        Ok(nodes
+            .into_iter()
+            .map(|n| FolderNodeDto {
+                waiting: n.state_count(AnalysisState::Listed)
+                    + n.state_count(AnalysisState::Described)
+                    + n.state_count(AnalysisState::Embedded),
+                analyzed: n.state_count(AnalysisState::Categorized),
+                failed: n.state_count(AnalysisState::Failed),
+                missing: n.state_count(AnalysisState::Missing),
+                name: n.name,
+                path: n.path,
+                sample_count: n.sample_count,
+            })
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn search(
+    state: AppStateRef<'_>,
+    scope: ScopeDto,
+    filter: FilterDto,
+    sort: SortDto,
+    offset: usize,
+    limit: usize,
+) -> Result<PageDto, String> {
+    blocking(&state, move |s| {
+        let page = s
+            .library
+            .search(
+                &scope.to_scope(),
+                &filter.to_filter(),
+                sort.to_sort(),
+                offset,
+                limit,
+            )
+            .map_err(err)?;
+        Ok(PageDto {
+            rows: page.rows.into_iter().map(row_dto).collect(),
+            total: page.total,
+        })
+    })
+    .await
+}
+
+/// "N of M analyzed in this scope" (missing samples excluded).
+#[tauri::command]
+pub async fn scope_summary(
+    state: AppStateRef<'_>,
+    scope: ScopeDto,
+) -> Result<ScopeSummaryDto, String> {
+    blocking(&state, move |s| {
+        let scope = scope.to_scope();
+        let total = s
+            .library
+            .search(&scope, &Filter::default(), Sort::default(), 0, 0)
+            .map_err(err)?
+            .total;
+        let analyzed = s
+            .library
+            .search(
+                &scope,
+                &Filter {
+                    analysis_states: vec![AnalysisState::Categorized],
+                    ..Default::default()
+                },
+                Sort::default(),
+                0,
+                0,
+            )
+            .map_err(err)?
+            .total;
+        Ok(ScopeSummaryDto { total, analyzed })
+    })
+    .await
+}
+
+/// Similar sounds (R14). `None` when the reference has no vector yet (AE10).
+#[tauri::command]
+pub async fn similar(
+    state: AppStateRef<'_>,
+    reference: i64,
+    scope: ScopeDto,
+    k: usize,
+) -> Result<Option<SimilarDto>, String> {
+    blocking(&state, move |s| {
+        let Some(res) = s
+            .library
+            .similar(SampleId(reference), &scope.to_scope(), k)
+            .map_err(err)?
+        else {
+            return Ok(None);
+        };
+        let mut neighbors = Vec::with_capacity(res.neighbors.len());
+        for hit in res.neighbors {
+            let Some(sample) = s.library.get_sample(hit.sample_id).map_err(err)? else {
+                continue;
+            };
+            if let Some(row) = row_for_sample(&s.library, &sample)? {
+                neighbors.push(SimilarRowDto {
+                    row,
+                    distance: hit.distance,
+                });
+            }
+        }
+        Ok(Some(SimilarDto {
+            neighbors,
+            excluded_without_vector: res.excluded_without_vector,
+        }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sample_detail(
+    state: AppStateRef<'_>,
+    sample: i64,
+) -> Result<Option<SampleDetailDto>, String> {
+    blocking(&state, move |s| {
+        let id = SampleId(sample);
+        let Some(smp) = s.library.get_sample(id).map_err(err)? else {
+            return Ok(None);
+        };
+        let has_vector = s.library.get_vector(id).map_err(err)?.is_some();
+        let uncertain = smp.analysis_state == AnalysisState::Categorized
+            && smp.corrected_category.is_none()
+            && !smp
+                .category_confidence
+                .is_some_and(|c| c >= f64::from(CONFIDENCE_FLOOR));
+        Ok(Some(SampleDetailDto {
+            sample_id: sample,
+            state: ui_state(smp.analysis_state).to_string(),
+            has_vector,
+            failure_reason: smp.failure_reason.clone(),
+            predicted_category: smp.category.clone(),
+            category_confidence: smp.category_confidence,
+            corrected_category: smp.corrected_category.clone(),
+            uncertain,
+        }))
+    })
+    .await
+}
+
+/// Failed samples with their reasons, newest ids first, capped at `limit`.
+#[tauri::command]
+pub async fn failed_samples(
+    state: AppStateRef<'_>,
+    limit: usize,
+) -> Result<Vec<FailedSampleDto>, String> {
+    blocking(&state, move |s| {
+        let mut failed = s
+            .library
+            .samples_in_states(&[AnalysisState::Failed])
+            .map_err(err)?;
+        failed.sort_by_key(|x| std::cmp::Reverse(x.id.0));
+        let mut out = Vec::new();
+        for smp in failed.into_iter().take(limit) {
+            let paths = s.library.paths_for_sample(smp.id).map_err(err)?;
+            let p = paths.iter().find(|p| p.present).or(paths.first());
+            out.push(FailedSampleDto {
+                sample_id: smp.id.0,
+                root_id: p.map(|p| p.root_id.0),
+                rel_path: p.map(|p| p.rel_path.clone()),
+                reason: smp.failure_reason.unwrap_or_else(|| "unknown".into()),
+            });
+        }
+        Ok(out)
+    })
+    .await
+}
+
+// ---- preview ---------------------------------------------------------------
+
+#[tauri::command]
+pub async fn play(state: AppStateRef<'_>, sample: i64) -> Result<(), String> {
+    blocking(&state, move |s| {
+        let path = sample_path(&s.library, SampleId(sample))?;
+        s.player.play(&path).map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stop(state: AppStateRef<'_>) -> Result<(), String> {
+    blocking(&state, |s| s.player.stop().map_err(err)).await
+}
+
+#[tauri::command]
+pub async fn player_state(state: AppStateRef<'_>) -> Result<PlayerStateDto, String> {
+    blocking(&state, |s| {
+        let st = s.player.state().map_err(err)?;
+        Ok(PlayerStateDto {
+            playing: st.playing.map(|p| p.to_string_lossy().into_owned()),
+        })
+    })
+    .await
+}
+
+/// Waveform peaks: `width` (min, max) pairs in -1..1.
+#[tauri::command]
+pub async fn peaks(
+    state: AppStateRef<'_>,
+    sample: i64,
+    width: usize,
+) -> Result<Vec<(f32, f32)>, String> {
+    blocking(&state, move |s| {
+        let path = sample_path(&s.library, SampleId(sample))?;
+        s.player.peaks(&path, width.clamp(1, 8192)).map_err(err)
+    })
+    .await
+}
+
+// ---- categories ------------------------------------------------------------
+
+#[tauri::command]
+pub fn categories() -> Vec<CategoryDto> {
+    Category::ALL
+        .iter()
+        .map(|c| CategoryDto {
+            id: c.as_str().to_string(),
+            name: c.display_name().to_string(),
+        })
+        .collect()
+}
+
+/// Records a producer correction (`None` clears it). Returns whether the
+/// correction threshold now suggests retraining.
+#[tauri::command]
+pub async fn correct_category(
+    state: AppStateRef<'_>,
+    sample: i64,
+    category: Option<String>,
+) -> Result<bool, String> {
+    blocking(&state, move |s| {
+        let cat = match category.as_deref().filter(|c| !c.is_empty()) {
+            None => None,
+            Some(c) => Some(Category::parse(c).ok_or_else(|| format!("unknown category {c:?}"))?),
+        };
+        category::correct(&s.library, SampleId(sample), cat).map_err(err)?;
+        category::needs_retrain(&s.library).map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn retrain(state: AppStateRef<'_>) -> Result<(), String> {
+    blocking(&state, |s| s.handle.retrain().map_err(err)).await
+}
+
+/// "Analyze now" (AE10): moves one sample to the front of the queue.
+#[tauri::command]
+pub async fn analyze_now(state: AppStateRef<'_>, sample: i64) -> Result<(), String> {
+    blocking(&state, move |s| {
+        s.handle.prioritize(SampleId(sample)).map_err(err)
+    })
+    .await
+}
+
+// ---- progress --------------------------------------------------------------
+
+/// Subscribes the frontend to progress snapshots and scanner events.
+#[tauri::command]
+pub fn subscribe_progress(state: AppStateRef<'_>, channel: Channel<ProgressEvent>) {
+    state.subscribe(channel);
+}
+
+#[tauri::command]
+pub fn engine_version() -> String {
+    engine::version().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_dto_maps_to_engine_scope() {
+        assert_eq!(ScopeDto::default().to_scope(), Scope::Library);
+        assert_eq!(
+            ScopeDto {
+                root: Some(3),
+                folder: Some(String::new())
+            }
+            .to_scope(),
+            Scope::root(RootId(3))
+        );
+        assert_eq!(
+            ScopeDto {
+                root: Some(3),
+                folder: Some("Drums/Kicks".into())
+            }
+            .to_scope(),
+            Scope::folder(RootId(3), "Drums/Kicks")
+        );
+    }
+
+    #[test]
+    fn filter_dto_hides_missing_unless_asked() {
+        let f: FilterDto = serde_json::from_str(r#"{"categories":["kick"],"text":"  "}"#).unwrap();
+        let filter = f.to_filter();
+        assert_eq!(filter.categories, vec!["kick"]);
+        assert!(filter.analysis_states.is_empty());
+        assert_eq!(filter.text, None);
+        let f: FilterDto = serde_json::from_str(r#"{"showMissing":true}"#).unwrap();
+        assert!(f.to_filter().includes_missing());
+    }
+
+    #[test]
+    fn ui_state_collapses_internal_stages() {
+        assert_eq!(ui_state(AnalysisState::Listed), "waiting");
+        assert_eq!(ui_state(AnalysisState::Embedded), "waiting");
+        assert_eq!(ui_state(AnalysisState::Categorized), "analyzed");
+        assert_eq!(ui_state(AnalysisState::Missing), "missing");
+    }
+}

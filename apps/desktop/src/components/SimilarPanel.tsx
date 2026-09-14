@@ -1,0 +1,148 @@
+// Similar sounds (R14, AE10): ranked neighbors of the focused sample within
+// the current folder scope or the whole library. When the reference has no
+// vector yet the query is unavailable and "analyze now" moves it to the
+// front of the queue.
+
+import { useEffect, useState } from "react";
+import { api, type Root, type SampleDetail, type SampleRow, type Scope, type SimilarResult } from "../lib/api";
+import { absolutePath } from "../lib/api";
+import { formatDuration } from "./SampleList";
+
+export interface SimilarPanelProps {
+  reference: SampleRow | null;
+  scope: Scope;
+  roots: Map<number, Root>;
+  /** Bumped when analysis progress arrives so a pending reference refreshes. */
+  refreshTick: number;
+  onPreview: (row: SampleRow) => void;
+  onAnalyzeNow: (sampleId: number) => void;
+}
+
+const K = 50;
+
+export default function SimilarPanel({ reference, scope, roots, refreshTick, onPreview, onAnalyzeNow }: SimilarPanelProps) {
+  const [wholeLibrary, setWholeLibrary] = useState(false);
+  const [detail, setDetail] = useState<SampleDetail | null>(null);
+  const [result, setResult] = useState<SimilarResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [queued, setQueued] = useState(false);
+
+  const referenceId = reference?.sampleId ?? null;
+  const effectiveScope: Scope = wholeLibrary ? { root: null, folder: null } : scope;
+
+  useEffect(() => {
+    setQueued(false);
+  }, [referenceId]);
+
+  useEffect(() => {
+    if (referenceId === null) {
+      setDetail(null);
+      setResult(null);
+      return;
+    }
+    let live = true;
+    setLoading(true);
+    setError(null);
+    (async () => {
+      try {
+        const d = await api.sampleDetail(referenceId);
+        if (!live) return;
+        setDetail(d);
+        if (d?.hasVector) {
+          const r = await api.similar(referenceId, effectiveScope, K);
+          if (live) setResult(r);
+        } else {
+          setResult(null);
+        }
+      } catch (e) {
+        if (live) setError(String(e));
+      } finally {
+        if (live) setLoading(false);
+      }
+    })();
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [referenceId, wholeLibrary, scope.root, scope.folder, refreshTick]);
+
+  const analyzeNow = () => {
+    if (referenceId === null) return;
+    onAnalyzeNow(referenceId);
+    setQueued(true);
+  };
+
+  return (
+    <aside className="similar-panel" aria-label="Similar sounds">
+      <div className="panel-header">
+        <h2>Similar</h2>
+        <div className="scope-toggle" role="group" aria-label="Similarity scope">
+          <button type="button" className={`chip${!wholeLibrary ? " on" : ""}`} aria-pressed={!wholeLibrary} onClick={() => setWholeLibrary(false)}>
+            This folder
+          </button>
+          <button type="button" className={`chip${wholeLibrary ? " on" : ""}`} aria-pressed={wholeLibrary} onClick={() => setWholeLibrary(true)}>
+            Whole library
+          </button>
+        </div>
+      </div>
+      {reference === null && <div className="empty">Select a sample to find similar sounds.</div>}
+      {reference !== null && (
+        <div className="reference" title={reference.relPath}>
+          Reference: <strong>{reference.name}</strong>
+        </div>
+      )}
+      {error && <div className="banner error">{error}</div>}
+      {reference !== null && detail !== null && !detail.hasVector && (
+        <div className="banner">
+          {detail.state === "failed"
+            ? `Analysis failed${detail.failureReason ? `: ${detail.failureReason}` : ""}.`
+            : detail.state === "missing"
+              ? "This sample is missing on disk."
+              : "This sample has not been analyzed yet, so similar sounds are unavailable."}
+          {detail.state !== "missing" && (
+            <div>
+              <button type="button" className="mini" onClick={analyzeNow} disabled={queued}>
+                {queued ? "queued at the front" : "analyze now"}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {loading && <div className="muted">Searching…</div>}
+      {result && (
+        <>
+          {result.excludedWithoutVector > 0 && (
+            <div className="muted note">
+              {result.excludedWithoutVector.toLocaleString("en-US")} in scope not yet analyzed and excluded.
+            </div>
+          )}
+          {result.neighbors.length === 0 ? (
+            <div className="empty">No other analyzed samples in this scope.</div>
+          ) : (
+            <ul className="similar-list">
+              {result.neighbors.map(({ row, distance }) => (
+                <li
+                  key={row.sampleId}
+                  className="similar-row"
+                  onPointerDown={(e) => {
+                    if (e.button !== 0) return;
+                    onPreview(row);
+                    const p = absolutePath(roots, row);
+                    if (p) api.startDrag([p]).catch((err) => console.warn("drag failed", err));
+                  }}
+                  title={row.relPath}
+                >
+                  <span className="similar-name">{row.name}</span>
+                  <span className="muted">{row.category ?? ""}</span>
+                  <span className="muted">{formatDuration(row.duration)}</span>
+                  <span className="muted distance">{distance.toFixed(3)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </aside>
+  );
+}

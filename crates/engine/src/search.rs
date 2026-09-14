@@ -143,6 +143,8 @@ pub struct SampleRow {
     pub bpm: Option<f64>,
     pub key: Option<String>,
     pub loudness_lufs: Option<f64>,
+    /// Spectral centroid in Hz.
+    pub brightness: Option<f64>,
     pub is_loop: Option<bool>,
 }
 

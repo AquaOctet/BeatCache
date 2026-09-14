@@ -772,7 +772,7 @@ pub fn search(
 
     let sql = format!(
         "SELECT p.sample_id, p.root_id, p.rel_path, s.analysis_state, {EFFECTIVE_CATEGORY}, \
-         s.duration, s.bpm, s.key, s.loudness_lufs, s.is_loop \
+         s.duration, s.bpm, s.key, s.loudness_lufs, s.brightness, s.is_loop \
          {LISTING_FROM} WHERE {where_sql} ORDER BY {} LIMIT ? OFFSET ?",
         order_by(sort)
     );
@@ -791,7 +791,8 @@ pub fn search(
             bpm: r.get(6)?,
             key: r.get(7)?,
             loudness_lufs: r.get(8)?,
-            is_loop: r.get::<_, Option<i64>>(9)?.map(|v| v != 0),
+            brightness: r.get(9)?,
+            is_loop: r.get::<_, Option<i64>>(10)?.map(|v| v != 0),
         })
     })?;
     Ok(Page {

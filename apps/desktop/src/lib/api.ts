@@ -1,0 +1,257 @@
+// Typed wrappers over the Tauri commands in src-tauri/src/commands.rs. The
+// frontend keeps its own filter shape (ranges with optional bounds) and this
+// module serializes it into the engine's Filter (inclusive tuples, empty
+// lists for "no constraint").
+
+import { Channel, invoke } from "@tauri-apps/api/core";
+
+export type UiState = "waiting" | "analyzed" | "failed" | "missing";
+export type RootState = "available" | "offline";
+
+export interface Root {
+  id: number;
+  path: string;
+  state: RootState;
+}
+
+export interface FolderNode {
+  name: string;
+  path: string;
+  sampleCount: number;
+  waiting: number;
+  analyzed: number;
+  failed: number;
+  missing: number;
+}
+
+export interface SampleRow {
+  sampleId: number;
+  rootId: number;
+  relPath: string;
+  name: string;
+  state: UiState;
+  category: string | null;
+  duration: number | null;
+  bpm: number | null;
+  key: string | null;
+  loudnessLufs: number | null;
+  brightness: number | null;
+  isLoop: boolean | null;
+}
+
+export interface Page {
+  rows: SampleRow[];
+  total: number;
+}
+
+export interface ScopeSummary {
+  total: number;
+  analyzed: number;
+}
+
+export interface SimilarRow {
+  row: SampleRow;
+  distance: number;
+}
+
+export interface SimilarResult {
+  neighbors: SimilarRow[];
+  excludedWithoutVector: number;
+}
+
+export interface SampleDetail {
+  sampleId: number;
+  state: UiState;
+  hasVector: boolean;
+  failureReason: string | null;
+  predictedCategory: string | null;
+  categoryConfidence: number | null;
+  correctedCategory: string | null;
+  uncertain: boolean;
+}
+
+export interface FailedSample {
+  sampleId: number;
+  rootId: number | null;
+  relPath: string | null;
+  reason: string;
+}
+
+export interface Category {
+  id: string;
+  name: string;
+}
+
+export interface RootProgress {
+  root: number;
+  waiting: number;
+  done: number;
+  failed: number;
+}
+
+export type ScanEvent =
+  | {
+      type: "rootReconciled";
+      root: number;
+      state: RootState;
+      seen: number;
+      added: number;
+      changed: number;
+      moved: number;
+      missing: number;
+    }
+  | { type: "rootState"; root: number; state: RootState }
+  | { type: "changed"; roots: number[]; files: number }
+  | { type: "error"; root: number | null; message: string };
+
+export type ProgressEvent =
+  | { kind: "progress"; roots: RootProgress[] }
+  | { kind: "scan"; events: ScanEvent[] };
+
+/** `root === null` is the whole library; `folder === null` the whole root. */
+export interface Scope {
+  root: number | null;
+  folder: string | null;
+}
+
+export interface Range {
+  min: number | null;
+  max: number | null;
+}
+
+/** Filter state as the FilterBar edits it (R13, R16). */
+export interface FilterState {
+  text: string;
+  categories: string[];
+  isLoop: boolean | null;
+  bpm: Range;
+  keys: string[];
+  duration: Range;
+  loudness: Range;
+  showMissing: boolean;
+}
+
+export const emptyRange: Range = { min: null, max: null };
+
+export const emptyFilter: FilterState = {
+  text: "",
+  categories: [],
+  isLoop: null,
+  bpm: emptyRange,
+  keys: [],
+  duration: emptyRange,
+  loudness: emptyRange,
+  showMissing: false,
+};
+
+export type SortKey = "path" | "name" | "duration" | "bpm" | "loudness" | "category" | "state";
+
+export interface Sort {
+  key: SortKey;
+  descending: boolean;
+}
+
+/** The engine-side filter shape (commands.rs `FilterDto`). */
+export interface EngineFilter {
+  categories: string[];
+  isLoop: boolean | null;
+  bpm: [number, number] | null;
+  keys: string[];
+  duration: [number, number] | null;
+  loudness: [number, number] | null;
+  text: string | null;
+  showMissing: boolean;
+}
+
+// Open-ended bounds become wide inclusive tuples (JSON cannot carry Infinity).
+const BOUNDS = {
+  bpm: [0, 10_000],
+  duration: [0, 1e9],
+  loudness: [-200, 100],
+} as const;
+
+function rangeTuple(r: Range, bounds: readonly [number, number]): [number, number] | null {
+  if (r.min === null && r.max === null) return null;
+  return [r.min ?? bounds[0], r.max ?? bounds[1]];
+}
+
+export function toEngineFilter(f: FilterState): EngineFilter {
+  const text = f.text.trim();
+  return {
+    categories: [...f.categories],
+    isLoop: f.isLoop,
+    bpm: rangeTuple(f.bpm, BOUNDS.bpm),
+    keys: [...f.keys],
+    duration: rangeTuple(f.duration, BOUNDS.duration),
+    loudness: rangeTuple(f.loudness, BOUNDS.loudness),
+    text: text.length > 0 ? text : null,
+    showMissing: f.showMissing,
+  };
+}
+
+export function isFilterActive(f: FilterState): boolean {
+  return (
+    f.text.trim() !== "" ||
+    f.categories.length > 0 ||
+    f.isLoop !== null ||
+    f.keys.length > 0 ||
+    f.bpm.min !== null ||
+    f.bpm.max !== null ||
+    f.duration.min !== null ||
+    f.duration.max !== null ||
+    f.loudness.min !== null ||
+    f.loudness.max !== null
+  );
+}
+
+export const api = {
+  engineVersion: () => invoke<string>("engine_version"),
+
+  addRoot: (path: string) => invoke<Root>("add_root", { path }),
+  removeRoot: (root: number) => invoke<void>("remove_root", { root }),
+  listRoots: () => invoke<Root[]>("list_roots"),
+  rescanRoot: (root: number) => invoke<void>("rescan_root", { root }),
+  rescanAll: () => invoke<void>("rescan_all"),
+
+  folderTree: (root: number, prefix: string | null) =>
+    invoke<FolderNode[]>("folder_tree", { root, prefix }),
+
+  search: (scope: Scope, filter: FilterState, sort: Sort, offset: number, limit: number) =>
+    invoke<Page>("search", { scope, filter: toEngineFilter(filter), sort, offset, limit }),
+
+  scopeSummary: (scope: Scope) => invoke<ScopeSummary>("scope_summary", { scope }),
+
+  similar: (reference: number, scope: Scope, k: number) =>
+    invoke<SimilarResult | null>("similar", { reference, scope, k }),
+
+  sampleDetail: (sample: number) => invoke<SampleDetail | null>("sample_detail", { sample }),
+  failedSamples: (limit: number) => invoke<FailedSample[]>("failed_samples", { limit }),
+
+  play: (sample: number) => invoke<void>("play", { sample }),
+  stop: () => invoke<void>("stop"),
+  playerState: () => invoke<{ playing: string | null }>("player_state"),
+  peaks: (sample: number, width: number) => invoke<[number, number][]>("peaks", { sample, width }),
+
+  categories: () => invoke<Category[]>("categories"),
+  correctCategory: (sample: number, category: string | null) =>
+    invoke<boolean>("correct_category", { sample, category }),
+  retrain: () => invoke<void>("retrain"),
+  analyzeNow: (sample: number) => invoke<void>("analyze_now", { sample }),
+
+  /** Native drag-out (KTD8): call synchronously from a pointer-down handler. */
+  startDrag: (paths: string[]) => invoke<number>("start_drag", { paths }),
+
+  subscribeProgress: (onEvent: (event: ProgressEvent) => void) => {
+    const channel = new Channel<ProgressEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>("subscribe_progress", { channel });
+  },
+};
+
+/** Absolute path of a row, for drag-out; roots store forward slashes. */
+export function absolutePath(roots: Map<number, Root>, row: SampleRow): string | null {
+  const root = roots.get(row.rootId);
+  if (!root) return null;
+  const base = root.path.endsWith("/") ? root.path.slice(0, -1) : root.path;
+  return `${base}/${row.relPath}`;
+}
