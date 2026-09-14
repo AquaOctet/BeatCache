@@ -174,8 +174,8 @@ mod watchdog {
     use std::{sync::mpsc, thread, time::Duration};
 
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-        KEYEVENTF_KEYUP, VK_ESCAPE,
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        VK_ESCAPE,
     };
 
     const TIMEOUT: Duration = Duration::from_secs(8);

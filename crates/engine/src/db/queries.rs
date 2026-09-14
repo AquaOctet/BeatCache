@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
 use super::{
     AnalysisState, Descriptors, Error, Neighbor, Observation, ObserveOutcome, PathEntry, Result,
-    Root, RootId, RootState, Sample, SampleEntry, SampleId, VECTOR_DIM,
+    Root, RootId, RootState, Sample, SampleEntry, SampleId, StoredPath, VECTOR_DIM,
 };
 use crate::hash::ContentHash;
 use crate::path::{fold_key, normalize_absolute, RelPath};
@@ -467,6 +467,25 @@ fn path_from_row(r: &Row<'_>) -> rusqlite::Result<PathEntry> {
         mtime: r.get(3)?,
         present: r.get::<_, i64>(4)? != 0,
     })
+}
+
+/// All path rows in a root with their sample's size (scanner reconcile input).
+pub fn paths_in_root(conn: &Connection, root: RootId) -> Result<Vec<StoredPath>> {
+    let mut stmt = conn.prepare(
+        "SELECT p.sample_id, p.rel_path, p.mtime, s.size, p.present \
+         FROM paths p JOIN samples s ON s.id = p.sample_id \
+         WHERE p.root_id = ?1 ORDER BY p.rel_path_key",
+    )?;
+    let rows = stmt.query_map([root.0], |r| {
+        Ok(StoredPath {
+            sample_id: SampleId(r.get(0)?),
+            rel_path: r.get(1)?,
+            mtime: r.get(2)?,
+            size: r.get::<_, i64>(3)? as u64,
+            present: r.get::<_, i64>(4)? != 0,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 /// Present paths in a root whose samples are not missing, optionally limited

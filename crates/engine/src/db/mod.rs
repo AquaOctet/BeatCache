@@ -171,6 +171,19 @@ pub struct PathEntry {
     pub present: bool,
 }
 
+/// A `paths` row joined with its sample's size, as the scanner's reconcile
+/// pass sees it (KTD7): enough to decide from (rel_path, size, mtime)
+/// whether a file must be rehashed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPath {
+    pub sample_id: SampleId,
+    /// Relative to the root: forward slashes, NFC, original case.
+    pub rel_path: String,
+    pub mtime: i64,
+    pub size: u64,
+    pub present: bool,
+}
+
 /// One row of a listing: a present path and its sample's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SampleEntry {
@@ -390,6 +403,12 @@ impl Library {
 
     pub fn paths_for_sample(&self, id: SampleId) -> Result<Vec<PathEntry>> {
         self.with(|c| queries::paths_for_sample(c, id))
+    }
+
+    /// Every path row in a root (present or not) with its sample's size,
+    /// ordered by path; the scanner's reconcile input.
+    pub fn paths_in_root(&self, root: RootId) -> Result<Vec<StoredPath>> {
+        self.with(|c| queries::paths_in_root(c, root))
     }
 
     /// Present, non-missing samples under a root, optionally filtered by a

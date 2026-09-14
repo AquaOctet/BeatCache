@@ -17,6 +17,9 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 sqlite-vec = "0.1.9"
 thiserror = "2.0"
 unicode-normalization = "0.1"
+# scan
+notify = "8.2"
+notify-debouncer-full = "0.5"
 
 [dev-dependencies]
 tempfile = "3.15"

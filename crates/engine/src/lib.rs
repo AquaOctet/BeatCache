@@ -7,6 +7,7 @@
 pub mod db;
 pub mod hash;
 pub mod path;
+pub mod scan;
 
 pub use db::Library;
 
