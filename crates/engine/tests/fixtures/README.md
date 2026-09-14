@@ -43,3 +43,13 @@ sox) was available when the fixtures were made, so the MP3 path is compiled
 but not exercised by a fixture. The parity test skips files that are absent;
 drop a `clip.mp3` encoded from `clip.wav` into this directory (or rerun
 `make_parity_fixtures.sh` on a host with ffmpeg or lame) to cover it.
+
+## Embedding fixtures (U6)
+
+| file                     | content                                                        | made by                     |
+|--------------------------|----------------------------------------------------------------|-----------------------------|
+| clip_tone_noise.wav      | 2 s at 32 kHz, 440 Hz sine (0.4) plus uniform noise (0.1), seed 20250914 | `models/export_mn10_as.py` |
+| embedding_reference.npy  | (2, 960) float32, L2-normalized mn10_as features from PyTorch; row 0 `clip.wav`, row 1 `clip_tone_noise.wav` | `models/export_mn10_as.py` |
+
+`tests/embedding.rs` requires a cosine distance below 1e-4 to the reference;
+`models/EXPORT.md` documents the preprocessing and the measured margins.

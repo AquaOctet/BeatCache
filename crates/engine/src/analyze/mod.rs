@@ -12,6 +12,7 @@
 
 pub mod decode;
 pub mod descriptors;
+pub mod embedding;
 pub mod loopness;
 
 use std::path::PathBuf;
@@ -45,6 +46,12 @@ pub enum AnalyzeError {
     /// A downstream analysis stage failed.
     #[error("analysis error: {0}")]
     Analysis(String),
+    /// The embedding model file is not where it was expected (U6).
+    #[error("embedding model not found at {}", .0.display())]
+    ModelMissing(PathBuf),
+    /// ONNX Runtime failed to load or run the embedding model (U6).
+    #[error("embedding model error: {0}")]
+    Model(String),
 }
 
 /// Convenience alias used throughout the analysis module.

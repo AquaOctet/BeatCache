@@ -33,8 +33,17 @@ symphonia = { version = "0.5", default-features = false, features = [
 # player (U10, KTD11)
 rodio = { version = "0.22", default-features = false, features = ["playback"] }
 
+# embedding (U6, KTD3): EfficientAT mn10_as through ONNX Runtime.
+# `download-binaries` fetches a prebuilt libonnxruntime at build time (dev);
+# `load-dynamic` is the alternative for shipping, see models/EXPORT.md.
+ort = { version = "=2.0.0-rc.13", default-features = false, features = [
+  "std", "download-binaries", "tls-native", "copy-dylibs", "api-27",
+] }
+
 [dev-dependencies]
 tempfile = "3.15"
 # analyze fixtures
 hound = "3.5"
 libc = "0.2"
+# embedding (U6, KTD3): reads the Python reference vectors
+npyz = "0.9"

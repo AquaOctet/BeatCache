@@ -30,6 +30,15 @@ confidence-threshold = 0.8
 # Allowances are listed up front for licences later units are expected to pull in.
 unused-allowed-license = "allow"
 
+# `ort-sys` (U6, KTD3) downloads the prebuilt ONNX Runtime at build time through
+# `ureq`, whose `native-tls` feature unconditionally bundles Mozilla's root
+# certificate data (CDLA-Permissive-2.0). It is a build-dependency only, never
+# linked into the engine or the app, and the download verifies against the
+# platform trust store, not this bundle. Scoped to that one crate.
+[[licenses.exceptions]]
+name = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
+
 [bans]
 multiple-versions = "allow"
 wildcards = "allow"
