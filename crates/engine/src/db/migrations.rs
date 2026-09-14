@@ -7,7 +7,10 @@ use rusqlite::{Connection, OptionalExtension};
 use super::Result;
 
 /// Ordered SQL batches; `MIGRATIONS[n - 1]` upgrades the schema to version `n`.
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("schema_v2_category_head.sql"), // category head (U7)
+];
 
 /// The schema version this build of the engine expects.
 pub const CURRENT_VERSION: i64 = MIGRATIONS.len() as i64;

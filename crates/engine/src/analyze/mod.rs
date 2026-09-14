@@ -10,10 +10,15 @@
 //! embedding and playback units reuse [`decode_mono`] rather than opening
 //! files themselves.
 
+pub mod category; // U7
 pub mod decode;
 pub mod descriptors;
 pub mod embedding;
+pub mod evaluate; // U7
 pub mod loopness;
+pub mod seed_labels; // U7
+pub mod taxonomy; // U7
+pub mod train; // U7
 
 use std::path::PathBuf;
 

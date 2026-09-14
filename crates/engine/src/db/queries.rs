@@ -874,3 +874,134 @@ pub fn folder_tree(
     let rows: Vec<(String, AnalysisState)> = rows.collect::<std::result::Result<_, _>>()?;
     Ok(build_folder_tree(&prefix_key, rows))
 }
+
+// ---- category head (U7) ----------------------------------------------------
+
+use super::{StoredHead, VectorRow};
+
+/// The persisted category head, if one has been trained.
+pub fn load_head(conn: &Connection) -> Result<Option<StoredHead>> {
+    conn.query_row(
+        "SELECT version, weights, last_correction_id, trained_at FROM category_head WHERE id = 1",
+        [],
+        |r| {
+            Ok(StoredHead {
+                version: r.get(0)?,
+                weights: r.get(1)?,
+                last_correction_id: r.get(2)?,
+                trained_at: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Replaces the persisted category head.
+pub fn store_head(conn: &Connection, head: &StoredHead) -> Result<()> {
+    conn.execute(
+        "INSERT INTO category_head (id, version, weights, last_correction_id, trained_at) \
+         VALUES (1, ?1, ?2, ?3, ?4) \
+         ON CONFLICT (id) DO UPDATE SET version = excluded.version, \
+         weights = excluded.weights, last_correction_id = excluded.last_correction_id, \
+         trained_at = excluded.trained_at",
+        params![
+            head.version,
+            head.weights,
+            head.last_correction_id,
+            head.trained_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// Id of the newest `corrections` row, or 0 when there are none.
+pub fn latest_correction_id(conn: &Connection) -> Result<i64> {
+    Ok(
+        conn.query_row("SELECT COALESCE(MAX(id), 0) FROM corrections", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+/// Number of `corrections` rows newer than `after`.
+pub fn corrections_after(conn: &Connection, after: i64) -> Result<u64> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM corrections WHERE id > ?1",
+        [after],
+        |r| r.get(0),
+    )?;
+    Ok(n as u64)
+}
+
+/// Samples in any of `states`, ordered by id.
+pub fn samples_in_states(conn: &Connection, states: &[AnalysisState]) -> Result<Vec<Sample>> {
+    let mut out = Vec::new();
+    for state in states {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SAMPLE_COLUMNS} FROM samples WHERE analysis_state = ?1 ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([state.as_str()], sample_from_row)?;
+        out.extend(rows.collect::<std::result::Result<Vec<_>, _>>()?);
+    }
+    out.sort_by_key(|s| s.id);
+    Ok(out)
+}
+
+/// Every stored vector (full scan of the vec0 table).
+pub fn all_vectors(conn: &Connection) -> Result<Vec<VectorRow>> {
+    let mut stmt = conn.prepare("SELECT rowid, embedding FROM vec_samples")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(VectorRow {
+            sample_id: SampleId(r.get(0)?),
+            vector: vector_from_bytes(&r.get::<_, Vec<u8>>(1)?),
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Every present path as `(sample id, relative path)`, ordered by sample id
+/// then path, so a sample's first entry is a stable choice.
+pub fn present_paths(conn: &Connection) -> Result<Vec<(SampleId, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT sample_id, rel_path FROM paths WHERE present = 1 ORDER BY sample_id, rel_path_key",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((SampleId(r.get(0)?), r.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Commits the category stage (KTD12): stores the prediction (`None` when
+/// the head was not confident) with its confidence and moves the sample to
+/// `Categorized`.
+pub fn set_prediction(
+    conn: &Connection,
+    id: SampleId,
+    category: Option<&str>,
+    confidence: f64,
+) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE samples SET category = ?2, category_confidence = ?3, \
+         analysis_state = 'categorized', failure_reason = NULL, updated_at = unixepoch() \
+         WHERE id = ?1",
+        params![id.0, category, confidence],
+    )?;
+    if n == 0 {
+        return Err(Error::UnknownSample(id.0));
+    }
+    Ok(())
+}
+
+/// The sample stored at a path in a root (present or not), if any.
+pub fn sample_id_by_path(
+    conn: &Connection,
+    root: RootId,
+    rel_path: &str,
+) -> Result<Option<SampleId>> {
+    conn.query_row(
+        "SELECT sample_id FROM paths WHERE root_id = ?1 AND rel_path_key = ?2",
+        params![root.0, RelPath::new(rel_path).key()],
+        |r| r.get(0).map(SampleId),
+    )
+    .optional()
+    .map_err(Into::into)
+}

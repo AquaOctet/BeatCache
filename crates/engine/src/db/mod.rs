@@ -494,3 +494,78 @@ impl Library {
         self.with(|c| queries::folder_tree(c, root, prefix))
     }
 }
+
+// ---- category head (U7) ----------------------------------------------------
+
+/// The persisted category head (KTD4): serialized weights plus bookkeeping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredHead {
+    /// Increments on every training run.
+    pub version: i64,
+    /// Serialized weights; see `analyze::train::Weights::to_bytes`.
+    pub weights: Vec<u8>,
+    /// Newest `corrections` row id that was part of the training set.
+    pub last_correction_id: i64,
+    /// Unix seconds.
+    pub trained_at: i64,
+}
+
+/// One stored vector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorRow {
+    pub sample_id: SampleId,
+    pub vector: Vec<f32>,
+}
+
+impl Library {
+    /// The persisted category head, if one has been trained.
+    pub fn load_head(&self) -> Result<Option<StoredHead>> {
+        self.with(|c| queries::load_head(c))
+    }
+
+    /// Replaces the persisted category head.
+    pub fn store_head(&self, head: &StoredHead) -> Result<()> {
+        self.with(|c| queries::store_head(c, head))
+    }
+
+    /// Id of the newest correction, or 0 when there are none.
+    pub fn latest_correction_id(&self) -> Result<i64> {
+        self.with(|c| queries::latest_correction_id(c))
+    }
+
+    /// Number of corrections recorded after the given correction id.
+    pub fn corrections_after(&self, after: i64) -> Result<u64> {
+        self.with(|c| queries::corrections_after(c, after))
+    }
+
+    /// Samples in any of `states`, ordered by id.
+    pub fn samples_in_states(&self, states: &[AnalysisState]) -> Result<Vec<Sample>> {
+        self.with(|c| queries::samples_in_states(c, states))
+    }
+
+    /// Every stored vector.
+    pub fn all_vectors(&self) -> Result<Vec<VectorRow>> {
+        self.with(|c| queries::all_vectors(c))
+    }
+
+    /// Every present path as `(sample id, relative path)`.
+    pub fn present_paths(&self) -> Result<Vec<(SampleId, String)>> {
+        self.with(|c| queries::present_paths(c))
+    }
+
+    /// Commits the category stage: prediction (`None` = uncertain), its
+    /// confidence, and the `Categorized` state.
+    pub fn set_prediction(
+        &self,
+        id: SampleId,
+        category: Option<&str>,
+        confidence: f64,
+    ) -> Result<()> {
+        self.with(|c| queries::set_prediction(c, id, category, confidence))
+    }
+
+    /// The sample stored at a path in a root, if any.
+    pub fn sample_id_by_path(&self, root: RootId, rel_path: &str) -> Result<Option<SampleId>> {
+        self.with(|c| queries::sample_id_by_path(c, root, rel_path))
+    }
+}
