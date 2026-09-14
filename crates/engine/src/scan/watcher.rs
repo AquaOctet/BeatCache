@@ -20,7 +20,8 @@ use notify_debouncer_full::{new_debouncer_opt, Debouncer, NoCache};
 use crate::db::{Library, RootId, RootState};
 use crate::path::RelPath;
 use crate::scan::reconcile::{
-    is_reachable_dir, reconcile_all, reconcile_path, reconcile_root_with, ReconcileReport,
+    is_reachable_dir, reconcile_all, reconcile_path_with_metadata, reconcile_root_with,
+    ReconcileReport,
 };
 use crate::scan::walker::is_skipped_segment;
 use crate::scan::{Error, Result, ScanEvent};
@@ -377,18 +378,23 @@ fn apply_fs_result(
     }
     targets.retain(|(root, _)| !rescan_roots.contains(root));
 
-    // Absent paths first, then the ones that exist on disk.
+    // Absent paths first, then the ones that exist on disk. Each target is
+    // stat'd once here and the metadata handed on to the reconcile.
     let full_path = |root: RootId, rel: &RelPath| -> Option<PathBuf> {
         roots
             .iter()
             .find(|r| r.id == root)
             .map(|r| r.stored.join(rel.as_str()))
     };
-    let (gone, present): (Vec<_>, Vec<_>) = targets.into_iter().partition(|(root, rel)| {
-        full_path(*root, rel).is_none_or(|p| std::fs::symlink_metadata(p).is_err())
-    });
-    for (root, rel) in gone.into_iter().chain(present) {
-        if let Err(e) = reconcile_path(lib, root, &rel, emit) {
+    let (gone, present): (Vec<_>, Vec<_>) = targets
+        .into_iter()
+        .map(|(root, rel)| {
+            let meta = full_path(root, &rel).and_then(|p| std::fs::symlink_metadata(p).ok());
+            (root, rel, meta)
+        })
+        .partition(|(_, _, meta)| meta.is_none());
+    for (root, rel, meta) in gone.into_iter().chain(present) {
+        if let Err(e) = reconcile_path_with_metadata(lib, root, &rel, meta, emit) {
             emit(ScanEvent::Error {
                 root: Some(root),
                 message: format!("{rel}: {e}"),

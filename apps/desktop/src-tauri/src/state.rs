@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use engine::db::{Library, RootId, RootState};
+use engine::db::{Library, RootId};
 use engine::scan::{ScanEvent, Watcher};
 use engine::{Pipeline, PipelineHandle, Progress};
 use serde::Serialize;
@@ -67,10 +67,6 @@ pub enum ScanEventDto {
     Changed { roots: Vec<i64>, files: usize },
     #[serde(rename_all = "camelCase")]
     Error { root: Option<i64>, message: String },
-}
-
-pub fn root_state_str(state: RootState) -> String {
-    state.as_str().to_string()
 }
 
 pub fn progress_dto(p: &[engine::progress::RootProgress]) -> Vec<RootProgressDto> {
@@ -167,7 +163,7 @@ pub fn spawn_forwarder(
                             ScanEvent::RootReconciled { root, report } => {
                                 pending.push(ScanEventDto::RootReconciled {
                                     root: root.0,
-                                    state: root_state_str(report.state),
+                                    state: report.state.as_str().to_string(),
                                     seen: report.seen,
                                     added: report.added,
                                     changed: report.changed,
@@ -178,7 +174,7 @@ pub fn spawn_forwarder(
                             ScanEvent::RootState { root, state } => {
                                 pending.push(ScanEventDto::RootState {
                                     root: root.0,
-                                    state: root_state_str(state),
+                                    state: state.as_str().to_string(),
                                 })
                             }
                             ScanEvent::Observed { root, .. } | ScanEvent::Missing { root, .. } => {

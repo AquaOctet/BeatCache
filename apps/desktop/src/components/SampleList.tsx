@@ -3,7 +3,7 @@
 // analysis state badge (R22). Multi-select, keyboard preview, and native
 // drag-out from pointer-down (KTD8).
 
-import { useCallback, useEffect, useRef, type KeyboardEvent, type PointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, type KeyboardEvent, type PointerEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { absolutePath, api, type Category, type Root, type SampleRow, type Sort, type SortKey } from "../lib/api";
 
@@ -89,7 +89,11 @@ export default function SampleList(props: SampleListProps) {
       : {}),
   });
 
-  const focusedIndex = focusedId === null ? -1 : rows.findIndex((r) => r.sampleId === focusedId);
+  const focusedIndex = useMemo(
+    () => (focusedId === null ? -1 : rows.findIndex((r) => r.sampleId === focusedId)),
+    [rows, focusedId],
+  );
+  const byId = useMemo(() => new Map(rows.map((r) => [r.sampleId, r])), [rows]);
 
   useEffect(() => {
     if (focusedIndex >= 0) virtualizer.scrollToIndex(focusedIndex, { align: "auto" });
@@ -136,7 +140,6 @@ export default function SampleList(props: SampleListProps) {
 
     // KTD8: the native drag must start inside the pointer-down handler.
     const dragIds = alreadySelected && !toggle ? [...selected] : [row.sampleId];
-    const byId = new Map(rows.map((r) => [r.sampleId, r]));
     const paths = dragIds
       .map((id) => byId.get(id))
       .filter((r): r is SampleRow => r !== undefined && r.state !== "missing")

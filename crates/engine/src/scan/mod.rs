@@ -1,4 +1,4 @@
-//! Scanning (U4, KTD7): roots are walked, watched, and reconciled so the
+//! Scanning (KTD7): roots are walked, watched, and reconciled so the
 //! index reflects disk within seconds and never silently drifts.
 //!
 //! - [`walker`] lists the audio files under a folder (allowlist and skip

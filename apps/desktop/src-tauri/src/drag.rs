@@ -1,6 +1,6 @@
 //! Native drag-out (KTD8, R18, R19): a real OS file drag started from the
 //! list row's pointer-down so DAWs such as Ableton Live receive a normal file
-//! drop. Proven by the U2 spike (docs/plans/spikes/drag-out.md).
+//! drop. Platform trade-offs: docs/plans/spikes/drag-out.md.
 //!
 //! Mechanism: the frontend calls [`start_drag`] from `onPointerDown`; the
 //! command hops to the main thread and hands the absolute paths to

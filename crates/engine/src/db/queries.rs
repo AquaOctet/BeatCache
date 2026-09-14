@@ -877,6 +877,56 @@ pub fn folder_tree(
     Ok(build_folder_tree(&prefix_key, rows))
 }
 
+/// SQLite's default bound-parameter limit is 999; stay well under it.
+const ID_CHUNK: usize = 500;
+
+/// Sorted, de-duplicated ids so the chunked results below come back in one
+/// global id order.
+fn sorted_ids(ids: &[SampleId]) -> Vec<i64> {
+    let mut ids: Vec<i64> = ids.iter().map(|id| id.0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn placeholders(n: usize) -> String {
+    vec!["?"; n].join(", ")
+}
+
+/// The samples with the given ids, ascending by id; unknown ids are skipped.
+pub fn samples_by_ids(conn: &Connection, ids: &[SampleId]) -> Result<Vec<Sample>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in sorted_ids(ids).chunks(ID_CHUNK) {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SAMPLE_COLUMNS} FROM samples WHERE id IN ({}) ORDER BY id",
+            placeholders(chunk.len())
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), sample_from_row)?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+/// Every path row of the given samples, ordered by sample id and then as
+/// [`paths_for_sample`] orders them (root, then path key).
+pub fn paths_for_samples(conn: &Connection, ids: &[SampleId]) -> Result<Vec<PathEntry>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in sorted_ids(ids).chunks(ID_CHUNK) {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT sample_id, root_id, rel_path, mtime, present FROM paths \
+             WHERE sample_id IN ({}) ORDER BY sample_id, root_id, rel_path_key",
+            placeholders(chunk.len())
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), path_from_row)?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
 // ---- category head (U7) ----------------------------------------------------
 
 use super::{StoredHead, VectorRow};

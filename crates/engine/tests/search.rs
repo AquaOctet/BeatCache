@@ -471,6 +471,30 @@ fn identical_files_collapse_into_one_similarity_result() {
 }
 
 #[test]
+fn samples_by_ids_returns_known_ids_ascending_and_nothing_for_empty_input() {
+    let f = fixture();
+    let root = f.root("lib");
+    let a = f.add(root, "a.wav", "a");
+    let b = f.add(root, "b.wav", "b");
+    let c = f.add(root, "c.wav", "c");
+    f.add(root, "c-copy.wav", "c"); // duplicate content: a second path on `c`
+
+    assert!(f.lib.samples_by_ids(&[]).unwrap().is_empty());
+    assert!(f.lib.paths_for_samples(&[]).unwrap().is_empty());
+
+    let unknown = SampleId(c.0 + 1000);
+    let got = f.lib.samples_by_ids(&[c, a, c, unknown]).unwrap();
+    assert_eq!(got.iter().map(|s| s.id).collect::<Vec<_>>(), vec![a, c]);
+    assert!(!got.iter().any(|s| s.id == b));
+
+    let paths = f.lib.paths_for_samples(&[c, a]).unwrap();
+    let mut expected = f.lib.paths_for_sample(a).unwrap();
+    expected.extend(f.lib.paths_for_sample(c).unwrap());
+    assert_eq!(paths, expected);
+    assert_eq!(paths.iter().filter(|p| p.sample_id == c).count(), 2);
+}
+
+#[test]
 fn folder_tree_reports_children_with_sample_and_state_counts() {
     let f = fixture();
     let root = f.root("Packs");

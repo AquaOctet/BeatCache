@@ -493,6 +493,19 @@ impl Library {
     pub fn folder_tree(&self, root: RootId, prefix: Option<&str>) -> Result<Vec<FolderNode>> {
         self.with(|c| queries::folder_tree(c, root, prefix))
     }
+
+    /// The samples with the given ids in one query (chunked for large
+    /// lists), ascending by id; unknown ids are skipped.
+    pub fn samples_by_ids(&self, ids: &[SampleId]) -> Result<Vec<Sample>> {
+        self.with(|c| queries::samples_by_ids(c, ids))
+    }
+
+    /// Every path row of the given samples in one query (chunked for large
+    /// lists), ordered by sample id and then as [`Library::paths_for_sample`]
+    /// orders them.
+    pub fn paths_for_samples(&self, ids: &[SampleId]) -> Result<Vec<PathEntry>> {
+        self.with(|c| queries::paths_for_samples(c, ids))
+    }
 }
 
 // ---- category head (U7) ----------------------------------------------------

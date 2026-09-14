@@ -1,4 +1,4 @@
-//! SC1 evaluation command (U7) and label export (U12).
+//! SC1 evaluation command and label export.
 //!
 //! ```text
 //! cargo run -p engine --bin evaluate -- --labels labels.csv [--db library.db]

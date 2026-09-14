@@ -1,4 +1,4 @@
-//! Search API (U9): folder-scoped listing and filtering (R12, R13), text
+//! Search API: folder-scoped listing and filtering (R12, R13), text
 //! search over paths (R16), similarity (R14), and the folder tree (R22).
 //!
 //! Every query takes a [`Scope`] and, for listing, a [`Filter`]. The SQL

@@ -4,18 +4,19 @@
 //! as plain `i64`; analysis states are collapsed to the four the producer
 //! sees (waiting, analyzed, failed, missing; R22).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use engine::analyze::category::{self, CONFIDENCE_FLOOR};
 use engine::analyze::taxonomy::Category;
-use engine::db::{AnalysisState, Library, RootId, Sample, SampleId};
+use engine::db::{AnalysisState, Library, PathEntry, RootId, Sample, SampleId};
 use engine::search::{Filter, Scope, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
 
-use crate::state::{root_state_str, AppState, ProgressEvent};
+use crate::state::{AppState, ProgressEvent};
 
 type AppStateRef<'a> = State<'a, Arc<AppState>>;
 
@@ -28,7 +29,7 @@ where
     let st = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || f(&st))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(err)?
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -265,13 +266,15 @@ fn row_dto(r: engine::search::SampleRow) -> SampleRowDto {
     }
 }
 
-/// Builds a listing row from a sample and its first present path.
-fn row_for_sample(lib: &Library, s: &Sample) -> Result<Option<SampleRowDto>, String> {
-    let paths = lib.paths_for_sample(s.id).map_err(err)?;
-    let Some(p) = paths.iter().find(|p| p.present).or(paths.first()) else {
-        return Ok(None);
-    };
-    Ok(Some(SampleRowDto {
+/// The path a sample is shown under: its first present path, else its
+/// first path at all.
+fn primary_path(paths: &[PathEntry]) -> Option<&PathEntry> {
+    paths.iter().find(|p| p.present).or(paths.first())
+}
+
+/// Builds a listing row from a sample and the path it is shown under.
+fn sample_row(s: &Sample, p: &PathEntry) -> SampleRowDto {
+    SampleRowDto {
         sample_id: s.id.0,
         root_id: p.root_id.0,
         name: file_name(&p.rel_path),
@@ -284,15 +287,15 @@ fn row_for_sample(lib: &Library, s: &Sample) -> Result<Option<SampleRowDto>, Str
         loudness_lufs: s.descriptors.loudness_lufs,
         brightness: s.descriptors.brightness,
         is_loop: s.descriptors.is_loop,
-    }))
+    }
 }
 
-/// Absolute path of a sample's first present path.
+/// Absolute path of a sample's first present path; a sample with no present
+/// path is an error (a first-but-missing path is never played).
 fn sample_path(lib: &Library, id: SampleId) -> Result<PathBuf, String> {
     let paths = lib.paths_for_sample(id).map_err(err)?;
-    let p = paths
-        .iter()
-        .find(|p| p.present)
+    let p = primary_path(&paths)
+        .filter(|p| p.present)
         .ok_or_else(|| format!("sample {} has no present path", id.0))?;
     lib.full_path(p.root_id, &p.rel_path).map_err(err)
 }
@@ -301,7 +304,7 @@ fn root_dto(r: engine::db::Root) -> RootDto {
     RootDto {
         id: r.id.0,
         path: r.path.to_string_lossy().into_owned(),
-        state: root_state_str(r.state),
+        state: r.state.as_str().to_string(),
     }
 }
 
@@ -481,17 +484,32 @@ pub async fn similar(
         else {
             return Ok(None);
         };
+        // Two batch reads instead of two round trips per neighbor; the
+        // in-memory join keeps the neighbors' nearest-first order.
+        let ids: Vec<SampleId> = res.neighbors.iter().map(|h| h.sample_id).collect();
+        let samples: HashMap<SampleId, Sample> = s
+            .library
+            .samples_by_ids(&ids)
+            .map_err(err)?
+            .into_iter()
+            .map(|smp| (smp.id, smp))
+            .collect();
+        let mut paths: HashMap<SampleId, Vec<PathEntry>> = HashMap::new();
+        for p in s.library.paths_for_samples(&ids).map_err(err)? {
+            paths.entry(p.sample_id).or_default().push(p);
+        }
         let mut neighbors = Vec::with_capacity(res.neighbors.len());
         for hit in res.neighbors {
-            let Some(sample) = s.library.get_sample(hit.sample_id).map_err(err)? else {
+            let Some(sample) = samples.get(&hit.sample_id) else {
                 continue;
             };
-            if let Some(row) = row_for_sample(&s.library, &sample)? {
-                neighbors.push(SimilarRowDto {
-                    row,
-                    distance: hit.distance,
-                });
-            }
+            let Some(p) = paths.get(&hit.sample_id).and_then(|ps| primary_path(ps)) else {
+                continue;
+            };
+            neighbors.push(SimilarRowDto {
+                row: sample_row(sample, p),
+                distance: hit.distance,
+            });
         }
         Ok(Some(SimilarDto {
             neighbors,
@@ -546,7 +564,7 @@ pub async fn failed_samples(
         let mut out = Vec::new();
         for smp in failed.into_iter().take(limit) {
             let paths = s.library.paths_for_sample(smp.id).map_err(err)?;
-            let p = paths.iter().find(|p| p.present).or(paths.first());
+            let p = primary_path(&paths);
             out.push(FailedSampleDto {
                 sample_id: smp.id.0,
                 root_id: p.map(|p| p.root_id.0),

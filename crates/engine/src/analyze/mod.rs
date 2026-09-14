@@ -53,10 +53,10 @@ pub enum AnalyzeError {
     /// A downstream analysis stage failed.
     #[error("analysis error: {0}")]
     Analysis(String),
-    /// The embedding model file is not where it was expected (U6).
+    /// The embedding model file is not where it was expected.
     #[error("embedding model not found at {}", .0.display())]
     ModelMissing(PathBuf),
-    /// ONNX Runtime failed to load or run the embedding model (U6).
+    /// ONNX Runtime failed to load or run the embedding model.
     #[error("embedding model error: {0}")]
     Model(String),
 }

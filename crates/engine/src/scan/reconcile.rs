@@ -4,6 +4,7 @@
 //! keep their rows (AE9).
 
 use std::collections::HashMap;
+use std::fs::Metadata;
 use std::path::Path;
 
 use crate::db::{Library, Observation, ObserveOutcome, Root, RootId, RootState, StoredPath};
@@ -98,6 +99,25 @@ pub fn reconcile_path(
     rel: &RelPath,
     emit: &mut dyn FnMut(ScanEvent),
 ) -> Result<ReconcileReport> {
+    let full = lib
+        .get_root(root)?
+        .ok_or(crate::db::Error::UnknownRoot(root.0))?
+        .path
+        .join(rel.as_str());
+    let meta = std::fs::symlink_metadata(full).ok();
+    reconcile_path_with_metadata(lib, root, rel, meta, emit)
+}
+
+/// [`reconcile_path`] for a caller that has already stat'd the path:
+/// `meta` is `symlink_metadata` of the path inside the root as stored in the
+/// library, `None` when it does not exist.
+pub fn reconcile_path_with_metadata(
+    lib: &Library,
+    root: RootId,
+    rel: &RelPath,
+    meta: Option<Metadata>,
+    emit: &mut dyn FnMut(ScanEvent),
+) -> Result<ReconcileReport> {
     let info = lib
         .get_root(root)?
         .ok_or(crate::db::Error::UnknownRoot(root.0))?;
@@ -108,7 +128,6 @@ pub fn reconcile_path(
         return reconcile_root_with(lib, root, emit);
     }
     let full = info.path.join(rel.as_str());
-    let meta = std::fs::symlink_metadata(&full).ok();
     let on_disk = match meta {
         Some(md) if md.is_dir() => walker::walk_under(&info.path, &full)?,
         Some(md) if md.is_file() && is_listable_rel_path(rel) => vec![WalkedFile {
