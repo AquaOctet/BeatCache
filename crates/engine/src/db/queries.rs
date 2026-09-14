@@ -612,3 +612,265 @@ pub fn journal_mode(conn: &Connection) -> Result<String> {
 pub fn vec_version(conn: &Connection) -> Result<String> {
     Ok(conn.query_row("SELECT vec_version()", [], |r| r.get(0))?)
 }
+
+// ---- search (U9) ----------------------------------------------------------
+// Folder-scoped listing, text search, similarity, and the folder tree. Types
+// live in `crate::search`; the SQL stays here.
+
+use rusqlite::types::Value;
+
+use crate::search::{
+    build_folder_tree, Filter, FolderNode, Page, SampleRow, Scope, SimilarHit, SimilarResult, Sort,
+    SortKey,
+};
+
+/// SQL conditions and their bound values, built up clause by clause.
+#[derive(Default)]
+struct Where {
+    clauses: Vec<String>,
+    values: Vec<Value>,
+}
+
+impl Where {
+    fn push(&mut self, clause: &str, values: impl IntoIterator<Item = Value>) {
+        self.clauses.push(clause.to_string());
+        self.values.extend(values);
+    }
+
+    fn push_in(&mut self, column: &str, items: &[String]) {
+        if items.is_empty() {
+            return;
+        }
+        let marks = vec!["?"; items.len()].join(",");
+        self.push(
+            &format!("{column} IN ({marks})"),
+            items.iter().map(|s| Value::Text(s.clone())),
+        );
+    }
+
+    fn sql(&self) -> String {
+        if self.clauses.is_empty() {
+            "1".to_string()
+        } else {
+            self.clauses.join(" AND ")
+        }
+    }
+}
+
+/// Scope conditions on `p` (paths): root and segment-bounded folder prefix.
+fn scope_conditions(w: &mut Where, scope: &Scope) {
+    if let Some(root) = scope.root_id() {
+        w.push("p.root_id = ?", [Value::Integer(root.0)]);
+    }
+    let prefix = scope.prefix_key();
+    if !prefix.is_empty() {
+        w.push(
+            "substr(p.rel_path_key, 1, length(?)) = ?",
+            [Value::Text(prefix.clone()), Value::Text(prefix)],
+        );
+    }
+}
+
+/// Presence conditions: present paths of non-missing samples, unless the
+/// caller asked for missing samples (AE8).
+fn presence_conditions(w: &mut Where, include_missing: bool) {
+    if include_missing {
+        w.push("(p.present = 1 OR s.analysis_state = 'missing')", []);
+    } else {
+        w.push("p.present = 1 AND s.analysis_state != 'missing'", []);
+    }
+}
+
+/// Escapes LIKE metacharacters so a token matches literally.
+fn like_needle(token: &str) -> String {
+    let mut out = String::with_capacity(token.len() + 2);
+    out.push('%');
+    for ch in token.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+const EFFECTIVE_CATEGORY: &str = "COALESCE(s.corrected_category, s.category)";
+
+fn filter_conditions(w: &mut Where, filter: &Filter) {
+    presence_conditions(w, filter.includes_missing());
+    let states: Vec<String> = filter
+        .analysis_states
+        .iter()
+        .map(|s| s.as_str().to_string())
+        .collect();
+    w.push_in("s.analysis_state", &states);
+    w.push_in(EFFECTIVE_CATEGORY, &filter.categories);
+    w.push_in("s.key", &filter.keys);
+    if let Some(is_loop) = filter.is_loop {
+        w.push("s.is_loop = ?", [Value::Integer(i64::from(is_loop))]);
+    }
+    for (column, range) in [
+        ("s.bpm", filter.bpm),
+        ("s.duration", filter.duration),
+        ("s.loudness_lufs", filter.loudness),
+    ] {
+        if let Some((lo, hi)) = range {
+            w.push(
+                &format!("{column} BETWEEN ? AND ?"),
+                [Value::Real(lo), Value::Real(hi)],
+            );
+        }
+    }
+    for token in filter.text_tokens() {
+        w.push(
+            "p.rel_path_key LIKE ? ESCAPE '\\'",
+            [Value::Text(like_needle(&token))],
+        );
+    }
+}
+
+fn order_by(sort: Sort) -> String {
+    // rtrim strips the file name, leaving the folder prefix; the remainder
+    // is the name.
+    const NAME: &str =
+        "substr(p.rel_path_key, length(rtrim(p.rel_path_key, replace(p.rel_path_key, '/', ''))) + 1)";
+    let column = match sort.key {
+        SortKey::Path => "p.rel_path_key",
+        SortKey::Name => NAME,
+        SortKey::Duration => "s.duration",
+        SortKey::Bpm => "s.bpm",
+        SortKey::Loudness => "s.loudness_lufs",
+        SortKey::Category => EFFECTIVE_CATEGORY,
+        SortKey::AnalysisState => "s.analysis_state",
+    };
+    let dir = if sort.descending { "DESC" } else { "ASC" };
+    format!("{column} {dir} NULLS LAST, p.rel_path_key ASC")
+}
+
+const LISTING_FROM: &str = "FROM paths p JOIN samples s ON s.id = p.sample_id";
+
+pub fn search(
+    conn: &Connection,
+    scope: &Scope,
+    filter: &Filter,
+    sort: Sort,
+    offset: usize,
+    limit: usize,
+) -> Result<Page> {
+    let mut w = Where::default();
+    scope_conditions(&mut w, scope);
+    filter_conditions(&mut w, filter);
+    let where_sql = w.sql();
+
+    let total: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) {LISTING_FROM} WHERE {where_sql}"),
+        rusqlite::params_from_iter(w.values.iter()),
+        |r| r.get(0),
+    )?;
+
+    let sql = format!(
+        "SELECT p.sample_id, p.root_id, p.rel_path, s.analysis_state, {EFFECTIVE_CATEGORY}, \
+         s.duration, s.bpm, s.key, s.loudness_lufs, s.is_loop \
+         {LISTING_FROM} WHERE {where_sql} ORDER BY {} LIMIT ? OFFSET ?",
+        order_by(sort)
+    );
+    let mut values = w.values;
+    values.push(Value::Integer(limit as i64));
+    values.push(Value::Integer(offset as i64));
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
+        Ok(SampleRow {
+            sample_id: SampleId(r.get(0)?),
+            root_id: RootId(r.get(1)?),
+            rel_path: r.get(2)?,
+            analysis_state: AnalysisState::parse(&r.get::<_, String>(3)?),
+            category: r.get(4)?,
+            duration: r.get(5)?,
+            bpm: r.get(6)?,
+            key: r.get(7)?,
+            loudness_lufs: r.get(8)?,
+            is_loop: r.get::<_, Option<i64>>(9)?.map(|v| v != 0),
+        })
+    })?;
+    Ok(Page {
+        rows: rows.collect::<std::result::Result<_, _>>()?,
+        total: total as usize,
+    })
+}
+
+/// KNN from `reference`'s stored vector, pre-filtered (before the k cut) to
+/// present, non-missing samples in `scope` other than the reference.
+/// `None` when the reference has no vector.
+pub fn similar(
+    conn: &Connection,
+    reference: SampleId,
+    scope: &Scope,
+    k: usize,
+) -> Result<Option<SimilarResult>> {
+    let Some(query) = get_vector(conn, reference)? else {
+        return Ok(None);
+    };
+    let mut w = Where::default();
+    scope_conditions(&mut w, scope);
+    presence_conditions(&mut w, false);
+    w.push("p.sample_id != ?", [Value::Integer(reference.0)]);
+    let in_scope = format!("SELECT p.sample_id {LISTING_FROM} WHERE {}", w.sql());
+
+    let excluded_without_vector: i64 = conn.query_row(
+        &format!(
+            "SELECT COUNT(DISTINCT p.sample_id) {LISTING_FROM} WHERE {} \
+             AND p.sample_id NOT IN (SELECT rowid FROM vec_samples)",
+            w.sql()
+        ),
+        rusqlite::params_from_iter(w.values.iter()),
+        |r| r.get(0),
+    )?;
+
+    let mut neighbors = Vec::new();
+    if k > 0 {
+        let sql = format!(
+            "SELECT rowid, distance FROM vec_samples \
+             WHERE embedding MATCH ? AND k = ? AND rowid IN ({in_scope}) ORDER BY distance"
+        );
+        let mut values = vec![Value::Blob(vector_bytes(&query)), Value::Integer(k as i64)];
+        values.extend(w.values);
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
+            Ok(SimilarHit {
+                sample_id: SampleId(r.get(0)?),
+                distance: r.get::<_, f64>(1)? as f32,
+            })
+        })?;
+        neighbors = rows.collect::<std::result::Result<_, _>>()?;
+    }
+    Ok(Some(SimilarResult {
+        neighbors,
+        excluded_without_vector: excluded_without_vector as usize,
+    }))
+}
+
+/// Child folders of `prefix` in `root` with descendant counts (R22).
+pub fn folder_tree(
+    conn: &Connection,
+    root: RootId,
+    prefix: Option<&str>,
+) -> Result<Vec<FolderNode>> {
+    let scope = Scope::folder(root, prefix.unwrap_or_default());
+    let prefix_key = scope.prefix_key();
+    let mut w = Where::default();
+    scope_conditions(&mut w, &scope);
+    presence_conditions(&mut w, true);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT p.rel_path, s.analysis_state {LISTING_FROM} WHERE {}",
+        w.sql()
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(w.values.iter()), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            AnalysisState::parse(&r.get::<_, String>(1)?),
+        ))
+    })?;
+    let rows: Vec<(String, AnalysisState)> = rows.collect::<std::result::Result<_, _>>()?;
+    Ok(build_folder_tree(&prefix_key, rows))
+}

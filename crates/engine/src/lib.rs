@@ -10,6 +10,7 @@ pub mod hash;
 pub mod path;
 pub mod player;
 pub mod scan;
+pub mod search;
 
 pub use db::Library;
 

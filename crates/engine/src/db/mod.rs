@@ -456,3 +456,41 @@ impl Library {
         self.with(|c| migrations::current_version(c))
     }
 }
+
+// ---- search (U9) ----------------------------------------------------------
+
+use crate::search::{Filter, FolderNode, Page, Scope, SimilarResult, Sort};
+
+impl Library {
+    /// Lists the paths in `scope` that match `filter`, sorted and paged.
+    /// Missing samples are hidden unless the filter asks for them (AE8).
+    pub fn search(
+        &self,
+        scope: &Scope,
+        filter: &Filter,
+        sort: Sort,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page> {
+        self.with(|c| queries::search(c, scope, filter, sort, offset, limit))
+    }
+
+    /// The `k` samples in `scope` nearest to `reference`'s vector, nearest
+    /// first, excluding the reference and missing samples; identical files
+    /// share one sample row and so appear once. `None` when the reference
+    /// has no vector (or does not exist).
+    pub fn similar(
+        &self,
+        reference: SampleId,
+        scope: &Scope,
+        k: usize,
+    ) -> Result<Option<SimilarResult>> {
+        self.with(|c| queries::similar(c, reference, scope, k))
+    }
+
+    /// Child folders of `prefix` (or of the root) with descendant sample and
+    /// analysis-state counts, sorted by name (R22).
+    pub fn folder_tree(&self, root: RootId, prefix: Option<&str>) -> Result<Vec<FolderNode>> {
+        self.with(|c| queries::folder_tree(c, root, prefix))
+    }
+}
