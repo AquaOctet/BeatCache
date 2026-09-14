@@ -11,7 +11,9 @@ use engine::analyze::category::{
     FEATURE_DIM, RETRAIN_CORRECTIONS_THRESHOLD,
 };
 use engine::analyze::embedding::EMBED_DIM;
-use engine::analyze::evaluate::{evaluate, evaluate_library, parse_labels_csv, Observed, Report};
+use engine::analyze::evaluate::{
+    evaluate, evaluate_library, export_labels, labels_to_csv, parse_labels_csv, Observed, Report,
+};
 use engine::analyze::seed_labels::{seed_label, LabelSource, SeedTier};
 use engine::analyze::taxonomy::Category;
 use engine::analyze::train::{train, Example, TrainConfig, Weights};
@@ -642,4 +644,60 @@ fn evaluate_library_resolves_csv_paths_against_roots() {
     }];
     let report = evaluate_library(&f.lib, &outside).unwrap();
     assert_eq!(report.missing, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Label export (U12): in-app corrections become the SC1 labels CSV
+// ---------------------------------------------------------------------------
+
+#[test]
+fn export_labels_writes_corrected_samples_that_parse_back_as_labels() {
+    let (f, ids) = seeded_library(3);
+    let mut rng = Lcg(21);
+    let looped = add_embedded(&f, "Loops/Drum Loop ünïcode 01.wav", 2, &mut rng, true);
+
+    // Nothing corrected yet: the export is empty, only the header remains.
+    let none = export_labels(&f.lib).unwrap();
+    assert!(none.is_empty());
+    assert_eq!(labels_to_csv(&none), "path,category,is_loop\n");
+    assert!(parse_labels_csv(&labels_to_csv(&none)).unwrap().is_empty());
+
+    correct(&f.lib, ids[0][1], Some(Category::Snare)).unwrap();
+    correct(&f.lib, looped, Some(Category::HiHat)).unwrap();
+
+    let exported = export_labels(&f.lib).unwrap();
+    assert_eq!(exported.len(), 2, "one row per corrected sample");
+    let csv = labels_to_csv(&exported);
+    let out = f.root_dir.parent().unwrap().join("labels.csv");
+    fs::write(&out, &csv).unwrap();
+
+    let rows = parse_labels_csv(&fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(rows, exported, "round-trips through the labels parser");
+
+    let by_path = |suffix: &str| {
+        rows.iter()
+            .find(|r| r.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no exported row ends with {suffix}: {rows:?}"))
+    };
+    let kick = by_path("kick_01.wav");
+    assert_eq!(kick.category, Category::Snare);
+    assert!(!kick.is_loop);
+    assert!(
+        Path::new(&kick.path).is_absolute(),
+        "paths are absolute: {}",
+        kick.path
+    );
+    assert!(
+        kick.path.starts_with(&f.root_dir.display().to_string()),
+        "root joined with rel_path: {}",
+        kick.path
+    );
+    let hat = by_path("Drum Loop ünïcode 01.wav");
+    assert_eq!(hat.category, Category::HiHat);
+    assert!(hat.is_loop);
+
+    // The exported CSV scores the corrections themselves as 100 percent.
+    let report = evaluate_library(&f.lib, &rows).unwrap();
+    assert_eq!(report.missing, 0);
+    assert!(report.pass(), "{report}");
 }

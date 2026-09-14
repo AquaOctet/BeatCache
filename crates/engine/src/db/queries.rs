@@ -950,6 +950,15 @@ pub fn samples_in_states(conn: &Connection, states: &[AnalysisState]) -> Result<
     Ok(out)
 }
 
+/// Samples carrying an owner correction, ordered by id (U12 label export).
+pub fn corrected_samples(conn: &Connection) -> Result<Vec<Sample>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SAMPLE_COLUMNS} FROM samples WHERE corrected_category IS NOT NULL ORDER BY id"
+    ))?;
+    let rows = stmt.query_map([], sample_from_row)?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 /// Every stored vector (full scan of the vec0 table).
 pub fn all_vectors(conn: &Connection) -> Result<Vec<VectorRow>> {
     let mut stmt = conn.prepare("SELECT rowid, embedding FROM vec_samples")?;

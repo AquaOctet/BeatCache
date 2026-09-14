@@ -314,6 +314,69 @@ pub fn evaluate_library(lib: &Library, rows: &[LabeledRow]) -> db::Result<Report
     Ok(evaluate(rows, |p| observed.get(p).cloned()))
 }
 
+/// Collects every sample with a `corrected_category` as labeled rows, one
+/// per present path, with absolute paths (root path joined with the stored
+/// relative path) so the output feeds [`parse_labels_csv`] unchanged. The
+/// loop flag is the descriptor's verdict; samples without one (never
+/// analyzed) are skipped since the CSV requires a flag on every row.
+pub fn export_labels(lib: &Library) -> db::Result<Vec<LabeledRow>> {
+    let roots: HashMap<db::RootId, std::path::PathBuf> = lib
+        .list_roots()?
+        .into_iter()
+        .map(|r| (r.id, r.path))
+        .collect();
+    let mut rows = Vec::new();
+    for sample in lib.corrected_samples()? {
+        let Some(category) = sample
+            .corrected_category
+            .as_deref()
+            .and_then(Category::parse)
+        else {
+            continue;
+        };
+        let Some(is_loop) = sample.descriptors.is_loop else {
+            continue;
+        };
+        for entry in lib.paths_for_sample(sample.id)? {
+            if !entry.present {
+                continue;
+            }
+            let Some(root) = roots.get(&entry.root_id) else {
+                continue;
+            };
+            rows.push(LabeledRow {
+                path: root.join(&entry.rel_path).display().to_string(),
+                category,
+                is_loop,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Renders rows as the `path,category,is_loop` CSV that [`parse_labels_csv`]
+/// reads, header included; paths are quoted when they need it.
+pub fn labels_to_csv(rows: &[LabeledRow]) -> String {
+    let mut out = String::from("path,category,is_loop\n");
+    for row in rows {
+        out.push_str(&csv_cell(&row.path));
+        out.push(',');
+        out.push_str(row.category.as_str());
+        out.push(',');
+        out.push_str(if row.is_loop { "true" } else { "false" });
+        out.push('\n');
+    }
+    out
+}
+
+fn csv_cell(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,6 +389,21 @@ mod tests {
             ["x, y", "he said \"hi\"", "z"]
         );
         assert!(split_csv_line("\"open,b").is_none());
+    }
+
+    #[test]
+    fn labels_csv_quotes_paths_with_commas_and_quotes() {
+        let rows = vec![LabeledRow {
+            path: "/a/b, \"c\"/kick.wav".into(),
+            category: Category::Kick,
+            is_loop: false,
+        }];
+        let csv = labels_to_csv(&rows);
+        assert_eq!(
+            csv,
+            "path,category,is_loop\n\"/a/b, \"\"c\"\"/kick.wav\",kick,false\n"
+        );
+        assert_eq!(parse_labels_csv(&csv).unwrap(), rows);
     }
 
     #[test]

@@ -543,6 +543,11 @@ impl Library {
         self.with(|c| queries::samples_in_states(c, states))
     }
 
+    /// Samples with a `corrected_category`, ordered by id.
+    pub fn corrected_samples(&self) -> Result<Vec<Sample>> {
+        self.with(|c| queries::corrected_samples(c))
+    }
+
     /// Every stored vector.
     pub fn all_vectors(&self) -> Result<Vec<VectorRow>> {
         self.with(|c| queries::all_vectors(c))
