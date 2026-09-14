@@ -4,6 +4,7 @@
 //! search, and playback. The Tauri desktop app in `apps/desktop` is its first
 //! client; the crate has no UI dependencies so other frontends can reuse it.
 
+pub mod analyze;
 pub mod db;
 pub mod hash;
 pub mod path;
