@@ -1,0 +1,595 @@
+//! Every SQL statement the engine runs lives here. Functions take a
+//! connection (or transaction) and speak in typed values; `Library` wraps them
+//! behind its mutex.
+
+use std::path::Path;
+
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+
+use super::{
+    AnalysisState, Descriptors, Error, Neighbor, Observation, ObserveOutcome, PathEntry, Result,
+    Root, RootId, RootState, Sample, SampleEntry, SampleId, VECTOR_DIM,
+};
+use crate::hash::ContentHash;
+use crate::path::{fold_key, normalize_absolute, RelPath};
+
+// ---------------------------------------------------------------------------
+// Roots
+// ---------------------------------------------------------------------------
+
+pub fn add_root(conn: &Connection, path: &Path) -> Result<RootId> {
+    let display = normalize_absolute(path);
+    let key = fold_key(&display);
+
+    let mut stmt = conn.prepare("SELECT path, path_key FROM roots")?;
+    let existing = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in existing {
+        let (other_display, other_key) = row?;
+        if other_key == key {
+            return Err(Error::RootAlreadyExists(display));
+        }
+        if is_under(&key, &other_key) {
+            return Err(Error::RootInsideExisting {
+                new: display,
+                existing: other_display,
+            });
+        }
+        if is_under(&other_key, &key) {
+            return Err(Error::RootContainsExisting {
+                new: display,
+                existing: other_display,
+            });
+        }
+    }
+
+    conn.execute(
+        "INSERT INTO roots (path, path_key, state) VALUES (?1, ?2, 'available')",
+        params![display, key],
+    )?;
+    Ok(RootId(conn.last_insert_rowid()))
+}
+
+/// True when `child` is strictly inside `parent` (both folded keys).
+fn is_under(child: &str, parent: &str) -> bool {
+    let parent = parent.trim_end_matches('/');
+    child.len() > parent.len() + 1
+        && child.starts_with(parent)
+        && child.as_bytes()[parent.len()] == b'/'
+}
+
+pub fn remove_root(conn: &mut Connection, id: RootId) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM paths WHERE root_id = ?1", [id.0])?;
+    let removed = tx.execute("DELETE FROM roots WHERE id = ?1", [id.0])?;
+    if removed == 0 {
+        return Err(Error::UnknownRoot(id.0));
+    }
+    purge_orphans_tx(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn list_roots(conn: &Connection) -> Result<Vec<Root>> {
+    let mut stmt = conn.prepare("SELECT id, path, state FROM roots ORDER BY id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(Root {
+            id: RootId(r.get(0)?),
+            path: r.get::<_, String>(1)?.into(),
+            state: RootState::parse(&r.get::<_, String>(2)?),
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+pub fn get_root(conn: &Connection, id: RootId) -> Result<Option<Root>> {
+    conn.query_row(
+        "SELECT id, path, state FROM roots WHERE id = ?1",
+        [id.0],
+        |r| {
+            Ok(Root {
+                id: RootId(r.get(0)?),
+                path: r.get::<_, String>(1)?.into(),
+                state: RootState::parse(&r.get::<_, String>(2)?),
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn set_root_state(conn: &Connection, id: RootId, state: RootState) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE roots SET state = ?2 WHERE id = ?1",
+        params![id.0, state.as_str()],
+    )?;
+    if n == 0 {
+        return Err(Error::UnknownRoot(id.0));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Identity: observations from the scanner
+// ---------------------------------------------------------------------------
+
+pub fn observe(conn: &mut Connection, obs: &Observation<'_>) -> Result<ObserveOutcome> {
+    let tx = conn.transaction()?;
+    if get_root(&tx, obs.root)?.is_none() {
+        return Err(Error::UnknownRoot(obs.root.0));
+    }
+    let rel = RelPath::new(obs.rel_path);
+    let rel_key = rel.key();
+    let hash_key = obs.hash.key();
+
+    let by_hash: Option<SampleId> = tx
+        .query_row(
+            "SELECT id FROM samples WHERE content_hash = ?1",
+            [&hash_key],
+            |r| r.get(0).map(SampleId),
+        )
+        .optional()?;
+    let at_path: Option<(i64, SampleId, i64)> = tx
+        .query_row(
+            "SELECT id, sample_id, mtime FROM paths WHERE root_id = ?1 AND rel_path_key = ?2",
+            params![obs.root.0, rel_key],
+            |r| Ok((r.get(0)?, SampleId(r.get(1)?), r.get(2)?)),
+        )
+        .optional()?;
+
+    let outcome = match (by_hash, at_path) {
+        // Same content at the same path: refresh metadata only.
+        (Some(sample), Some((path_id, owner, old_mtime))) if owner == sample => {
+            tx.execute(
+                "UPDATE paths SET present = 1, mtime = ?2, rel_path = ?3 WHERE id = ?1",
+                params![path_id, obs.mtime, rel.as_str()],
+            )?;
+            restore_if_missing(&tx, sample)?;
+            if old_mtime != obs.mtime {
+                retry_if_failed(&tx, sample)?;
+            }
+            ObserveOutcome::Unchanged { sample }
+        }
+        // The path now holds different content (KTD12: content change).
+        (by_hash, Some((path_id, old_sample, _))) => {
+            let new_sample = match by_hash {
+                Some(id) => id,
+                None => insert_sample(&tx, &obs.hash)?,
+            };
+            tx.execute(
+                "UPDATE paths SET sample_id = ?2, present = 1, mtime = ?3, rel_path = ?4 \
+                 WHERE id = ?1",
+                params![path_id, new_sample.0, obs.mtime, rel.as_str()],
+            )?;
+            restore_if_missing(&tx, new_sample)?;
+            demote_if_unreachable(&tx, old_sample)?;
+            ObserveOutcome::ContentChanged {
+                old_sample,
+                new_sample,
+            }
+        }
+        // Known content at a new path: a move if its old path is already
+        // gone, otherwise a duplicate sharing the analysis row.
+        (Some(sample), None) => {
+            let stale = tx.execute(
+                "DELETE FROM paths WHERE sample_id = ?1 AND present = 0",
+                [sample.0],
+            )?;
+            insert_path(&tx, sample, obs.root, &rel, obs.mtime)?;
+            restore_if_missing(&tx, sample)?;
+            if stale > 0 {
+                ObserveOutcome::Moved { sample }
+            } else {
+                ObserveOutcome::Duplicate { sample }
+            }
+        }
+        (None, None) => {
+            let sample = insert_sample(&tx, &obs.hash)?;
+            insert_path(&tx, sample, obs.root, &rel, obs.mtime)?;
+            ObserveOutcome::Added { sample }
+        }
+    };
+    tx.commit()?;
+    Ok(outcome)
+}
+
+fn insert_sample(tx: &Transaction<'_>, hash: &ContentHash) -> Result<SampleId> {
+    tx.execute(
+        "INSERT INTO samples (content_hash, size, analysis_state) VALUES (?1, ?2, 'listed')",
+        params![hash.key(), hash.size as i64],
+    )?;
+    Ok(SampleId(tx.last_insert_rowid()))
+}
+
+fn insert_path(
+    tx: &Transaction<'_>,
+    sample: SampleId,
+    root: RootId,
+    rel: &RelPath,
+    mtime: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO paths (sample_id, root_id, rel_path, rel_path_key, mtime, present) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+        params![sample.0, root.0, rel.as_str(), rel.key(), mtime],
+    )?;
+    Ok(())
+}
+
+/// Missing -> previous state when a path with the same hash reappears.
+fn restore_if_missing(tx: &Transaction<'_>, sample: SampleId) -> Result<()> {
+    tx.execute(
+        "UPDATE samples SET analysis_state = COALESCE(state_before_missing, 'listed'), \
+         state_before_missing = NULL, updated_at = unixepoch() \
+         WHERE id = ?1 AND analysis_state = 'missing'",
+        [sample.0],
+    )?;
+    Ok(())
+}
+
+/// Failed -> Listed when the file's mtime changed (KTD12).
+fn retry_if_failed(tx: &Transaction<'_>, sample: SampleId) -> Result<()> {
+    tx.execute(
+        "UPDATE samples SET analysis_state = 'listed', failure_reason = NULL, \
+         updated_at = unixepoch() WHERE id = ?1 AND analysis_state = 'failed'",
+        [sample.0],
+    )?;
+    Ok(())
+}
+
+/// Any state -> Missing when the sample has no present path left.
+fn demote_if_unreachable(tx: &Transaction<'_>, sample: SampleId) -> Result<()> {
+    tx.execute(
+        "UPDATE samples SET state_before_missing = analysis_state, analysis_state = 'missing', \
+         updated_at = unixepoch() \
+         WHERE id = ?1 AND analysis_state != 'missing' \
+           AND NOT EXISTS (SELECT 1 FROM paths WHERE sample_id = ?1 AND present = 1)",
+        [sample.0],
+    )?;
+    Ok(())
+}
+
+pub fn mark_path_missing(conn: &mut Connection, root: RootId, rel_path: &str) -> Result<()> {
+    let tx = conn.transaction()?;
+    let rel = RelPath::new(rel_path);
+    let sample: Option<SampleId> = tx
+        .query_row(
+            "SELECT sample_id FROM paths WHERE root_id = ?1 AND rel_path_key = ?2",
+            params![root.0, rel.key()],
+            |r| r.get(0).map(SampleId),
+        )
+        .optional()?;
+    let Some(sample) = sample else {
+        return Err(Error::UnknownPath {
+            root: root.0,
+            rel_path: rel.as_str().to_string(),
+        });
+    };
+    tx.execute(
+        "UPDATE paths SET present = 0 WHERE root_id = ?1 AND rel_path_key = ?2",
+        params![root.0, rel.key()],
+    )?;
+    demote_if_unreachable(&tx, sample)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Deletes samples with no path rows at all, along with their vectors and
+/// corrections. Returns the number of samples removed.
+pub fn purge_orphans(conn: &mut Connection) -> Result<usize> {
+    let tx = conn.transaction()?;
+    let n = purge_orphans_tx(&tx)?;
+    tx.commit()?;
+    Ok(n)
+}
+
+fn purge_orphans_tx(tx: &Transaction<'_>) -> Result<usize> {
+    let ids: Vec<i64> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM samples s WHERE NOT EXISTS \
+             (SELECT 1 FROM paths p WHERE p.sample_id = s.id)",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    for id in &ids {
+        // vec0 has no foreign keys; drop the vector explicitly.
+        tx.execute("DELETE FROM vec_samples WHERE rowid = ?1", [id])?;
+        tx.execute("DELETE FROM samples WHERE id = ?1", [id])?;
+    }
+    Ok(ids.len())
+}
+
+// ---------------------------------------------------------------------------
+// Samples
+// ---------------------------------------------------------------------------
+
+const SAMPLE_COLUMNS: &str = "id, content_hash, size, duration, analysis_state, failure_reason, \
+     bpm, bpm_confidence, key, key_confidence, loudness_lufs, true_peak, brightness, is_loop, \
+     loop_confidence, category, category_confidence, corrected_category";
+
+fn sample_from_row(r: &Row<'_>) -> rusqlite::Result<Sample> {
+    let hash_key: String = r.get(1)?;
+    let content_hash = ContentHash::parse_key(&hash_key).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Text,
+            format!("malformed content hash {hash_key:?}").into(),
+        )
+    })?;
+    Ok(Sample {
+        id: SampleId(r.get(0)?),
+        content_hash,
+        size: r.get::<_, i64>(2)? as u64,
+        duration: r.get(3)?,
+        analysis_state: AnalysisState::parse(&r.get::<_, String>(4)?),
+        failure_reason: r.get(5)?,
+        descriptors: Descriptors {
+            bpm: r.get(6)?,
+            bpm_confidence: r.get(7)?,
+            key: r.get(8)?,
+            key_confidence: r.get(9)?,
+            loudness_lufs: r.get(10)?,
+            true_peak: r.get(11)?,
+            brightness: r.get(12)?,
+            is_loop: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
+            loop_confidence: r.get(14)?,
+        },
+        category: r.get(15)?,
+        category_confidence: r.get(16)?,
+        corrected_category: r.get(17)?,
+    })
+}
+
+pub fn get_sample(conn: &Connection, id: SampleId) -> Result<Option<Sample>> {
+    conn.query_row(
+        &format!("SELECT {SAMPLE_COLUMNS} FROM samples WHERE id = ?1"),
+        [id.0],
+        sample_from_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn get_sample_by_hash(conn: &Connection, hash: &ContentHash) -> Result<Option<Sample>> {
+    conn.query_row(
+        &format!("SELECT {SAMPLE_COLUMNS} FROM samples WHERE content_hash = ?1"),
+        [hash.key()],
+        sample_from_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn sample_count(conn: &Connection) -> Result<u64> {
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM samples", [], |r| r.get(0))?;
+    Ok(n as u64)
+}
+
+pub fn set_analysis_state(
+    conn: &Connection,
+    id: SampleId,
+    state: AnalysisState,
+    failure_reason: Option<&str>,
+) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE samples SET analysis_state = ?2, failure_reason = ?3, updated_at = unixepoch() \
+         WHERE id = ?1",
+        params![id.0, state.as_str(), failure_reason],
+    )?;
+    if n == 0 {
+        return Err(Error::UnknownSample(id.0));
+    }
+    Ok(())
+}
+
+pub fn set_descriptors(
+    conn: &Connection,
+    id: SampleId,
+    duration: Option<f64>,
+    d: &Descriptors,
+) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE samples SET duration = ?2, bpm = ?3, bpm_confidence = ?4, key = ?5, \
+         key_confidence = ?6, loudness_lufs = ?7, true_peak = ?8, brightness = ?9, \
+         is_loop = ?10, loop_confidence = ?11, updated_at = unixepoch() WHERE id = ?1",
+        params![
+            id.0,
+            duration,
+            d.bpm,
+            d.bpm_confidence,
+            d.key,
+            d.key_confidence,
+            d.loudness_lufs,
+            d.true_peak,
+            d.brightness,
+            d.is_loop.map(i64::from),
+            d.loop_confidence,
+        ],
+    )?;
+    if n == 0 {
+        return Err(Error::UnknownSample(id.0));
+    }
+    Ok(())
+}
+
+pub fn set_category(
+    conn: &Connection,
+    id: SampleId,
+    category: &str,
+    confidence: f64,
+) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE samples SET category = ?2, category_confidence = ?3, updated_at = unixepoch() \
+         WHERE id = ?1",
+        params![id.0, category, confidence],
+    )?;
+    if n == 0 {
+        return Err(Error::UnknownSample(id.0));
+    }
+    Ok(())
+}
+
+pub fn correct_category(conn: &mut Connection, id: SampleId, category: Option<&str>) -> Result<()> {
+    let tx = conn.transaction()?;
+    let n = tx.execute(
+        "UPDATE samples SET corrected_category = ?2, updated_at = unixepoch() WHERE id = ?1",
+        params![id.0, category],
+    )?;
+    if n == 0 {
+        return Err(Error::UnknownSample(id.0));
+    }
+    tx.execute(
+        "INSERT INTO corrections (sample_id, category) VALUES (?1, ?2)",
+        params![id.0, category],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+pub fn paths_for_sample(conn: &Connection, id: SampleId) -> Result<Vec<PathEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT sample_id, root_id, rel_path, mtime, present FROM paths \
+         WHERE sample_id = ?1 ORDER BY root_id, rel_path_key",
+    )?;
+    let rows = stmt.query_map([id.0], path_from_row)?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+fn path_from_row(r: &Row<'_>) -> rusqlite::Result<PathEntry> {
+    Ok(PathEntry {
+        sample_id: SampleId(r.get(0)?),
+        root_id: RootId(r.get(1)?),
+        rel_path: r.get(2)?,
+        mtime: r.get(3)?,
+        present: r.get::<_, i64>(4)? != 0,
+    })
+}
+
+/// Present paths in a root whose samples are not missing, optionally limited
+/// to a case-insensitive relative-path prefix.
+pub fn list_samples(
+    conn: &Connection,
+    root: RootId,
+    prefix: Option<&str>,
+) -> Result<Vec<SampleEntry>> {
+    let prefix_key = prefix.map(|p| RelPath::new(p).key()).unwrap_or_default();
+    let mut stmt = conn.prepare(
+        "SELECT p.sample_id, p.rel_path, s.analysis_state \
+         FROM paths p JOIN samples s ON s.id = p.sample_id \
+         WHERE p.root_id = ?1 AND p.present = 1 AND s.analysis_state != 'missing' \
+           AND substr(p.rel_path_key, 1, length(?2)) = ?2 \
+         ORDER BY p.rel_path_key",
+    )?;
+    let rows = stmt.query_map(params![root.0, prefix_key], |r| {
+        Ok(SampleEntry {
+            sample_id: SampleId(r.get(0)?),
+            rel_path: r.get(1)?,
+            analysis_state: AnalysisState::parse(&r.get::<_, String>(2)?),
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+// ---------------------------------------------------------------------------
+// Vectors (sqlite-vec)
+// ---------------------------------------------------------------------------
+
+fn vector_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_ne_bytes()).collect()
+}
+
+fn vector_from_bytes(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn check_dim(v: &[f32]) -> Result<()> {
+    if v.len() != VECTOR_DIM {
+        return Err(Error::VectorDimension {
+            expected: VECTOR_DIM,
+            got: v.len(),
+        });
+    }
+    Ok(())
+}
+
+pub fn store_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Result<()> {
+    check_dim(vector)?;
+    let tx = conn.transaction()?;
+    let exists: Option<i64> = tx
+        .query_row("SELECT id FROM samples WHERE id = ?1", [id.0], |r| r.get(0))
+        .optional()?;
+    if exists.is_none() {
+        return Err(Error::UnknownSample(id.0));
+    }
+    tx.execute("DELETE FROM vec_samples WHERE rowid = ?1", [id.0])?;
+    tx.execute(
+        "INSERT INTO vec_samples (rowid, embedding) VALUES (?1, ?2)",
+        params![id.0, vector_bytes(vector)],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn get_vector(conn: &Connection, id: SampleId) -> Result<Option<Vec<f32>>> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT embedding FROM vec_samples WHERE rowid = ?1",
+            [id.0],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(blob.map(|b| vector_from_bytes(&b)))
+}
+
+/// Brute-force KNN over the vec0 table, optionally restricted to candidate
+/// sample ids (`rowid IN (...)` pre-filter).
+pub fn nearest(
+    conn: &Connection,
+    query: &[f32],
+    k: usize,
+    candidates: Option<&[SampleId]>,
+) -> Result<Vec<Neighbor>> {
+    check_dim(query)?;
+    if k == 0 || candidates.is_some_and(|c| c.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let mut sql =
+        String::from("SELECT rowid, distance FROM vec_samples WHERE embedding MATCH ?1 AND k = ?2");
+    if let Some(ids) = candidates {
+        // Ids are integers, so an inline list is injection-safe.
+        let list = ids
+            .iter()
+            .map(|id| id.0.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        sql.push_str(&format!(" AND rowid IN ({list})"));
+    }
+    sql.push_str(" ORDER BY distance");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![vector_bytes(query), k as i64], |r| {
+        Ok(Neighbor {
+            sample_id: SampleId(r.get(0)?),
+            distance: r.get::<_, f64>(1)? as f32,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+pub fn journal_mode(conn: &Connection) -> Result<String> {
+    Ok(conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?)
+}
+
+pub fn vec_version(conn: &Connection) -> Result<String> {
+    Ok(conn.query_row("SELECT vec_version()", [], |r| r.get(0))?)
+}

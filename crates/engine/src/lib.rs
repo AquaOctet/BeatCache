@@ -4,6 +4,12 @@
 //! search, and playback. The Tauri desktop app in `apps/desktop` is its first
 //! client; the crate has no UI dependencies so other frontends can reuse it.
 
+pub mod db;
+pub mod hash;
+pub mod path;
+
+pub use db::Library;
+
 /// Returns the engine crate version as declared in `Cargo.toml`.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
