@@ -9,10 +9,13 @@ pub mod db;
 pub mod hash;
 pub mod path;
 pub mod player;
+pub mod progress;
 pub mod scan;
 pub mod search;
 
+pub use analyze::pipeline::{Pipeline, PipelineConfig, PipelineHandle};
 pub use db::Library;
+pub use progress::Progress;
 
 /// Returns the engine crate version as declared in `Cargo.toml`.
 pub fn version() -> &'static str {

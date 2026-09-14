@@ -12,6 +12,7 @@ use super::{
 };
 use crate::hash::ContentHash;
 use crate::path::{fold_key, normalize_absolute, RelPath};
+use crate::progress::RootProgress;
 
 // ---------------------------------------------------------------------------
 // Roots
@@ -1004,4 +1005,128 @@ pub fn sample_id_by_path(
     )
     .optional()
     .map_err(Into::into)
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline stage commits and progress (U8, KTD12)
+// ---------------------------------------------------------------------------
+
+/// Commits the descriptors stage in one transaction: the descriptor columns
+/// plus the `Described` state, only when the sample is still `Listed`.
+/// Returns whether the commit applied.
+pub fn commit_descriptors(
+    conn: &mut Connection,
+    id: SampleId,
+    duration: Option<f64>,
+    d: &Descriptors,
+) -> Result<bool> {
+    let tx = conn.transaction()?;
+    let exists: Option<i64> = tx
+        .query_row("SELECT id FROM samples WHERE id = ?1", [id.0], |r| r.get(0))
+        .optional()?;
+    if exists.is_none() {
+        return Err(Error::UnknownSample(id.0));
+    }
+    let n = tx.execute(
+        "UPDATE samples SET duration = ?2, bpm = ?3, bpm_confidence = ?4, key = ?5, \
+         key_confidence = ?6, loudness_lufs = ?7, true_peak = ?8, brightness = ?9, \
+         is_loop = ?10, loop_confidence = ?11, analysis_state = 'described', \
+         failure_reason = NULL, updated_at = unixepoch() \
+         WHERE id = ?1 AND analysis_state = 'listed'",
+        params![
+            id.0,
+            duration,
+            d.bpm,
+            d.bpm_confidence,
+            d.key,
+            d.key_confidence,
+            d.loudness_lufs,
+            d.true_peak,
+            d.brightness,
+            d.is_loop.map(i64::from),
+            d.loop_confidence,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(n == 1)
+}
+
+/// Commits the embedding stage in one transaction: the vector plus the
+/// `Embedded` state, only when the sample is still `Described`. Returns
+/// whether the commit applied (nothing is written otherwise).
+pub fn commit_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Result<bool> {
+    check_dim(vector)?;
+    let tx = conn.transaction()?;
+    let n = tx.execute(
+        "UPDATE samples SET analysis_state = 'embedded', failure_reason = NULL, \
+         updated_at = unixepoch() WHERE id = ?1 AND analysis_state = 'described'",
+        [id.0],
+    )?;
+    if n == 0 {
+        let exists: Option<i64> = tx
+            .query_row("SELECT id FROM samples WHERE id = ?1", [id.0], |r| r.get(0))
+            .optional()?;
+        if exists.is_none() {
+            return Err(Error::UnknownSample(id.0));
+        }
+        return Ok(false);
+    }
+    tx.execute("DELETE FROM vec_samples WHERE rowid = ?1", [id.0])?;
+    tx.execute(
+        "INSERT INTO vec_samples (rowid, embedding) VALUES (?1, ?2)",
+        params![id.0, vector_bytes(vector)],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Per-root analysis counts over present paths (R22): waiting covers
+/// `Listed`, `Described`, and `Embedded`; done is `Categorized`; failed is
+/// `Failed`. Roots without present paths are still listed with zeros.
+pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
+    let mut by_root: std::collections::BTreeMap<i64, RootProgress> = list_roots(conn)?
+        .into_iter()
+        .map(|r| {
+            (
+                r.id.0,
+                RootProgress {
+                    root: r.id,
+                    waiting: 0,
+                    done: 0,
+                    failed: 0,
+                },
+            )
+        })
+        .collect();
+    let mut stmt = conn.prepare(
+        "SELECT p.root_id, s.analysis_state, COUNT(DISTINCT s.id) \
+         FROM paths p JOIN samples s ON s.id = p.sample_id \
+         WHERE p.present = 1 GROUP BY p.root_id, s.analysis_state",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (root, state, n) = row?;
+        let n = u64::try_from(n).unwrap_or(0);
+        let entry = by_root.entry(root).or_insert(RootProgress {
+            root: RootId(root),
+            waiting: 0,
+            done: 0,
+            failed: 0,
+        });
+        match AnalysisState::parse(&state) {
+            AnalysisState::Listed | AnalysisState::Described | AnalysisState::Embedded => {
+                entry.waiting += n
+            }
+            AnalysisState::Categorized => entry.done += n,
+            AnalysisState::Failed => entry.failed += n,
+            AnalysisState::Missing => {}
+        }
+    }
+    Ok(by_root.into_values().collect())
 }

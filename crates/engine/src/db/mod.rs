@@ -569,3 +569,31 @@ impl Library {
         self.with(|c| queries::sample_id_by_path(c, root, rel_path))
     }
 }
+
+// ---- analysis pipeline (U8) --------------------------------------------------
+
+impl Library {
+    /// Commits the descriptors stage (KTD12) in one transaction: descriptor
+    /// columns plus the `Described` state, only while the sample is still
+    /// `Listed`. Returns whether it applied.
+    pub fn commit_descriptors(
+        &self,
+        id: SampleId,
+        duration: Option<f64>,
+        descriptors: &Descriptors,
+    ) -> Result<bool> {
+        self.with(|c| queries::commit_descriptors(c, id, duration, descriptors))
+    }
+
+    /// Commits the embedding stage (KTD12) in one transaction: the vector
+    /// plus the `Embedded` state, only while the sample is still
+    /// `Described`. Returns whether it applied.
+    pub fn commit_vector(&self, id: SampleId, vector: &[f32]) -> Result<bool> {
+        self.with(|c| queries::commit_vector(c, id, vector))
+    }
+
+    /// Per-root waiting / done / failed counts over present paths (R22).
+    pub fn analysis_progress(&self) -> Result<Vec<crate::progress::RootProgress>> {
+        self.with(|c| queries::analysis_progress(c))
+    }
+}

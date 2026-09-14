@@ -16,6 +16,8 @@ pub mod descriptors;
 pub mod embedding;
 pub mod evaluate; // U7
 pub mod loopness;
+pub mod pipeline; // U8
+pub mod queue; // U8
 pub mod seed_labels; // U7
 pub mod taxonomy; // U7
 pub mod train; // U7

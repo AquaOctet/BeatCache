@@ -1,0 +1,53 @@
+//! Analysis progress (R22, KTD12): per-root counts of samples waiting,
+//! done, and failed, emitted by the pipeline at most once per interval so
+//! the UI can show partial results without being flooded.
+
+use std::time::{Duration, Instant};
+
+use crate::db::RootId;
+
+/// Default minimum spacing between two progress events.
+pub const DEFAULT_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Counts for one root over its present paths. Waiting covers the internal
+/// `Listed`, `Described`, and `Embedded` states; done is `Categorized`;
+/// failed is `Failed`. Missing samples are not counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootProgress {
+    pub root: RootId,
+    pub waiting: u64,
+    pub done: u64,
+    pub failed: u64,
+}
+
+/// Library-wide totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Totals {
+    pub waiting: u64,
+    pub done: u64,
+    pub failed: u64,
+}
+
+/// One progress event: a snapshot of every root's counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    pub roots: Vec<RootProgress>,
+    /// When the snapshot was taken.
+    pub at: Instant,
+}
+
+impl Progress {
+    /// Sums the counts over every root.
+    pub fn totals(&self) -> Totals {
+        self.roots.iter().fold(Totals::default(), |t, r| Totals {
+            waiting: t.waiting + r.waiting,
+            done: t.done + r.done,
+            failed: t.failed + r.failed,
+        })
+    }
+
+    /// Whether any root still has samples waiting.
+    pub fn is_complete(&self) -> bool {
+        self.roots.iter().all(|r| r.waiting == 0)
+    }
+}
