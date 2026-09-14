@@ -1,0 +1,13 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sample organizer engine: library scanning, analysis, search, and playback"
+
+[lib]
+name = "engine"
+path = "src/lib.rs"
+
+[dependencies]

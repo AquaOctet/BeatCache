@@ -11,3 +11,81 @@ sast:
   stage: test
 include:
 - template: Security/SAST.gitlab-ci.yml
+
+variables:
+  CARGO_HOME: $CI_PROJECT_DIR/.cargo
+  CARGO_TERM_COLOR: always
+  GIT_LFS_SKIP_SMUDGE: "1"
+
+# Shared Linux setup: Rust image plus Node 22, pnpm, git-lfs, and the
+# Tauri 2 Linux prerequisites needed to compile the src-tauri crate.
+.rust-linux:
+  image: rust:1.88
+  stage: test
+  before_script:
+    - apt-get update -qq
+    - >
+      apt-get install -y -qq --no-install-recommends
+      libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev
+      libssl-dev libayatana-appindicator3-dev librsvg2-dev git-lfs ca-certificates
+    - curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+    - apt-get install -y -qq nodejs
+    - corepack enable && corepack prepare pnpm@10.15.1 --activate
+    - git lfs install
+    - rustc --version && cargo --version && node --version && pnpm --version
+  cache:
+    key:
+      files:
+        - Cargo.lock
+    paths:
+      - .cargo/registry
+      - target/
+
+rust-test:
+  extends: .rust-linux
+  script:
+    - cargo test --workspace --locked
+
+rust-clippy:
+  extends: .rust-linux
+  script:
+    - rustup component add clippy
+    - cargo clippy --workspace --locked -- -D warnings
+
+# KTD9: licence policy. Only cargo-deny is needed here; no Tauri prerequisites.
+licence-check:
+  image: rust:1.88
+  stage: test
+  before_script:
+    - cargo install cargo-deny --locked
+  script:
+    - cargo deny check licenses
+  cache:
+    key: cargo-deny
+    paths:
+      - .cargo/bin
+
+frontend-build:
+  extends: .rust-linux
+  script:
+    - pnpm --dir apps/desktop install --frozen-lockfile
+    - pnpm --dir apps/desktop build
+
+# Windows engine tests on the GitLab.com shared Windows runner. The runner tag
+# and availability for this project are unverified, so this job is allowed to
+# fail until the first pipeline confirms it runs. Pulls LFS so the ONNX model
+# in crates/engine/models is present for later units.
+rust-test-windows:
+  stage: test
+  tags:
+    - saas-windows-medium-amd64
+  allow_failure: true
+  variables:
+    GIT_LFS_SKIP_SMUDGE: "0"
+  before_script:
+    - choco install rust-ms git-lfs -y --no-progress
+    - refreshenv
+    - git lfs install
+    - git lfs pull
+  script:
+    - cargo test -p engine --locked

@@ -1,0 +1,18 @@
+//! Sample organizer engine.
+//!
+//! A pure Rust library that owns the sample library: scanning, analysis,
+//! search, and playback. The Tauri desktop app in `apps/desktop` is its first
+//! client; the crate has no UI dependencies so other frontends can reuse it.
+
+/// Returns the engine crate version as declared in `Cargo.toml`.
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_is_non_empty() {
+        assert!(!super::version().is_empty());
+    }
+}

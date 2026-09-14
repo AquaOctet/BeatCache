@@ -1,0 +1,16 @@
+# Rust
+/target
+
+# Node
+node_modules/
+apps/desktop/dist/
+
+# Tauri
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/schemas/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
