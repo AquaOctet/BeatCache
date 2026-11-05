@@ -27,7 +27,7 @@ variables:
     - >
       apt-get install -y -qq --no-install-recommends
       libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev
-      libssl-dev libayatana-appindicator3-dev librsvg2-dev git-lfs ca-certificates
+      libssl-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev git-lfs ca-certificates
     - curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
     - apt-get install -y -qq nodejs
     - corepack enable && corepack prepare pnpm@10.15.1 --activate
@@ -57,8 +57,10 @@ licence-check:
   image: rust:1.88
   stage: test
   before_script:
-    - cargo install cargo-deny --locked
+    - export PATH="$CARGO_HOME/bin:$PATH"
+    - command -v cargo-deny || cargo install cargo-deny --locked
   script:
+    - export PATH="$CARGO_HOME/bin:$PATH"
     - cargo deny check licenses
   cache:
     key: cargo-deny
@@ -83,7 +85,7 @@ rust-test-windows:
   variables:
     GIT_LFS_SKIP_SMUDGE: "0"
   before_script:
-    - choco install rust-ms git-lfs -y --no-progress
+    - choco install rust-ms -y --no-progress
     - refreshenv
     - git lfs install --skip-repo
     - git lfs pull
@@ -105,7 +107,7 @@ windows-app-build:
   variables:
     GIT_LFS_SKIP_SMUDGE: "0"
   before_script:
-    - choco install rust-ms git-lfs nodejs-lts -y --no-progress
+    - choco install rust-ms nodejs-lts -y --no-progress
     - Import-Module "$env:ChocolateyInstall\helpers\chocolateyProfile.psm1"
     - refreshenv
     - corepack enable
