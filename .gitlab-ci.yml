@@ -31,7 +31,7 @@ variables:
     - curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
     - apt-get install -y -qq nodejs
     - corepack enable && corepack prepare pnpm@10.15.1 --activate
-    - git lfs install
+    - git lfs install --skip-repo
     - rustc --version && cargo --version && node --version && pnpm --version
   cache:
     key:
@@ -85,7 +85,7 @@ rust-test-windows:
   before_script:
     - choco install rust-ms git-lfs -y --no-progress
     - refreshenv
-    - git lfs install
+    - git lfs install --skip-repo
     - git lfs pull
   script:
     - cargo test -p engine --locked
@@ -110,7 +110,7 @@ windows-app-build:
     - refreshenv
     - corepack enable
     - corepack prepare pnpm@10.15.1 --activate
-    - git lfs install
+    - git lfs install --skip-repo
     - git lfs pull
     - rustc --version; cargo --version; node --version; pnpm --version
   script:
