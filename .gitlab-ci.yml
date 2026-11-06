@@ -78,10 +78,11 @@ frontend-build:
     - pnpm --dir apps/desktop install --frozen-lockfile
     - pnpm --dir apps/desktop build
 
-# Windows engine tests on the GitLab.com shared Windows runner. The runner tag
-# and availability for this project are unverified, so this job is allowed to
-# fail until the first pipeline confirms it runs. Pulls LFS so the ONNX model
-# in crates/engine/models is present for later units.
+# Windows engine tests on the GitLab.com shared Windows runner (confirmed
+# working 2026-11-05, about 30 minutes without a cache). Still allowed to
+# fail because the Chocolatey feed answers 504 now and then; a red run here
+# is worth reading, not ignoring. Pulls LFS so the ONNX model in
+# crates/engine/models is present for the embedding tests.
 rust-test-windows:
   stage: test
   tags:
@@ -98,13 +99,12 @@ rust-test-windows:
   script:
     - cargo test -p engine --locked
 
-# U12: Windows app build on the same shared Windows runner. Same caveat as
-# rust-test-windows: the runner tag and availability are unverified, so the
-# job may fail until the first pipeline confirms it runs. Installs Rust, Node
-# 22, and pnpm, pulls LFS (the ONNX model is a bundle resource), runs the
-# engine tests, and bundles the app. The workspace target directory is at the
-# repo root, so the MSI and NSIS installers land under target/release/bundle;
-# the src-tauri path is listed too in case the Tauri CLI relocates it.
+# U12: Windows app build on the same shared Windows runner (confirmed
+# working 2026-11-05, about 40 minutes). Same Chocolatey caveat as
+# rust-test-windows, hence allow_failure. Installs Rust, Node 22, and pnpm,
+# pulls LFS (the ONNX model is a bundle resource), runs the engine tests,
+# and bundles the app. The workspace target directory is at the
+# repo root, so the MSI and NSIS installers land under target/release/bundle.
 windows-app-build:
   stage: test
   tags:
@@ -136,5 +136,3 @@ windows-app-build:
     paths:
       - target/release/bundle/msi/*.msi
       - target/release/bundle/nsis/*.exe
-      - apps/desktop/src-tauri/target/release/bundle/msi/*.msi
-      - apps/desktop/src-tauri/target/release/bundle/nsis/*.exe

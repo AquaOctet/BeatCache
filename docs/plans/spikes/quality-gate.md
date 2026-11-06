@@ -16,7 +16,7 @@ the bug was in engine code, and re-run the row.
 | Default library DB (`Library::default_db_path`, `directories::ProjectDirs::from("", "", "SampleOrganizer").data_local_dir()/library.db`) | `~/Library/Application Support/SampleOrganizer/library.db` | `%LOCALAPPDATA%\SampleOrganizer\data\library.db` (usually `C:\Users\<you>\AppData\Local\SampleOrganizer\data\library.db`) |
 | Dev launch | `pnpm --dir apps/desktop tauri dev` | same, from a Developer PowerShell with Rust, Node 22, and pnpm 10 on PATH |
 | Release build | `pnpm --dir apps/desktop tauri build` -> `target/release/bundle/{macos,dmg}` | `pnpm --dir apps/desktop tauri build` -> `target/release/bundle/{msi,nsis}` |
-| CI Windows build | n/a | `windows-app-build` job in `.gitlab-ci.yml` (allow_failure until the shared Windows runner is confirmed); downloads the `.msi`/`.exe` from the job artifacts |
+| CI Windows build | n/a | `windows-app-build` job in `.gitlab-ci.yml` (shared runner confirmed 2026-11-05; the engine suite passes on Windows there); download the `.msi`/`.exe` from the job artifacts, kept two weeks |
 | Evaluate binary | `cargo run -p engine --bin evaluate -- ...` | same (`cargo run -p engine --bin evaluate -- ...`); replace `docs/plans/spikes/labels.csv` with a backslash path if your shell needs it |
 
 The Linux default is `~/.local/share/sampleorganizer/library.db` for
