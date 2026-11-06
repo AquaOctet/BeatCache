@@ -364,8 +364,10 @@ fn default_database_lives_in_app_data_not_in_a_root() {
     let path = Library::default_db_path().unwrap();
     assert_eq!(path.file_name().unwrap(), "library.db");
     assert!(path.is_absolute());
-    let s = path.to_string_lossy();
-    assert!(s.contains("SampleOrganizer"), "unexpected location: {s}");
+    // `directories` keeps the app name's case on macOS and Windows and
+    // lowercases it on Linux (`~/.local/share/sampleorganizer`).
+    let s = path.to_string_lossy().to_lowercase();
+    assert!(s.contains("sampleorganizer"), "unexpected location: {s}");
 }
 
 #[test]

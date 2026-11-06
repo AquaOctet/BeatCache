@@ -19,7 +19,7 @@ the bug was in engine code, and re-run the row.
 | CI Windows build | n/a | `windows-app-build` job in `.gitlab-ci.yml` (allow_failure until the shared Windows runner is confirmed); downloads the `.msi`/`.exe` from the job artifacts |
 | Evaluate binary | `cargo run -p engine --bin evaluate -- ...` | same (`cargo run -p engine --bin evaluate -- ...`); replace `docs/plans/spikes/labels.csv` with a backslash path if your shell needs it |
 
-The Linux default is `~/.local/share/SampleOrganizer/library.db` for
+The Linux default is `~/.local/share/sampleorganizer/library.db` for
 completeness; Linux is not a target platform.
 
 ## 1. Windows acceptance pass (SC3) - PENDING owner
