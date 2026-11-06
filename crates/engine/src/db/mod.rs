@@ -1,0 +1,617 @@
+//! The library store (KTD5): one SQLite database in WAL mode holding roots,
+//! samples, paths, analysis state, descriptors, categories, corrections, and
+//! sqlite-vec vectors. [`Library`] is the only public entry point; every SQL
+//! statement lives in [`queries`].
+
+mod migrations;
+mod queries;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, Once};
+
+use rusqlite::Connection;
+
+use crate::hash::ContentHash;
+
+pub use migrations::CURRENT_VERSION as SCHEMA_VERSION;
+
+/// Dimension of the embedding vectors stored in `vec_samples`.
+pub const VECTOR_DIM: usize = 960;
+
+/// Application name used for the platform app-data directory.
+pub const APP_NAME: &str = "SampleOrganizer";
+
+/// File name of the database inside the app-data directory.
+pub const DB_FILE_NAME: &str = "library.db";
+
+/// Errors from the library store.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("no application data directory is available on this system")]
+    NoAppDataDir,
+    #[error("root {new} is inside existing root {existing}; nested roots are not allowed")]
+    RootInsideExisting { new: String, existing: String },
+    #[error("root {new} contains existing root {existing}; overlapping roots are not allowed")]
+    RootContainsExisting { new: String, existing: String },
+    #[error("root {0} is already in the library")]
+    RootAlreadyExists(String),
+    #[error("unknown root id {0}")]
+    UnknownRoot(i64),
+    #[error("unknown sample id {0}")]
+    UnknownSample(i64),
+    #[error("unknown path {rel_path:?} in root {root}")]
+    UnknownPath { root: i64, rel_path: String },
+    #[error("vector has {got} dimensions, expected {expected}")]
+    VectorDimension { expected: usize, got: usize },
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Integer primary key of a `roots` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RootId(pub i64);
+
+/// Integer primary key of a `samples` row; also the `vec_samples` rowid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SampleId(pub i64);
+
+/// Per-root availability (KTD12). `Removed` is part of the state model; the
+/// store drops removed roots' rows rather than keeping them, so it is never
+/// read back from the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RootState {
+    Available,
+    Offline,
+    Removed,
+}
+
+impl RootState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RootState::Available => "available",
+            RootState::Offline => "offline",
+            RootState::Removed => "removed",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "offline" => RootState::Offline,
+            "removed" => RootState::Removed,
+            _ => RootState::Available,
+        }
+    }
+}
+
+/// Per-sample analysis state (KTD12, R22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnalysisState {
+    Listed,
+    Described,
+    Embedded,
+    Categorized,
+    Failed,
+    Missing,
+}
+
+impl AnalysisState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AnalysisState::Listed => "listed",
+            AnalysisState::Described => "described",
+            AnalysisState::Embedded => "embedded",
+            AnalysisState::Categorized => "categorized",
+            AnalysisState::Failed => "failed",
+            AnalysisState::Missing => "missing",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "described" => AnalysisState::Described,
+            "embedded" => AnalysisState::Embedded,
+            "categorized" => AnalysisState::Categorized,
+            "failed" => AnalysisState::Failed,
+            "missing" => AnalysisState::Missing,
+            _ => AnalysisState::Listed,
+        }
+    }
+}
+
+/// A registered root folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    pub id: RootId,
+    /// Normalized absolute path (forward slashes, NFC).
+    pub path: PathBuf,
+    pub state: RootState,
+}
+
+/// Audio descriptors produced by the analysis pipeline.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Descriptors {
+    pub bpm: Option<f64>,
+    pub bpm_confidence: Option<f64>,
+    pub key: Option<String>,
+    pub key_confidence: Option<f64>,
+    pub loudness_lufs: Option<f64>,
+    pub true_peak: Option<f64>,
+    pub brightness: Option<f64>,
+    pub is_loop: Option<bool>,
+    pub loop_confidence: Option<f64>,
+}
+
+/// A `samples` row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sample {
+    pub id: SampleId,
+    pub content_hash: ContentHash,
+    pub size: u64,
+    pub duration: Option<f64>,
+    pub analysis_state: AnalysisState,
+    pub failure_reason: Option<String>,
+    pub descriptors: Descriptors,
+    pub category: Option<String>,
+    pub category_confidence: Option<f64>,
+    pub corrected_category: Option<String>,
+}
+
+/// A `paths` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathEntry {
+    pub sample_id: SampleId,
+    pub root_id: RootId,
+    /// Relative to the root: forward slashes, NFC, original case.
+    pub rel_path: String,
+    pub mtime: i64,
+    pub present: bool,
+}
+
+/// A `paths` row joined with its sample's size, as the scanner's reconcile
+/// pass sees it (KTD7): enough to decide from (rel_path, size, mtime)
+/// whether a file must be rehashed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPath {
+    pub sample_id: SampleId,
+    /// Relative to the root: forward slashes, NFC, original case.
+    pub rel_path: String,
+    pub mtime: i64,
+    pub size: u64,
+    pub present: bool,
+}
+
+/// One row of a listing: a present path and its sample's state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleEntry {
+    pub sample_id: SampleId,
+    pub rel_path: String,
+    pub analysis_state: AnalysisState,
+}
+
+/// What the scanner saw for one file.
+#[derive(Debug, Clone)]
+pub struct Observation<'a> {
+    pub root: RootId,
+    /// Path relative to the root; normalized by the store.
+    pub rel_path: &'a str,
+    pub hash: ContentHash,
+    /// Modification time as Unix seconds.
+    pub mtime: i64,
+}
+
+/// How an observation changed the library (KTD6 identity rules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObserveOutcome {
+    /// New content: a new sample row entered `Listed`.
+    Added { sample: SampleId },
+    /// Same content, same path: metadata refreshed only.
+    Unchanged { sample: SampleId },
+    /// Same content at a new path while its old path is already gone.
+    Moved { sample: SampleId },
+    /// Same content at an additional present path.
+    Duplicate { sample: SampleId },
+    /// The path now holds different content; the old row lost this path.
+    ContentChanged {
+        old_sample: SampleId,
+        new_sample: SampleId,
+    },
+}
+
+/// One KNN hit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Neighbor {
+    pub sample_id: SampleId,
+    pub distance: f32,
+}
+
+/// Registers sqlite-vec as an auto extension so every connection opened
+/// afterwards has `vec0` and `vec_*` functions. Safe to call repeatedly.
+fn register_sqlite_vec() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        type Init = unsafe extern "C" fn(
+            *mut rusqlite::ffi::sqlite3,
+            *mut *mut std::os::raw::c_char,
+            *const rusqlite::ffi::sqlite3_api_routines,
+        ) -> std::os::raw::c_int;
+        // SAFETY: sqlite3_vec_init is sqlite-vec's extension entry point with
+        // the sqlite3_loadext_entry signature; the crate declares it without
+        // arguments only because it never calls it from Rust.
+        unsafe {
+            let init: Init =
+                std::mem::transmute::<unsafe extern "C" fn(), Init>(sqlite_vec::sqlite3_vec_init);
+            rusqlite::ffi::sqlite3_auto_extension(Some(init));
+        }
+    });
+}
+
+/// Handle to the library database. One connection per `Library`, guarded by
+/// a mutex so the handle is `Send + Sync`; open a second `Library` on the
+/// same path for concurrent readers (WAL).
+pub struct Library {
+    conn: Mutex<Connection>,
+    path: PathBuf,
+}
+
+impl std::fmt::Debug for Library {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Library").field("path", &self.path).finish()
+    }
+}
+
+impl Library {
+    /// The default database location: `<platform app-data>/SampleOrganizer/library.db`
+    /// (macOS: `~/Library/Application Support/SampleOrganizer/library.db`,
+    /// Windows: `%LOCALAPPDATA%\SampleOrganizer\library.db`). Never inside a
+    /// sample root.
+    pub fn default_db_path() -> Result<PathBuf> {
+        let dirs = directories::ProjectDirs::from("", "", APP_NAME).ok_or(Error::NoAppDataDir)?;
+        Ok(dirs.data_local_dir().join(DB_FILE_NAME))
+    }
+
+    /// Opens (creating if needed) the database at the default location.
+    pub fn open_default() -> Result<Self> {
+        Self::open(&Self::default_db_path()?)
+    }
+
+    /// Opens (creating if needed) the database at `path`, creating parent
+    /// directories, enabling WAL, and applying pending migrations.
+    pub fn open(path: &Path) -> Result<Self> {
+        register_sqlite_vec();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; \
+             PRAGMA synchronous = NORMAL; \
+             PRAGMA busy_timeout = 5000; \
+             PRAGMA foreign_keys = ON;",
+        )?;
+        migrations::migrate(&mut conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Where this library's database file lives.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+
+    // -- roots --------------------------------------------------------------
+
+    /// Registers a root folder. Rejects a duplicate, a folder inside an
+    /// existing root, and a folder containing an existing root (R4).
+    pub fn add_root(&self, path: &Path) -> Result<RootId> {
+        self.with(|c| queries::add_root(c, path))
+    }
+
+    /// Removes a root, its path rows, and any samples left without a path.
+    pub fn remove_root(&self, id: RootId) -> Result<()> {
+        self.with(|c| queries::remove_root(c, id))
+    }
+
+    pub fn list_roots(&self) -> Result<Vec<Root>> {
+        self.with(|c| queries::list_roots(c))
+    }
+
+    pub fn get_root(&self, id: RootId) -> Result<Option<Root>> {
+        self.with(|c| queries::get_root(c, id))
+    }
+
+    pub fn set_root_state(&self, id: RootId, state: RootState) -> Result<()> {
+        self.with(|c| queries::set_root_state(c, id, state))
+    }
+
+    /// Joins a root's path with a stored relative path.
+    pub fn full_path(&self, root: RootId, rel_path: &str) -> Result<PathBuf> {
+        let root = self.get_root(root)?.ok_or(Error::UnknownRoot(root.0))?;
+        Ok(root.path.join(rel_path))
+    }
+
+    // -- identity -----------------------------------------------------------
+
+    /// Applies a scan observation under the KTD6 identity rules.
+    pub fn observe(&self, obs: &Observation<'_>) -> Result<ObserveOutcome> {
+        self.with(|c| queries::observe(c, obs))
+    }
+
+    /// Records that a path is no longer on disk. The sample becomes `Missing`
+    /// when none of its paths is present.
+    pub fn mark_path_missing(&self, root: RootId, rel_path: &str) -> Result<()> {
+        self.with(|c| queries::mark_path_missing(c, root, rel_path))
+    }
+
+    /// Deletes samples that have no path rows at all (with their vectors and
+    /// corrections). Returns how many were removed.
+    pub fn purge_orphans(&self) -> Result<usize> {
+        self.with(queries::purge_orphans)
+    }
+
+    // -- samples ------------------------------------------------------------
+
+    pub fn get_sample(&self, id: SampleId) -> Result<Option<Sample>> {
+        self.with(|c| queries::get_sample(c, id))
+    }
+
+    pub fn get_sample_by_hash(&self, hash: &ContentHash) -> Result<Option<Sample>> {
+        self.with(|c| queries::get_sample_by_hash(c, hash))
+    }
+
+    pub fn sample_count(&self) -> Result<u64> {
+        self.with(|c| queries::sample_count(c))
+    }
+
+    pub fn set_analysis_state(
+        &self,
+        id: SampleId,
+        state: AnalysisState,
+        failure_reason: Option<&str>,
+    ) -> Result<()> {
+        self.with(|c| queries::set_analysis_state(c, id, state, failure_reason))
+    }
+
+    pub fn set_descriptors(
+        &self,
+        id: SampleId,
+        duration: Option<f64>,
+        descriptors: &Descriptors,
+    ) -> Result<()> {
+        self.with(|c| queries::set_descriptors(c, id, duration, descriptors))
+    }
+
+    pub fn set_category(&self, id: SampleId, category: &str, confidence: f64) -> Result<()> {
+        self.with(|c| queries::set_category(c, id, category, confidence))
+    }
+
+    /// Records a producer correction (`None` clears it) in the history table
+    /// and on the sample row.
+    pub fn correct_category(&self, id: SampleId, category: Option<&str>) -> Result<()> {
+        self.with(|c| queries::correct_category(c, id, category))
+    }
+
+    pub fn paths_for_sample(&self, id: SampleId) -> Result<Vec<PathEntry>> {
+        self.with(|c| queries::paths_for_sample(c, id))
+    }
+
+    /// Every path row in a root (present or not) with its sample's size,
+    /// ordered by path; the scanner's reconcile input.
+    pub fn paths_in_root(&self, root: RootId) -> Result<Vec<StoredPath>> {
+        self.with(|c| queries::paths_in_root(c, root))
+    }
+
+    /// Present, non-missing samples under a root, optionally filtered by a
+    /// case-insensitive relative-path prefix, ordered by path.
+    pub fn list_samples(&self, root: RootId, prefix: Option<&str>) -> Result<Vec<SampleEntry>> {
+        self.with(|c| queries::list_samples(c, root, prefix))
+    }
+
+    // -- vectors ------------------------------------------------------------
+
+    /// Stores (or replaces) a sample's `VECTOR_DIM`-float embedding.
+    pub fn store_vector(&self, id: SampleId, vector: &[f32]) -> Result<()> {
+        self.with(|c| queries::store_vector(c, id, vector))
+    }
+
+    pub fn get_vector(&self, id: SampleId) -> Result<Option<Vec<f32>>> {
+        self.with(|c| queries::get_vector(c, id))
+    }
+
+    /// The `k` nearest stored vectors to `query`, optionally restricted to
+    /// `candidates`, nearest first.
+    pub fn nearest(
+        &self,
+        query: &[f32],
+        k: usize,
+        candidates: Option<&[SampleId]>,
+    ) -> Result<Vec<Neighbor>> {
+        self.with(|c| queries::nearest(c, query, k, candidates))
+    }
+
+    // -- diagnostics --------------------------------------------------------
+
+    /// The active journal mode (`"wal"` once opened through this type).
+    pub fn journal_mode(&self) -> Result<String> {
+        self.with(|c| queries::journal_mode(c))
+    }
+
+    /// The loaded sqlite-vec version string.
+    pub fn vec_version(&self) -> Result<String> {
+        self.with(|c| queries::vec_version(c))
+    }
+
+    /// The schema version recorded in the database.
+    pub fn schema_version(&self) -> Result<i64> {
+        self.with(|c| migrations::current_version(c))
+    }
+}
+
+// ---- search (U9) ----------------------------------------------------------
+
+use crate::search::{Filter, FolderNode, Page, Scope, SimilarResult, Sort};
+
+impl Library {
+    /// Lists the paths in `scope` that match `filter`, sorted and paged.
+    /// Missing samples are hidden unless the filter asks for them (AE8).
+    pub fn search(
+        &self,
+        scope: &Scope,
+        filter: &Filter,
+        sort: Sort,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page> {
+        self.with(|c| queries::search(c, scope, filter, sort, offset, limit))
+    }
+
+    /// The `k` samples in `scope` nearest to `reference`'s vector, nearest
+    /// first, excluding the reference and missing samples; identical files
+    /// share one sample row and so appear once. `None` when the reference
+    /// has no vector (or does not exist).
+    pub fn similar(
+        &self,
+        reference: SampleId,
+        scope: &Scope,
+        k: usize,
+    ) -> Result<Option<SimilarResult>> {
+        self.with(|c| queries::similar(c, reference, scope, k))
+    }
+
+    /// Child folders of `prefix` (or of the root) with descendant sample and
+    /// analysis-state counts, sorted by name (R22).
+    pub fn folder_tree(&self, root: RootId, prefix: Option<&str>) -> Result<Vec<FolderNode>> {
+        self.with(|c| queries::folder_tree(c, root, prefix))
+    }
+
+    /// The samples with the given ids in one query (chunked for large
+    /// lists), ascending by id; unknown ids are skipped.
+    pub fn samples_by_ids(&self, ids: &[SampleId]) -> Result<Vec<Sample>> {
+        self.with(|c| queries::samples_by_ids(c, ids))
+    }
+
+    /// Every path row of the given samples in one query (chunked for large
+    /// lists), ordered by sample id and then as [`Library::paths_for_sample`]
+    /// orders them.
+    pub fn paths_for_samples(&self, ids: &[SampleId]) -> Result<Vec<PathEntry>> {
+        self.with(|c| queries::paths_for_samples(c, ids))
+    }
+}
+
+// ---- category head (U7) ----------------------------------------------------
+
+/// The persisted category head (KTD4): serialized weights plus bookkeeping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredHead {
+    /// Increments on every training run.
+    pub version: i64,
+    /// Serialized weights; see `analyze::train::Weights::to_bytes`.
+    pub weights: Vec<u8>,
+    /// Newest `corrections` row id that was part of the training set.
+    pub last_correction_id: i64,
+    /// Unix seconds.
+    pub trained_at: i64,
+}
+
+/// One stored vector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorRow {
+    pub sample_id: SampleId,
+    pub vector: Vec<f32>,
+}
+
+impl Library {
+    /// The persisted category head, if one has been trained.
+    pub fn load_head(&self) -> Result<Option<StoredHead>> {
+        self.with(|c| queries::load_head(c))
+    }
+
+    /// Replaces the persisted category head.
+    pub fn store_head(&self, head: &StoredHead) -> Result<()> {
+        self.with(|c| queries::store_head(c, head))
+    }
+
+    /// Id of the newest correction, or 0 when there are none.
+    pub fn latest_correction_id(&self) -> Result<i64> {
+        self.with(|c| queries::latest_correction_id(c))
+    }
+
+    /// Number of corrections recorded after the given correction id.
+    pub fn corrections_after(&self, after: i64) -> Result<u64> {
+        self.with(|c| queries::corrections_after(c, after))
+    }
+
+    /// Samples in any of `states`, ordered by id.
+    pub fn samples_in_states(&self, states: &[AnalysisState]) -> Result<Vec<Sample>> {
+        self.with(|c| queries::samples_in_states(c, states))
+    }
+
+    /// Samples with a `corrected_category`, ordered by id.
+    pub fn corrected_samples(&self) -> Result<Vec<Sample>> {
+        self.with(|c| queries::corrected_samples(c))
+    }
+
+    /// Every stored vector.
+    pub fn all_vectors(&self) -> Result<Vec<VectorRow>> {
+        self.with(|c| queries::all_vectors(c))
+    }
+
+    /// Every present path as `(sample id, relative path)`.
+    pub fn present_paths(&self) -> Result<Vec<(SampleId, String)>> {
+        self.with(|c| queries::present_paths(c))
+    }
+
+    /// Commits the category stage: prediction (`None` = uncertain), its
+    /// confidence, and the `Categorized` state.
+    pub fn set_prediction(
+        &self,
+        id: SampleId,
+        category: Option<&str>,
+        confidence: f64,
+    ) -> Result<()> {
+        self.with(|c| queries::set_prediction(c, id, category, confidence))
+    }
+
+    /// The sample stored at a path in a root, if any.
+    pub fn sample_id_by_path(&self, root: RootId, rel_path: &str) -> Result<Option<SampleId>> {
+        self.with(|c| queries::sample_id_by_path(c, root, rel_path))
+    }
+}
+
+// ---- analysis pipeline (U8) --------------------------------------------------
+
+impl Library {
+    /// Commits the descriptors stage (KTD12) in one transaction: descriptor
+    /// columns plus the `Described` state, only while the sample is still
+    /// `Listed`. Returns whether it applied.
+    pub fn commit_descriptors(
+        &self,
+        id: SampleId,
+        duration: Option<f64>,
+        descriptors: &Descriptors,
+    ) -> Result<bool> {
+        self.with(|c| queries::commit_descriptors(c, id, duration, descriptors))
+    }
+
+    /// Commits the embedding stage (KTD12) in one transaction: the vector
+    /// plus the `Embedded` state, only while the sample is still
+    /// `Described`. Returns whether it applied.
+    pub fn commit_vector(&self, id: SampleId, vector: &[f32]) -> Result<bool> {
+        self.with(|c| queries::commit_vector(c, id, vector))
+    }
+
+    /// Per-root waiting / done / failed counts over present paths (R22).
+    pub fn analysis_progress(&self) -> Result<Vec<crate::progress::RootProgress>> {
+        self.with(|c| queries::analysis_progress(c))
+    }
+}

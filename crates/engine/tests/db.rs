@@ -1,0 +1,396 @@
+//! Integration tests for the library store: identity rules (KTD6), path
+//! normalization (KTD13), root management (R4), WAL concurrency (KTD5, R15),
+//! and sqlite-vec vector storage (KTD5).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use engine::db::{
+    AnalysisState, Library, Observation, ObserveOutcome, RootId, RootState, SampleId, VECTOR_DIM,
+};
+use engine::hash::content_hash;
+use engine::path::{fold_key, RelPath};
+use tempfile::TempDir;
+
+struct Fixture {
+    _tmp: TempDir,
+    db_path: PathBuf,
+    roots: PathBuf,
+    lib: Library,
+}
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("appdata").join("library.db");
+    let roots = tmp.path().join("roots");
+    fs::create_dir_all(&roots).unwrap();
+    let lib = Library::open(&db_path).unwrap();
+    Fixture {
+        _tmp: tmp,
+        db_path,
+        roots,
+        lib,
+    }
+}
+
+fn write_file(root: &Path, rel: &str, content: &[u8]) -> PathBuf {
+    let full = root.join(rel);
+    fs::create_dir_all(full.parent().unwrap()).unwrap();
+    fs::write(&full, content).unwrap();
+    full
+}
+
+fn observe(lib: &Library, root: RootId, root_dir: &Path, rel: &str) -> ObserveOutcome {
+    let full = root_dir.join(rel);
+    let hash = content_hash(&full).unwrap();
+    let mtime = fs::metadata(&full)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    lib.observe(&Observation {
+        root,
+        rel_path: rel,
+        hash,
+        mtime,
+    })
+    .unwrap()
+}
+
+#[test]
+fn identical_content_in_two_folders_shares_one_sample_row() {
+    let f = fixture();
+    let root_dir = f.roots.join("Packs");
+    write_file(&root_dir, "A/kick.wav", b"same bytes");
+    write_file(&root_dir, "B/kick copy.wav", b"same bytes");
+    let root = f.lib.add_root(&root_dir).unwrap();
+
+    let first = observe(&f.lib, root, &root_dir, "A/kick.wav");
+    let second = observe(&f.lib, root, &root_dir, "B/kick copy.wav");
+
+    let ObserveOutcome::Added { sample } = first else {
+        panic!("first observation should add a sample, got {first:?}");
+    };
+    assert_eq!(second, ObserveOutcome::Duplicate { sample });
+
+    let listing = f.lib.list_samples(root, None).unwrap();
+    assert_eq!(listing.len(), 2, "two paths rows expected");
+    assert!(listing.iter().all(|e| e.sample_id == sample));
+    let paths = f.lib.paths_for_sample(sample).unwrap();
+    assert_eq!(paths.len(), 2);
+    assert_eq!(f.lib.sample_count().unwrap(), 1);
+}
+
+#[test]
+fn rename_updates_path_and_keeps_analysis_state() {
+    let f = fixture();
+    let root_dir = f.roots.join("Packs");
+    write_file(&root_dir, "old name.wav", b"kick content");
+    let root = f.lib.add_root(&root_dir).unwrap();
+    let ObserveOutcome::Added { sample } = observe(&f.lib, root, &root_dir, "old name.wav") else {
+        panic!("expected Added");
+    };
+    f.lib
+        .set_analysis_state(sample, AnalysisState::Categorized, None)
+        .unwrap();
+
+    // The scanner notices the old path is gone, then sees the new one.
+    fs::rename(root_dir.join("old name.wav"), root_dir.join("new name.wav")).unwrap();
+    f.lib.mark_path_missing(root, "old name.wav").unwrap();
+    assert_eq!(
+        f.lib.get_sample(sample).unwrap().unwrap().analysis_state,
+        AnalysisState::Missing
+    );
+
+    let outcome = observe(&f.lib, root, &root_dir, "new name.wav");
+    assert_eq!(outcome, ObserveOutcome::Moved { sample });
+
+    let s = f.lib.get_sample(sample).unwrap().unwrap();
+    assert_eq!(s.analysis_state, AnalysisState::Categorized);
+    let paths = f.lib.paths_for_sample(sample).unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].rel_path, "new name.wav");
+    assert!(paths[0].present);
+    assert_eq!(f.lib.sample_count().unwrap(), 1);
+}
+
+#[test]
+fn content_change_creates_new_listed_row_and_orphans_old() {
+    let f = fixture();
+    let root_dir = f.roots.join("Packs");
+    write_file(&root_dir, "snare.wav", b"version one");
+    let root = f.lib.add_root(&root_dir).unwrap();
+    let ObserveOutcome::Added { sample: old } = observe(&f.lib, root, &root_dir, "snare.wav")
+    else {
+        panic!("expected Added");
+    };
+    f.lib
+        .set_analysis_state(old, AnalysisState::Categorized, None)
+        .unwrap();
+
+    write_file(&root_dir, "snare.wav", b"version two, different bytes");
+    let outcome = observe(&f.lib, root, &root_dir, "snare.wav");
+    let ObserveOutcome::ContentChanged {
+        old_sample,
+        new_sample,
+    } = outcome
+    else {
+        panic!("expected ContentChanged, got {outcome:?}");
+    };
+    assert_eq!(old_sample, old);
+    assert_ne!(new_sample, old);
+
+    let new = f.lib.get_sample(new_sample).unwrap().unwrap();
+    assert_eq!(new.analysis_state, AnalysisState::Listed);
+    let old_row = f.lib.get_sample(old).unwrap().unwrap();
+    assert_eq!(old_row.analysis_state, AnalysisState::Missing);
+    assert!(f.lib.paths_for_sample(old).unwrap().is_empty());
+    assert_eq!(f.lib.paths_for_sample(new_sample).unwrap().len(), 1);
+
+    let purged = f.lib.purge_orphans().unwrap();
+    assert_eq!(purged, 1);
+    assert!(f.lib.get_sample(old).unwrap().is_none());
+    assert!(f.lib.get_sample(new_sample).unwrap().is_some());
+}
+
+#[test]
+fn nested_and_overlapping_roots_are_rejected() {
+    let f = fixture();
+    let samples = f.roots.join("Samples");
+    let drums = samples.join("Drums");
+    let samples_other = f.roots.join("Samples2");
+    fs::create_dir_all(&drums).unwrap();
+    fs::create_dir_all(&samples_other).unwrap();
+
+    f.lib.add_root(&samples).unwrap();
+    let err = f.lib.add_root(&drums).unwrap_err();
+    assert!(
+        err.to_string().contains("inside existing root"),
+        "unexpected message: {err}"
+    );
+    let err = f.lib.add_root(&samples).unwrap_err();
+    assert!(
+        err.to_string().contains("already"),
+        "unexpected message: {err}"
+    );
+    // A sibling whose name merely shares a prefix is fine.
+    f.lib.add_root(&samples_other).unwrap();
+
+    // Reverse: adding a parent of an existing root.
+    let err = f.lib.add_root(&f.roots).unwrap_err();
+    assert!(
+        err.to_string().contains("contains existing root"),
+        "unexpected message: {err}"
+    );
+    assert_eq!(f.lib.list_roots().unwrap().len(), 2);
+}
+
+#[test]
+fn removing_a_root_purges_only_its_orphans() {
+    let f = fixture();
+    let a_dir = f.roots.join("A");
+    let b_dir = f.roots.join("B");
+    write_file(&a_dir, "shared.wav", b"shared content");
+    write_file(&a_dir, "only-a.wav", b"only in a");
+    write_file(&b_dir, "shared.wav", b"shared content");
+    write_file(&b_dir, "only-b.wav", b"only in b");
+    let a = f.lib.add_root(&a_dir).unwrap();
+    let b = f.lib.add_root(&b_dir).unwrap();
+    let ObserveOutcome::Added { sample: shared } = observe(&f.lib, a, &a_dir, "shared.wav") else {
+        panic!("expected Added");
+    };
+    let ObserveOutcome::Added { sample: only_a } = observe(&f.lib, a, &a_dir, "only-a.wav") else {
+        panic!("expected Added");
+    };
+    assert_eq!(
+        observe(&f.lib, b, &b_dir, "shared.wav"),
+        ObserveOutcome::Duplicate { sample: shared }
+    );
+    let ObserveOutcome::Added { sample: only_b } = observe(&f.lib, b, &b_dir, "only-b.wav") else {
+        panic!("expected Added");
+    };
+    f.lib.store_vector(shared, &[0.5; VECTOR_DIM]).unwrap();
+    f.lib.store_vector(only_a, &[0.25; VECTOR_DIM]).unwrap();
+
+    f.lib.remove_root(a).unwrap();
+
+    assert_eq!(f.lib.list_roots().unwrap().len(), 1);
+    assert!(f.lib.get_sample(only_a).unwrap().is_none());
+    assert!(f.lib.get_vector(only_a).unwrap().is_none());
+    assert!(f.lib.get_sample(shared).unwrap().is_some());
+    assert!(f.lib.get_vector(shared).unwrap().is_some());
+    assert!(f.lib.get_sample(only_b).unwrap().is_some());
+    assert_eq!(f.lib.paths_for_sample(shared).unwrap().len(), 1);
+    assert_eq!(f.lib.list_samples(b, None).unwrap().len(), 2);
+    assert_eq!(f.lib.list_samples(a, None).unwrap().len(), 0);
+}
+
+#[test]
+fn root_state_round_trips() {
+    let f = fixture();
+    let dir = f.roots.join("Ext");
+    let id = f.lib.add_root(&dir).unwrap();
+    assert_eq!(f.lib.list_roots().unwrap()[0].state, RootState::Available);
+    f.lib.set_root_state(id, RootState::Offline).unwrap();
+    assert_eq!(f.lib.list_roots().unwrap()[0].state, RootState::Offline);
+}
+
+#[test]
+fn path_normalization_follows_ktd13() {
+    let win = RelPath::new(r"C:\Packs\Kick 01.WAV");
+    let posix = RelPath::new("/Packs/kick 01.wav");
+    assert_eq!(win.as_str(), "Packs/Kick 01.WAV");
+    assert_eq!(posix.as_str(), "Packs/kick 01.wav");
+    assert_ne!(
+        win.as_str(),
+        posix.as_str(),
+        "case is preserved for display"
+    );
+    assert_eq!(win.key(), posix.key(), "comparison is case-insensitive");
+    assert!(win.eq_ignore_case(&posix));
+
+    // NFD (e + combining acute) and NFC (precomposed e-acute) compare equal.
+    let nfd = RelPath::new("Loops/Caf\u{0065}\u{0301}.wav");
+    let nfc = RelPath::new("Loops/Caf\u{00e9}.wav");
+    assert_eq!(nfd.as_str(), nfc.as_str());
+    assert_eq!(nfd.key(), nfc.key());
+    assert_eq!(fold_key("ÄBC"), fold_key("äbc"));
+
+    // Relative to a root.
+    let rel = RelPath::relative_to(
+        Path::new("/Samples/Drums"),
+        Path::new("/Samples/Drums/808/kick.wav"),
+    )
+    .unwrap();
+    assert_eq!(rel.as_str(), "808/kick.wav");
+    assert!(
+        RelPath::relative_to(Path::new("/Samples/Drums"), Path::new("/Other/kick.wav")).is_none()
+    );
+
+    // The database applies the same rule: NFD and NFC observations hit one path row.
+    let f = fixture();
+    let dir = f.roots.join("U");
+    write_file(&dir, "Caf\u{00e9}.wav", b"cafe");
+    let root = f.lib.add_root(&dir).unwrap();
+    observe(&f.lib, root, &dir, "Caf\u{00e9}.wav");
+    let listing = f.lib.list_samples(root, Some("caf")).unwrap();
+    assert_eq!(listing.len(), 1);
+    assert_eq!(listing[0].rel_path, "Caf\u{00e9}.wav");
+    let full = f.lib.full_path(root, &listing[0].rel_path).unwrap();
+    assert_eq!(full, dir.join("Caf\u{00e9}.wav"));
+}
+
+#[test]
+fn second_connection_reads_while_first_holds_write_transaction() {
+    let f = fixture();
+    let dir = f.roots.join("R");
+    let root = f.lib.add_root(&dir).unwrap();
+    write_file(&dir, "x.wav", b"x");
+    observe(&f.lib, root, &dir, "x.wav");
+
+    // Hold an open write transaction on a raw connection, as the app would
+    // while the plugin reads concurrently (KTD5, R15).
+    let writer = rusqlite::Connection::open(&f.db_path).unwrap();
+    writer
+        .execute_batch("BEGIN IMMEDIATE; UPDATE roots SET state = 'offline';")
+        .unwrap();
+
+    let reader = Library::open(&f.db_path).unwrap();
+    let roots = reader.list_roots().unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(
+        roots[0].state,
+        RootState::Available,
+        "uncommitted write is invisible"
+    );
+    assert_eq!(reader.list_samples(root, None).unwrap().len(), 1);
+    assert_eq!(reader.journal_mode().unwrap(), "wal");
+    writer.execute_batch("ROLLBACK;").unwrap();
+}
+
+#[test]
+fn vectors_round_trip_and_knn_orders_by_distance() {
+    let f = fixture();
+    let dir = f.roots.join("V");
+    write_file(&dir, "a.wav", b"a");
+    write_file(&dir, "b.wav", b"b");
+    write_file(&dir, "c.wav", b"c");
+    let root = f.lib.add_root(&dir).unwrap();
+    let ids: Vec<_> = ["a.wav", "b.wav", "c.wav"]
+        .iter()
+        .map(|p| match observe(&f.lib, root, &dir, p) {
+            ObserveOutcome::Added { sample } => sample,
+            other => panic!("expected Added, got {other:?}"),
+        })
+        .collect();
+
+    let mut va = vec![0.0f32; VECTOR_DIM];
+    va[0] = 1.0;
+    let mut vb = vec![0.0f32; VECTOR_DIM];
+    vb[0] = 0.9;
+    vb[1] = 0.1;
+    let mut vc = vec![0.0f32; VECTOR_DIM];
+    vc[1] = 1.0;
+    f.lib.store_vector(ids[0], &va).unwrap();
+    f.lib.store_vector(ids[1], &vb).unwrap();
+    f.lib.store_vector(ids[2], &vc).unwrap();
+
+    assert_eq!(f.lib.get_vector(ids[1]).unwrap().unwrap(), vb);
+    assert!(f.lib.get_vector(SampleId(9999)).unwrap().is_none());
+    assert!(
+        f.lib.store_vector(ids[0], &[0.0; 3]).is_err(),
+        "wrong dimension rejected"
+    );
+
+    let hits = f.lib.nearest(&va, 3, None).unwrap();
+    let order: Vec<_> = hits.iter().map(|h| h.sample_id).collect();
+    assert_eq!(order, vec![ids[0], ids[1], ids[2]]);
+    assert!(hits[0].distance <= hits[1].distance && hits[1].distance <= hits[2].distance);
+
+    // Pre-filtering by candidate ids excludes the exact match.
+    let filtered = f.lib.nearest(&va, 3, Some(&[ids[1], ids[2]])).unwrap();
+    let order: Vec<_> = filtered.iter().map(|h| h.sample_id).collect();
+    assert_eq!(order, vec![ids[1], ids[2]]);
+
+    // Overwriting a vector replaces it.
+    f.lib.store_vector(ids[0], &vc).unwrap();
+    assert_eq!(f.lib.get_vector(ids[0]).unwrap().unwrap(), vc);
+}
+
+#[test]
+fn default_database_lives_in_app_data_not_in_a_root() {
+    let path = Library::default_db_path().unwrap();
+    assert_eq!(path.file_name().unwrap(), "library.db");
+    assert!(path.is_absolute());
+    // `directories` keeps the app name's case on macOS and Windows and
+    // lowercases it on Linux (`~/.local/share/sampleorganizer`).
+    let s = path.to_string_lossy().to_lowercase();
+    assert!(s.contains("sampleorganizer"), "unexpected location: {s}");
+}
+
+#[test]
+fn content_hash_covers_size_head_and_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let small = write_file(tmp.path(), "small.bin", b"hello");
+    let same = write_file(tmp.path(), "same.bin", b"hello");
+    let other = write_file(tmp.path(), "other.bin", b"hellp");
+    let h1 = content_hash(&small).unwrap();
+    assert_eq!(h1, content_hash(&same).unwrap());
+    assert_ne!(h1, content_hash(&other).unwrap());
+    assert_eq!(h1.size, 5);
+    assert_eq!(h1.key().len(), "5:".len() + 64);
+
+    // A large file: bytes in the middle are not part of the identity, the tail is.
+    let mut big = vec![0u8; 5 * 1024 * 1024];
+    let big_a = write_file(tmp.path(), "big-a.bin", &big);
+    big[4 * 1024 * 1024 + 10] = 1; // inside the unhashed middle
+    let big_b = write_file(tmp.path(), "big-b.bin", &big);
+    let n = big.len();
+    big[n - 1] = 7; // inside the tail
+    let big_c = write_file(tmp.path(), "big-c.bin", &big);
+    let ha = content_hash(&big_a).unwrap();
+    assert_eq!(ha, content_hash(&big_b).unwrap());
+    assert_ne!(ha, content_hash(&big_c).unwrap());
+}

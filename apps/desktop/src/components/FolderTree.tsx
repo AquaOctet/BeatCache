@@ -1,0 +1,215 @@
+// Folder tree (R12, R22): roots with an availability badge and add / remove /
+// rescan controls, lazily expanded folders with sample and state counts, and
+// an offline banner when any root is unreachable (AE9).
+
+import { useCallback, useEffect, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { api, type FolderNode, type Root, type Scope } from "../lib/api";
+
+export interface FolderTreeProps {
+  roots: Root[];
+  scope: Scope;
+  /** Bumped by the app whenever the scanner reports changes. */
+  refreshTick: number;
+  onSelectScope: (scope: Scope) => void;
+  onAddRoot: (path: string) => Promise<void>;
+  onRemoveRoot: (root: number) => Promise<void>;
+  onRescanRoot: (root: number) => Promise<void>;
+}
+
+function Counts({ n }: { n: { sampleCount: number; waiting: number; failed: number; missing: number } }) {
+  return (
+    <span className="counts">
+      <span title="samples">{n.sampleCount.toLocaleString("en-US")}</span>
+      {n.waiting > 0 && (
+        <span className="badge badge-waiting" title="waiting for analysis">
+          {n.waiting}
+        </span>
+      )}
+      {n.failed > 0 && (
+        <span className="badge badge-failed" title="failed">
+          {n.failed}
+        </span>
+      )}
+      {n.missing > 0 && (
+        <span className="badge badge-missing" title="missing on disk">
+          {n.missing}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function FolderBranch({
+  root,
+  prefix,
+  scope,
+  refreshTick,
+  onSelectScope,
+  depth,
+}: {
+  root: number;
+  prefix: string | null;
+  scope: Scope;
+  refreshTick: number;
+  onSelectScope: (scope: Scope) => void;
+  depth: number;
+}) {
+  const [nodes, setNodes] = useState<FolderNode[]>([]);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    let live = true;
+    api
+      .folderTree(root, prefix)
+      .then((n) => live && setNodes(n))
+      .catch(() => live && setNodes([]));
+    return () => {
+      live = false;
+    };
+  }, [root, prefix, refreshTick]);
+
+  if (nodes.length === 0) return null;
+  return (
+    <ul className="folder-list" role="group">
+      {nodes.map((n) => {
+        const active = scope.root === root && scope.folder === n.path;
+        const isOpen = expanded.has(n.path);
+        return (
+          <li key={n.path}>
+            <div
+              className={`tree-row folder${active ? " active" : ""}`}
+              style={{ paddingLeft: 8 + depth * 14 }}
+              role="treeitem"
+              aria-selected={active}
+              aria-expanded={isOpen}
+            >
+              <button
+                type="button"
+                className="disclosure"
+                aria-label={isOpen ? `Collapse ${n.name}` : `Expand ${n.name}`}
+                onClick={() =>
+                  setExpanded((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(n.path)) next.delete(n.path);
+                    else next.add(n.path);
+                    return next;
+                  })
+                }
+              >
+                {isOpen ? "▾" : "▸"}
+              </button>
+              <span className="tree-label" onClick={() => onSelectScope({ root, folder: n.path })}>
+                {n.name}
+              </span>
+              <Counts n={n} />
+            </div>
+            {isOpen && (
+              <FolderBranch
+                root={root}
+                prefix={n.path}
+                scope={scope}
+                refreshTick={refreshTick}
+                onSelectScope={onSelectScope}
+                depth={depth + 1}
+              />
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+export default function FolderTree({
+  roots,
+  scope,
+  refreshTick,
+  onSelectScope,
+  onAddRoot,
+  onRemoveRoot,
+  onRescanRoot,
+}: FolderTreeProps) {
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const pickRoot = useCallback(async () => {
+    setError(null);
+    try {
+      const picked = await open({ directory: true, multiple: false, title: "Add a sample root" });
+      if (typeof picked !== "string") return;
+      setBusy(true);
+      await onAddRoot(picked);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [onAddRoot]);
+
+  const offline = roots.filter((r) => r.state === "offline");
+
+  return (
+    <nav className="folder-tree" aria-label="Library">
+      <div className="tree-header">
+        <span className={`tree-label all${scope.root === null ? " active" : ""}`} onClick={() => onSelectScope({ root: null, folder: null })}>
+          All roots
+        </span>
+        <button type="button" onClick={pickRoot} disabled={busy} title="Add a root folder">
+          + Add root
+        </button>
+      </div>
+      {error && <div className="banner error">{error}</div>}
+      {offline.length > 0 && (
+        <div className="banner offline" role="status">
+          {offline.length === 1 ? "1 root is offline" : `${offline.length} roots are offline`}: samples stay indexed
+          and reappear when the drive returns.
+        </div>
+      )}
+      {roots.length === 0 && <div className="empty">Add a root folder to start indexing.</div>}
+      <ul className="root-list" role="tree">
+        {roots.map((r) => {
+          const active = scope.root === r.id && scope.folder === null;
+          const name = r.path.replace(/\/+$/, "").split("/").pop() || r.path;
+          return (
+            <li key={r.id} className={`root root-${r.state}`}>
+              <div className={`tree-row root-row${active ? " active" : ""}`} role="treeitem" aria-selected={active}>
+                <span className="tree-label" title={r.path} onClick={() => onSelectScope({ root: r.id, folder: null })}>
+                  {name}
+                </span>
+                {r.state === "offline" && <span className="badge badge-offline">offline</span>}
+                <span className="root-actions">
+                  <button type="button" className="mini" title="Rescan this root" onClick={() => onRescanRoot(r.id)}>
+                    rescan
+                  </button>
+                  <button
+                    type="button"
+                    className="mini danger"
+                    title="Remove this root from the library"
+                    onClick={() => {
+                      if (window.confirm(`Remove ${r.path} from the library? Files on disk are untouched.`)) {
+                        void onRemoveRoot(r.id);
+                      }
+                    }}
+                  >
+                    remove
+                  </button>
+                </span>
+              </div>
+              {r.state !== "offline" && (
+                <FolderBranch
+                  root={r.id}
+                  prefix={null}
+                  scope={scope}
+                  refreshTick={refreshTick}
+                  onSelectScope={onSelectScope}
+                  depth={1}
+                />
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </nav>
+  );
+}

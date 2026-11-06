@@ -1,0 +1,76 @@
+import { describe, expect, it, vi } from "vitest";
+import { render, screen } from "@testing-library/react";
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(() => Promise.resolve(0)),
+  Channel: class {
+    onmessage: unknown = null;
+  },
+}));
+
+import SampleList from "./SampleList";
+import type { SampleRow } from "../lib/api";
+
+function makeRows(n: number): SampleRow[] {
+  const rows: SampleRow[] = [];
+  for (let i = 0; i < n; i++) {
+    rows.push({
+      sampleId: i + 1,
+      rootId: 1,
+      relPath: `Drums/sample-${i}.wav`,
+      name: `sample-${i}.wav`,
+      state: i % 7 === 0 ? "waiting" : "analyzed",
+      category: i % 7 === 0 ? null : i % 5 === 0 ? null : "kick",
+      duration: 0.5,
+      bpm: 120,
+      key: "C",
+      loudnessLufs: -12,
+      brightness: 2400,
+      isLoop: false,
+    });
+  }
+  return rows;
+}
+
+const noop = () => {};
+const baseProps = {
+  categories: [{ id: "kick", name: "Kick" }, { id: "snare", name: "Snare" }],
+  roots: new Map([[1, { id: 1, path: "/tmp/lib", state: "available" as const }]]),
+  selected: new Set<number>(),
+  focusedId: null,
+  sort: { key: "path" as const, descending: false },
+  onSortChange: noop,
+  onSelect: noop,
+  onCorrect: noop,
+  onAnalyzeNow: noop,
+  onRetrain: noop,
+  onStop: noop,
+};
+
+describe("SampleList", () => {
+  it("renders 20,000 rows with only the visible window in the DOM", () => {
+    const rows = makeRows(20_000);
+    render(
+      <SampleList {...baseProps} rows={rows} total={rows.length} initialRect={{ width: 900, height: 600 }} />,
+    );
+    const rendered = screen.getAllByRole("row").filter((r) => r.dataset.index !== undefined);
+    expect(rendered.length).toBeGreaterThan(5);
+    expect(rendered.length).toBeLessThan(100);
+    expect(screen.getByText("sample-0.wav")).toBeInTheDocument();
+    expect(screen.queryByText("sample-19999.wav")).not.toBeInTheDocument();
+    expect(screen.getByText(/20,000 samples/)).toBeInTheDocument();
+  });
+
+  it("shows an uncertain badge distinct from the waiting state badge", () => {
+    const rows = makeRows(2);
+    // row 0 is waiting (no category); make row 1 analyzed but uncertain.
+    rows[1] = { ...rows[1], state: "analyzed", category: null };
+    render(<SampleList {...baseProps} rows={rows} total={2} initialRect={{ width: 900, height: 300 }} />);
+    const first = screen.getAllByRole("row").filter((r) => r.dataset.index !== undefined);
+    expect(first[0]).toHaveTextContent("waiting");
+    expect(first[0]).not.toHaveTextContent("uncertain");
+    expect(first[1]).toHaveTextContent("uncertain");
+    expect(first[1]).not.toHaveTextContent("waiting");
+    expect(screen.getByRole("button", { name: /retrain now/i })).toBeInTheDocument();
+  });
+});

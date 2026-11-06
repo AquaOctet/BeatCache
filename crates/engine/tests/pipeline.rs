@@ -1,0 +1,630 @@
+//! Integration tests for the analysis pipeline (U8, KTD12): a bounded worker
+//! pool plus one embedding thread move samples from `Listed` through
+//! `Described` and `Embedded` to `Categorized`, every stage commits on its
+//! own so a restart resumes where it stopped (AE1), failures are isolated
+//! and retried only on an mtime change, a priority request jumps the queue
+//! (AE10), cancellation is prompt, and progress is rate limited.
+
+mod fixtures;
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use engine::analyze::analyze_descriptors;
+use engine::analyze::embedding::default_model_path;
+use engine::analyze::pipeline::{Pipeline, PipelineConfig};
+use engine::db::{AnalysisState, Library, RootId, Sample, SampleId, VECTOR_DIM};
+use engine::progress::Progress;
+use engine::scan::{reconcile_root, ScanEvent, Watcher};
+use fixtures::{drum_loop, kick, sine, white_noise, write_wav, RATE};
+use tempfile::TempDir;
+
+const ALL_STATES: [AnalysisState; 6] = [
+    AnalysisState::Listed,
+    AnalysisState::Described,
+    AnalysisState::Embedded,
+    AnalysisState::Categorized,
+    AnalysisState::Failed,
+    AnalysisState::Missing,
+];
+
+struct Fixture {
+    _tmp: TempDir,
+    root_dir: PathBuf,
+    lib: Arc<Library>,
+    root: RootId,
+}
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("appdata").join("library.db");
+    let root_dir = tmp.path().join("Samples");
+    fs::create_dir_all(&root_dir).unwrap();
+    let lib = Arc::new(Library::open(&db_path).unwrap());
+    let root = lib.add_root(&root_dir).unwrap();
+    Fixture {
+        _tmp: tmp,
+        root_dir,
+        lib,
+        root,
+    }
+}
+
+impl Fixture {
+    /// Reopens the database as a fresh handle, as a restarted app would.
+    fn reopen(&self) -> Arc<Library> {
+        Arc::new(Library::open(self.lib.path()).unwrap())
+    }
+}
+
+/// Writes `n` short, distinct one-shots whose folder and file names carry
+/// seed keywords (kick, bass, fx, lead) so a category head can be seeded.
+fn write_seeded_clips(root_dir: &Path, n: usize) -> Vec<String> {
+    let mut rels = Vec::with_capacity(n);
+    for i in 0..n {
+        let amp = 0.5 + (i % 7) as f32 * 0.05;
+        let (rel, samples) = match i % 4 {
+            0 => (
+                format!("Kicks/kick_{i:03}.wav"),
+                scale(kick(RATE, 0.4 + 0.002 * i as f64), amp),
+            ),
+            1 => (
+                format!("Bass/bass_{i:03}.wav"),
+                pluck(sine(50.0 + (i % 11) as f64, amp, 0.5, RATE)),
+            ),
+            2 => (
+                format!("FX/fx_{i:03}.wav"),
+                white_noise(amp * 0.5, 0.4, RATE, 1000 + i as u64),
+            ),
+            _ => (
+                format!("Leads/lead_{i:03}.wav"),
+                pluck(sine(440.0 + 3.0 * (i % 13) as f64, amp, 0.5, RATE)),
+            ),
+        };
+        let full = root_dir.join(&rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        write_wav(&full, RATE, &samples);
+        rels.push(rel);
+    }
+    rels
+}
+
+/// An exponential decay so a tone reads as a one-shot, not a loop (loops
+/// run tempo and key estimation, which is slow in debug builds).
+fn pluck(mut v: Vec<f32>) -> Vec<f32> {
+    for (i, x) in v.iter_mut().enumerate() {
+        *x *= (-(i as f64) / (0.12 * RATE as f64)).exp() as f32;
+    }
+    v
+}
+
+fn scale(mut v: Vec<f32>, amp: f32) -> Vec<f32> {
+    for x in &mut v {
+        *x *= amp;
+    }
+    v
+}
+
+fn config(workers: usize) -> PipelineConfig {
+    PipelineConfig {
+        workers,
+        model_path: default_model_path(),
+        progress_interval: Duration::from_millis(250),
+    }
+}
+
+/// Polls `cond` until it holds or `timeout` elapses; returns whether it held.
+fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cond() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn state_counts(lib: &Library) -> HashMap<AnalysisState, usize> {
+    let mut out = HashMap::new();
+    for s in lib.samples_in_states(&ALL_STATES).unwrap() {
+        *out.entry(s.analysis_state).or_insert(0) += 1;
+    }
+    out
+}
+
+fn count(lib: &Library, state: AnalysisState) -> usize {
+    lib.samples_in_states(&[state]).unwrap().len()
+}
+
+fn all_samples(lib: &Library) -> Vec<Sample> {
+    lib.samples_in_states(&ALL_STATES).unwrap()
+}
+
+fn sample_at(lib: &Library, root: RootId, rel: &str) -> SampleId {
+    lib.sample_id_by_path(root, rel).unwrap().expect("listed")
+}
+
+/// Drains progress events that have already arrived.
+fn drain(rx: &Receiver<Progress>, into: &mut Vec<Progress>) {
+    while let Ok(p) = rx.try_recv() {
+        into.push(p);
+    }
+}
+
+/// Every sample is in a state whose committed artifacts are present: a
+/// `Described` sample has a duration, an `Embedded` one a vector, and a
+/// `Categorized` one both plus a confidence.
+fn assert_consistent(lib: &Library) {
+    for s in all_samples(lib) {
+        let has_vector = lib.get_vector(s.id).unwrap().is_some();
+        match s.analysis_state {
+            AnalysisState::Listed => {}
+            AnalysisState::Described => {
+                assert!(
+                    s.duration.is_some(),
+                    "{:?} described without duration",
+                    s.id
+                );
+            }
+            AnalysisState::Embedded => {
+                assert!(s.duration.is_some(), "{:?} embedded without duration", s.id);
+                assert!(has_vector, "{:?} embedded without vector", s.id);
+            }
+            AnalysisState::Categorized => {
+                assert!(
+                    s.duration.is_some(),
+                    "{:?} categorized without duration",
+                    s.id
+                );
+                assert!(has_vector, "{:?} categorized without vector", s.id);
+                assert!(
+                    s.category_confidence.is_some(),
+                    "{:?} categorized without confidence",
+                    s.id
+                );
+            }
+            AnalysisState::Failed => {
+                assert!(
+                    s.failure_reason.as_deref().is_some_and(|r| !r.is_empty()),
+                    "{:?} failed without a reason",
+                    s.id
+                );
+            }
+            AnalysisState::Missing => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Throughput, completion, progress
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_hundred_files_reach_categorized_with_monotonic_rate_limited_progress() {
+    const N: usize = 200;
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, N);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    assert_eq!(count(&fx.lib, AnalysisState::Listed), N);
+    assert!(
+        fx.lib.load_head().unwrap().is_none(),
+        "no head before the run"
+    );
+
+    let started = Instant::now();
+    let (pipeline, rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    assert_eq!(pipeline.enqueue_pending().unwrap(), N);
+
+    let mut events = Vec::new();
+    let done = wait_for(Duration::from_secs(120), || {
+        drain(&rx, &mut events);
+        count(&fx.lib, AnalysisState::Categorized) == N
+    });
+    let elapsed = started.elapsed();
+    assert!(done, "not all categorized: {:?}", state_counts(&fx.lib));
+    assert!(
+        wait_for(Duration::from_secs(5), || pipeline.is_idle()),
+        "pipeline still busy"
+    );
+    pipeline.stop();
+    drain(&rx, &mut events);
+    eprintln!(
+        "pipeline: {N} files categorized in {elapsed:.2?} with {} progress events",
+        events.len()
+    );
+
+    assert!(events.len() >= 2, "expected several progress events");
+    let mut prev_done = 0;
+    let mut prev_waiting = u64::MAX;
+    for (i, e) in events.iter().enumerate() {
+        assert_eq!(e.roots.len(), 1, "one root");
+        assert_eq!(e.roots[0].root, fx.root);
+        let t = e.totals();
+        assert!(t.done >= prev_done, "done went backwards at event {i}");
+        assert!(t.waiting <= prev_waiting, "waiting rose at event {i}");
+        assert_eq!(t.failed, 0);
+        assert_eq!(t.waiting + t.done, N as u64, "counts cover every sample");
+        prev_done = t.done;
+        prev_waiting = t.waiting;
+    }
+    let last = events.last().unwrap().totals();
+    assert_eq!(last.done, N as u64);
+    assert_eq!(last.waiting, 0);
+    for w in events.windows(2) {
+        let gap = w[1].at.duration_since(w[0].at);
+        assert!(
+            gap >= Duration::from_millis(245),
+            "progress events {gap:?} apart, expected >= 250 ms"
+        );
+    }
+
+    assert!(fx.lib.load_head().unwrap().is_some(), "a head was seeded");
+    assert_consistent(&fx.lib);
+    for s in all_samples(&fx.lib) {
+        assert_eq!(s.analysis_state, AnalysisState::Categorized);
+        assert_eq!(fx.lib.get_vector(s.id).unwrap().unwrap().len(), VECTOR_DIM);
+    }
+}
+
+#[test]
+fn progress_interval_is_configurable_and_respected() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 40);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let cfg = PipelineConfig {
+        progress_interval: Duration::from_millis(60),
+        ..config(2)
+    };
+    let (pipeline, rx) = Pipeline::start(Arc::clone(&fx.lib), cfg).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    let mut events = Vec::new();
+    assert!(wait_for(Duration::from_secs(60), || {
+        drain(&rx, &mut events);
+        count(&fx.lib, AnalysisState::Categorized) == 40
+    }));
+    pipeline.stop();
+    drain(&rx, &mut events);
+    assert!(events.len() >= 3, "got {} events", events.len());
+    for w in events.windows(2) {
+        let gap = w[1].at.duration_since(w[0].at);
+        assert!(gap >= Duration::from_millis(55), "gap {gap:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resume after a stop: committed stages are not recomputed (AE1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restart_resumes_from_the_committed_stage_without_recomputing() {
+    let fx = fixture();
+    let rels = write_seeded_clips(&fx.root_dir, 24);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+
+    // Commit the descriptors stage by hand for the first half and plant a
+    // sentinel BPM that a recomputation (these are one-shots) would erase.
+    let mut described = Vec::new();
+    for rel in &rels[..12] {
+        let id = sample_at(&fx.lib, fx.root, rel);
+        let d = analyze_descriptors(&fx.root_dir.join(rel)).unwrap();
+        assert!(fx
+            .lib
+            .commit_descriptors(id, Some(d.duration_secs), &d.to_db())
+            .unwrap());
+        let mut db = d.to_db();
+        db.bpm = Some(999.0);
+        fx.lib
+            .set_descriptors(id, Some(d.duration_secs), &db)
+            .unwrap();
+        described.push(id);
+    }
+    // Commit the embedding stage by hand for three of those with a sentinel
+    // vector that a recomputation would replace.
+    let mut sentinel = vec![0.0f32; VECTOR_DIM];
+    sentinel[0] = 1.0;
+    let embedded: Vec<SampleId> = described[..3].to_vec();
+    for id in &embedded {
+        assert!(fx.lib.commit_vector(*id, &sentinel).unwrap());
+    }
+    assert_eq!(count(&fx.lib, AnalysisState::Listed), 12);
+    assert_eq!(count(&fx.lib, AnalysisState::Described), 9);
+    assert_eq!(count(&fx.lib, AnalysisState::Embedded), 3);
+
+    let lib = fx.reopen();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&lib), config(2)).unwrap();
+    assert_eq!(pipeline.enqueue_pending().unwrap(), 24);
+    assert!(wait_for(Duration::from_secs(60), || {
+        count(&lib, AnalysisState::Categorized) == 24
+    }));
+    pipeline.stop();
+
+    for id in &described {
+        let s = lib.get_sample(*id).unwrap().unwrap();
+        assert_eq!(
+            s.descriptors.bpm,
+            Some(999.0),
+            "{id:?}: descriptors were recomputed"
+        );
+    }
+    for id in &embedded {
+        assert_eq!(
+            lib.get_vector(*id).unwrap().unwrap(),
+            sentinel,
+            "{id:?}: embedding was recomputed"
+        );
+    }
+    for rel in &rels[12..] {
+        let s = lib
+            .get_sample(sample_at(&lib, fx.root, rel))
+            .unwrap()
+            .unwrap();
+        assert_ne!(s.descriptors.bpm, Some(999.0));
+        assert!(s.duration.is_some());
+    }
+}
+
+#[test]
+fn stop_is_prompt_and_leaves_the_database_consistent_for_a_restart() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 60);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+
+    let (pipeline, rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    // Let it get partway: wait for the first progress event that shows work
+    // beyond Listed, then cancel.
+    let first = rx.recv_timeout(Duration::from_secs(30)).expect("progress");
+    assert!(first.totals().waiting <= 60);
+    let stop_started = Instant::now();
+    pipeline.stop();
+    let stop_took = stop_started.elapsed();
+    assert!(
+        stop_took < Duration::from_secs(5),
+        "stop took {stop_took:?}, expected within one stage"
+    );
+    match rx.recv_timeout(Duration::from_millis(500)) {
+        Ok(_) | Err(RecvTimeoutError::Disconnected) => {}
+        Err(RecvTimeoutError::Timeout) => panic!("progress channel stays open after stop"),
+    }
+
+    let counts = state_counts(&fx.lib);
+    assert!(
+        counts
+            .get(&AnalysisState::Categorized)
+            .copied()
+            .unwrap_or(0)
+            < 60,
+        "stop landed after everything finished; counts {counts:?}"
+    );
+    assert_consistent(&fx.lib);
+
+    // Plant sentinels on every partially analysed sample; a restart must
+    // pick each up at its next stage rather than redo committed ones.
+    let mut sentinel = vec![0.0f32; VECTOR_DIM];
+    sentinel[1] = 1.0;
+    let mut described_ids = Vec::new();
+    let mut embedded_ids = Vec::new();
+    for s in all_samples(&fx.lib) {
+        match s.analysis_state {
+            AnalysisState::Described | AnalysisState::Embedded => {
+                let mut d = s.descriptors.clone();
+                d.bpm = Some(999.0);
+                fx.lib.set_descriptors(s.id, s.duration, &d).unwrap();
+                described_ids.push(s.id);
+                if s.analysis_state == AnalysisState::Embedded {
+                    fx.lib.store_vector(s.id, &sentinel).unwrap();
+                    embedded_ids.push(s.id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let lib = fx.reopen();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(
+        wait_for(Duration::from_secs(90), || {
+            count(&lib, AnalysisState::Categorized) == 60
+        }),
+        "after restart: {:?}",
+        state_counts(&lib)
+    );
+    pipeline.stop();
+    assert_consistent(&lib);
+    for id in described_ids {
+        let s = lib.get_sample(id).unwrap().unwrap();
+        assert_eq!(s.descriptors.bpm, Some(999.0), "{id:?} recomputed");
+    }
+    for id in embedded_ids {
+        assert_eq!(
+            lib.get_vector(id).unwrap().unwrap(),
+            sentinel,
+            "{id:?} re-embedded"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Failures
+// ---------------------------------------------------------------------------
+
+#[test]
+fn corrupt_file_fails_with_a_reason_and_does_not_block_others() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 20);
+    let garbage = fx.root_dir.join("Kicks/kick_garbage.wav");
+    fs::write(&garbage, b"RIFF this is not a wav file at all").unwrap();
+    let bytes = fs::read(fx.root_dir.join("Kicks/kick_000.wav")).unwrap();
+    fs::write(
+        fx.root_dir.join("FX/fx_truncated.wav"),
+        &bytes[..bytes.len() / 3],
+    )
+    .unwrap();
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    assert_eq!(count(&fx.lib, AnalysisState::Listed), 22);
+
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(
+        wait_for(Duration::from_secs(60), || {
+            count(&fx.lib, AnalysisState::Categorized) == 20
+                && count(&fx.lib, AnalysisState::Failed) == 2
+        }),
+        "{:?}",
+        state_counts(&fx.lib)
+    );
+    assert!(wait_for(Duration::from_secs(5), || pipeline.is_idle()));
+    pipeline.stop();
+
+    for rel in ["Kicks/kick_garbage.wav", "FX/fx_truncated.wav"] {
+        let s = fx
+            .lib
+            .get_sample(sample_at(&fx.lib, fx.root, rel))
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.analysis_state, AnalysisState::Failed, "{rel}");
+        let reason = s.failure_reason.expect("reason");
+        assert!(!reason.is_empty(), "{rel}: empty reason");
+    }
+    assert_consistent(&fx.lib);
+}
+
+#[test]
+fn failed_file_is_not_retried_until_its_mtime_changes() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 12);
+    let garbage = fx.root_dir.join("FX/fx_garbage.wav");
+    fs::write(&garbage, b"not audio").unwrap();
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let id = sample_at(&fx.lib, fx.root, "FX/fx_garbage.wav");
+
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(1)).unwrap();
+    assert_eq!(pipeline.enqueue_pending().unwrap(), 13);
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            count(&fx.lib, AnalysisState::Failed) == 1
+                && count(&fx.lib, AnalysisState::Categorized) == 12
+        }),
+        "{:?}",
+        state_counts(&fx.lib)
+    );
+    assert!(wait_for(Duration::from_secs(5), || pipeline.is_idle()));
+    let failed = fx.lib.get_sample(id).unwrap().unwrap();
+    assert_eq!(failed.analysis_state, AnalysisState::Failed);
+
+    // Neither a startup requeue nor a scanner notification retries it.
+    assert_eq!(pipeline.enqueue_pending().unwrap(), 0);
+    pipeline.notify(id).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(pipeline.is_idle());
+    assert_eq!(
+        fx.lib.get_sample(id).unwrap().unwrap().analysis_state,
+        AnalysisState::Failed
+    );
+
+    // Same content, new mtime: the scanner's observe moves it back to
+    // Listed and the pipeline picks it up again.
+    let f = fs::OpenOptions::new().write(true).open(&garbage).unwrap();
+    let new_mtime = fs::metadata(&garbage).unwrap().modified().unwrap() + Duration::from_secs(120);
+    f.set_modified(new_mtime).unwrap();
+    drop(f);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    assert_eq!(
+        fx.lib.get_sample(id).unwrap().unwrap().analysis_state,
+        AnalysisState::Listed,
+        "mtime change re-lists a failed sample"
+    );
+    pipeline.notify(id).unwrap();
+    assert!(wait_for(Duration::from_secs(10), || {
+        fx.lib.get_sample(id).unwrap().unwrap().analysis_state == AnalysisState::Failed
+    }));
+    assert!(wait_for(Duration::from_secs(5), || pipeline.is_idle()));
+    pipeline.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Priority (AE10)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prioritized_sample_goes_ahead_of_the_queue() {
+    let fx = fixture();
+    // Four slow loops (tempo and key estimation) listed before one fast kick.
+    // The loops are reconciled first and the kick in a second pass so the
+    // kick gets the highest id whatever order the walker visits directories
+    // in (it differs between platforms).
+    for (i, bpm) in [100.0, 110.0, 120.0, 130.0].into_iter().enumerate() {
+        let full = fx.root_dir.join(format!("Loops/loop_{i}.wav"));
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        write_wav(&full, RATE, &drum_loop(bpm, RATE));
+    }
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let kick_path = fx.root_dir.join("Zz/kick_last.wav");
+    fs::create_dir_all(kick_path.parent().unwrap()).unwrap();
+    write_wav(&kick_path, RATE, &kick(RATE, 0.5));
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let kick_id = sample_at(&fx.lib, fx.root, "Zz/kick_last.wav");
+    let ids: Vec<SampleId> = all_samples(&fx.lib).iter().map(|s| s.id).collect();
+    assert_eq!(ids.iter().max(), Some(&kick_id), "kick is listed last");
+
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(1)).unwrap();
+    pipeline.prioritize(kick_id).unwrap();
+    pipeline.enqueue_pending().unwrap();
+
+    let reached = wait_for(Duration::from_secs(30), || {
+        let s = fx.lib.get_sample(kick_id).unwrap().unwrap().analysis_state;
+        matches!(s, AnalysisState::Embedded | AnalysisState::Categorized)
+    });
+    let listed_loops = count(&fx.lib, AnalysisState::Listed);
+    pipeline.stop();
+    assert!(reached, "kick never embedded: {:?}", state_counts(&fx.lib));
+    assert!(
+        listed_loops >= 2,
+        "kick was embedded only after the loops ({listed_loops} loops still listed)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scanner wiring
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scan_events_feed_the_pipeline_and_are_forwarded() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 8);
+
+    let (watcher, scan_rx) = Watcher::start(Arc::clone(&fx.lib)).unwrap();
+    let (pipeline, _progress) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    let forwarded = pipeline.attach_scanner(scan_rx);
+
+    let report = watcher.reconcile_now(fx.root).unwrap();
+    assert_eq!(report.added, 8);
+    assert!(
+        wait_for(Duration::from_secs(60), || {
+            count(&fx.lib, AnalysisState::Categorized) == 8
+        }),
+        "{:?}",
+        state_counts(&fx.lib)
+    );
+    let mut observed = 0;
+    let mut reconciled = 0;
+    while let Ok(ev) = forwarded.recv_timeout(Duration::from_millis(200)) {
+        match ev {
+            ScanEvent::Observed { .. } => observed += 1,
+            ScanEvent::RootReconciled { .. } => reconciled += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(observed, 8, "scan events are still delivered to the app");
+    assert_eq!(reconciled, 1);
+    watcher.stop();
+    pipeline.stop();
+}

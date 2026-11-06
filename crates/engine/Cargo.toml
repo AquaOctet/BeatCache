@@ -1,0 +1,57 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sample organizer engine: library scanning, analysis, search, and playback"
+
+[lib]
+name = "engine"
+path = "src/lib.rs"
+
+[dependencies]
+blake3 = "1.8"
+directories = "6.0"
+rusqlite = { version = "0.40", features = ["bundled"] }
+sqlite-vec = "0.1.9"
+thiserror = "2.0"
+unicode-normalization = "0.1"
+# scan
+notify = "8.2"
+notify-debouncer-full = "0.5"
+
+# analyze (U5, KTD10): pure Rust decode + descriptors
+ebur128 = "0.1"
+rubato = "0.16"
+rustfft = "6.2"
+stratum-dsp = { version = "1.0", default-features = false }
+symphonia = { version = "0.5", default-features = false, features = [
+  "aac", "aiff", "alac", "caf", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav",
+] }
+
+# player (U10, KTD11)
+rodio = { version = "0.22", default-features = false, features = ["playback"] }
+
+# embedding (U6, KTD3): EfficientAT mn10_as through ONNX Runtime.
+# `download-binaries` fetches a prebuilt libonnxruntime at build time (dev);
+# `load-dynamic` is the alternative for shipping, see models/EXPORT.md.
+ort = { version = "=2.0.0-rc.13", default-features = false, features = [
+  "std", "download-binaries", "tls-native", "copy-dylibs", "api-27",
+] }
+
+[dev-dependencies]
+tempfile = "3.15"
+# analyze fixtures
+hound = "3.5"
+# embedding (U6, KTD3): reads the Python reference vectors
+npyz = "0.9"
+
+# tests/fixtures: peak resident set size of the test process
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading",
+] }
