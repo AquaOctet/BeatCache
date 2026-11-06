@@ -20,7 +20,7 @@ variables:
 # Shared Linux setup: Rust image plus Node 22, pnpm, git-lfs, and the
 # Tauri 2 Linux prerequisites needed to compile the src-tauri crate.
 .rust-linux:
-  image: rust:1.88
+  image: rust:1.88-trixie
   stage: test
   before_script:
     - apt-get update -qq
@@ -54,7 +54,7 @@ rust-clippy:
 
 # KTD9: licence policy. Only cargo-deny is needed here; no Tauri prerequisites.
 licence-check:
-  image: rust:1.88
+  image: rust:1.88-trixie
   stage: test
   before_script:
     - export PATH="$CARGO_HOME/bin:$PATH"
