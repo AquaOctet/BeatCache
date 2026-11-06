@@ -107,11 +107,10 @@ windows-app-build:
   variables:
     GIT_LFS_SKIP_SMUDGE: "0"
   before_script:
-    - choco install rust-ms nodejs-lts -y --no-progress
+    - choco install rust-ms nodejs --version=22.20.0 -y --no-progress
     - Import-Module "$env:ChocolateyInstall\helpers\chocolateyProfile.psm1"
     - refreshenv
-    - corepack enable
-    - corepack prepare pnpm@10.15.1 --activate
+    - npm install -g pnpm@10.15.1
     - git lfs install --skip-repo
     - git lfs pull
     - rustc --version; cargo --version; node --version; pnpm --version
