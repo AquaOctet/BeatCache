@@ -86,6 +86,7 @@ rust-test-windows:
     GIT_LFS_SKIP_SMUDGE: "0"
   before_script:
     - choco install rust-ms -y --no-progress
+    - Import-Module "$env:ChocolateyInstall\helpers\chocolateyProfile.psm1"
     - refreshenv
     - git lfs install --skip-repo
     - git lfs pull
@@ -107,7 +108,8 @@ windows-app-build:
   variables:
     GIT_LFS_SKIP_SMUDGE: "0"
   before_script:
-    - choco install rust-ms nodejs --version=22.20.0 -y --no-progress
+    - choco install rust-ms -y --no-progress
+    - choco install nodejs --version=22.20.0 -y --no-progress
     - Import-Module "$env:ChocolateyInstall\helpers\chocolateyProfile.psm1"
     - refreshenv
     - npm install -g pnpm@10.15.1
