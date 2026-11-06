@@ -21,6 +21,7 @@ use engine::db::{
     AnalysisState, Descriptors, Library, Observation, ObserveOutcome, RootId, SampleId,
 };
 use engine::hash::content_hash_bytes;
+use engine::path::normalize_absolute;
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
@@ -695,7 +696,7 @@ fn export_labels_writes_corrected_samples_that_parse_back_as_labels() {
         kick.path
     );
     assert!(
-        kick.path.starts_with(&f.root_dir.display().to_string()),
+        kick.path.starts_with(&normalize_absolute(&f.root_dir)),
         "root joined with rel_path: {}",
         kick.path
     );

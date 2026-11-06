@@ -344,8 +344,11 @@ pub fn export_labels(lib: &Library) -> db::Result<Vec<LabeledRow>> {
             let Some(root) = roots.get(&entry.root_id) else {
                 continue;
             };
+            // Normalize the joined path: roots are stored with forward
+            // slashes and `Path::join` would add a backslash on Windows,
+            // which left mixed separators in the CSV.
             rows.push(LabeledRow {
-                path: root.join(&entry.rel_path).display().to_string(),
+                path: normalize_absolute(&root.join(&entry.rel_path)),
                 category,
                 is_loop,
             });
