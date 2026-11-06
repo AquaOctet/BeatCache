@@ -44,6 +44,14 @@ ort = { version = "=2.0.0-rc.13", default-features = false, features = [
 tempfile = "3.15"
 # analyze fixtures
 hound = "3.5"
-libc = "0.2"
 # embedding (U6, KTD3): reads the Python reference vectors
 npyz = "0.9"
+
+# tests/fixtures: peak resident set size of the test process
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading",
+] }

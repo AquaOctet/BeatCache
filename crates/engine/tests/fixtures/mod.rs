@@ -417,6 +417,7 @@ pub fn parity_clip() -> Vec<f32> {
 }
 
 /// Peak resident set size of this process in bytes.
+#[cfg(unix)]
 pub fn max_rss_bytes() -> u64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
@@ -427,4 +428,18 @@ pub fn max_rss_bytes() -> u64 {
     } else {
         raw * 1024
     }
+}
+
+/// Peak resident set size of this process in bytes (peak working set).
+#[cfg(windows)]
+pub fn max_rss_bytes() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+    assert_ne!(ok, 0, "GetProcessMemoryInfo failed");
+    pmc.PeakWorkingSetSize as u64
 }
