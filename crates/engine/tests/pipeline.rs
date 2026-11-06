@@ -558,11 +558,15 @@ fn failed_file_is_not_retried_until_its_mtime_changes() {
 fn prioritized_sample_goes_ahead_of_the_queue() {
     let fx = fixture();
     // Four slow loops (tempo and key estimation) listed before one fast kick.
+    // The loops are reconciled first and the kick in a second pass so the
+    // kick gets the highest id whatever order the walker visits directories
+    // in (it differs between platforms).
     for (i, bpm) in [100.0, 110.0, 120.0, 130.0].into_iter().enumerate() {
         let full = fx.root_dir.join(format!("Loops/loop_{i}.wav"));
         fs::create_dir_all(full.parent().unwrap()).unwrap();
         write_wav(&full, RATE, &drum_loop(bpm, RATE));
     }
+    reconcile_root(&fx.lib, fx.root).unwrap();
     let kick_path = fx.root_dir.join("Zz/kick_last.wav");
     fs::create_dir_all(kick_path.parent().unwrap()).unwrap();
     write_wav(&kick_path, RATE, &kick(RATE, 0.5));
