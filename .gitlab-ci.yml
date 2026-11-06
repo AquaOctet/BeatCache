@@ -41,9 +41,14 @@ variables:
       - .cargo/registry
       - target/
 
+# The embedding parity tests (U6) load the real ONNX model, so this job pulls
+# LFS; the other Linux jobs keep the pointer files.
 rust-test:
   extends: .rust-linux
+  variables:
+    GIT_LFS_SKIP_SMUDGE: "0"
   script:
+    - git lfs pull
     - cargo test --workspace --locked
 
 rust-clippy:
@@ -109,10 +114,15 @@ windows-app-build:
     GIT_LFS_SKIP_SMUDGE: "0"
   before_script:
     - choco install rust-ms -y --no-progress
-    - choco install nodejs --version=22.20.0 -y --no-progress
     - Import-Module "$env:ChocolateyInstall\helpers\chocolateyProfile.psm1"
     - refreshenv
+    # Node straight from nodejs.org: the Chocolatey feed times out on the
+    # shared runner and its nodejs-lts package is past the corepack era.
+    - Invoke-WebRequest -Uri https://nodejs.org/dist/v22.20.0/node-v22.20.0-win-x64.zip -OutFile node.zip
+    - Expand-Archive node.zip -DestinationPath C:\node
+    - $env:Path = "C:\node\node-v22.20.0-win-x64;$env:Path"
     - npm install -g pnpm@10.15.1
+    - $env:Path = "$env:APPDATA\npm;$env:Path"
     - git lfs install --skip-repo
     - git lfs pull
     - rustc --version; cargo --version; node --version; pnpm --version
