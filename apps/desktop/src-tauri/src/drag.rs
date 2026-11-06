@@ -77,14 +77,21 @@ pub async fn start_drag<R: Runtime>(
             );
             let _ = emitter.emit(RESULT_EVENT, payload);
         };
-        let r = drag::start_drag(
-            &window,
-            drag::DragItem::Files(files),
-            drag::Image::Raw(DRAG_ICON_PNG.to_vec()),
-            on_end,
-            drag::Options::default(),
-        )
-        .map_err(|e| e.to_string());
+        let item = drag::DragItem::Files(files);
+        let image = drag::Image::Raw(DRAG_ICON_PNG.to_vec());
+        let options = drag::Options::default();
+        // On Linux the `drag` crate's GTK backend takes the GTK window rather
+        // than a raw window handle. Linux is not a target platform; this keeps
+        // the crate compiling on the Linux CI runners.
+        #[cfg(target_os = "linux")]
+        let r = window
+            .gtk_window()
+            .map_err(|e| e.to_string())
+            .and_then(|gtk| {
+                drag::start_drag(&gtk, item, image, on_end, options).map_err(|e| e.to_string())
+            });
+        #[cfg(not(target_os = "linux"))]
+        let r = drag::start_drag(&window, item, image, on_end, options).map_err(|e| e.to_string());
         let _ = started_tx.send(r);
     })
     .map_err(|e| e.to_string())?;
