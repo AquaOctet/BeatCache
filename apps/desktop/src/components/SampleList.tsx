@@ -1,7 +1,7 @@
 // Virtualized sample list (R20, KTD2): name, category (with corrections and
 // an "uncertain" badge), BPM, key, duration, loudness, brightness, and the
 // analysis state badge (R22). Multi-select, keyboard preview, and native
-// drag-out from pointer-down (KTD8).
+// drag-out once the pointer moves with the button held (KTD8).
 
 import { useCallback, useEffect, useMemo, useRef, type KeyboardEvent, type PointerEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -36,6 +36,9 @@ export interface SampleListProps {
 }
 
 const ROW_HEIGHT = 28;
+/** Pointer travel, in pixels, before a press on a row becomes a drag. A
+ * plain click must not open a native drag session. */
+const DRAG_THRESHOLD = 5;
 
 export function formatDuration(s: number | null): string {
   if (s === null) return "";
@@ -78,6 +81,35 @@ export default function SampleList(props: SampleListProps) {
   } = props;
   const parentRef = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<number | null>(null);
+  /** A press that becomes a drag if the pointer travels far enough. */
+  const pendingDrag = useRef<{ x: number; y: number; paths: string[] } | null>(null);
+
+  useEffect(() => {
+    const onMove = (e: globalThis.PointerEvent) => {
+      const p = pendingDrag.current;
+      if (!p) return;
+      if ((e.buttons & 1) === 0) {
+        pendingDrag.current = null;
+        return;
+      }
+      if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < DRAG_THRESHOLD) return;
+      pendingDrag.current = null;
+      // The button is still down, so the native drag session can attach.
+      if (onDrag) onDrag(p.paths);
+      else api.startDrag(p.paths).catch((err) => console.warn("drag failed", err));
+    };
+    const cancel = () => {
+      pendingDrag.current = null;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cancel);
+    window.addEventListener("pointercancel", cancel);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cancel);
+      window.removeEventListener("pointercancel", cancel);
+    };
+  }, [onDrag]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -172,7 +204,8 @@ export default function SampleList(props: SampleListProps) {
     else if (!alreadySelected || selected.size <= 1) selectIndex(index, "single", true);
     else onSelect(selected, row.sampleId, true);
 
-    // KTD8: the native drag must start inside the pointer-down handler.
+    // KTD8: the native drag needs the button held, so it is armed here and
+    // started from the first pointer move past the threshold.
     const dragIds = alreadySelected && !toggle ? [...selected] : [row.sampleId];
     const paths = dragIds
       .map((id) => byId.get(id))
@@ -180,8 +213,7 @@ export default function SampleList(props: SampleListProps) {
       .map((r) => absolutePath(roots, r))
       .filter((p): p is string => p !== null);
     if (paths.length === 0) return;
-    if (onDrag) onDrag(paths);
-    else api.startDrag(paths).catch((err) => console.warn("drag failed", err));
+    pendingDrag.current = { x: e.clientX, y: e.clientY, paths };
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(() => Promise.resolve(0)),
@@ -84,6 +84,41 @@ describe("SampleList", () => {
     const [start, end] = onVisibleRange.mock.calls.at(-1) as [number, number];
     expect(start).toBe(0);
     expect(end).toBeGreaterThan(30);
+  });
+
+  it("starts a drag only after the pointer moves, never on a plain click", () => {
+    const rows = makeRows(5);
+    const onDrag = vi.fn();
+    const onSelect = vi.fn();
+    render(
+      <SampleList
+        {...baseProps}
+        rows={rows}
+        total={5}
+        onSelect={onSelect}
+        onDrag={onDrag}
+        initialRect={{ width: 900, height: 300 }}
+      />,
+    );
+    const row = screen.getAllByRole("row").filter((r) => r.dataset.index === "1")[0];
+
+    // A click selects and previews but opens no drag session.
+    fireEvent.pointerDown(row, { button: 0, clientX: 100, clientY: 50 });
+    fireEvent.pointerUp(window, { clientX: 100, clientY: 50 });
+    fireEvent.pointerMove(window, { buttons: 0, clientX: 160, clientY: 90 });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onDrag).not.toHaveBeenCalled();
+
+    // A press that travels past the threshold with the button held drags.
+    fireEvent.pointerDown(row, { button: 0, clientX: 100, clientY: 50 });
+    fireEvent.pointerMove(window, { buttons: 1, clientX: 102, clientY: 51 });
+    expect(onDrag).not.toHaveBeenCalled();
+    fireEvent.pointerMove(window, { buttons: 1, clientX: 120, clientY: 60 });
+    expect(onDrag).toHaveBeenCalledTimes(1);
+    expect(onDrag).toHaveBeenCalledWith(["/tmp/lib/Drums/sample-1.wav"]);
+    // One drag per press.
+    fireEvent.pointerMove(window, { buttons: 1, clientX: 140, clientY: 70 });
+    expect(onDrag).toHaveBeenCalledTimes(1);
   });
 
   it("shows an uncertain badge distinct from the waiting state badge", () => {
