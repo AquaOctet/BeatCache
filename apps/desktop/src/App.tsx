@@ -23,10 +23,15 @@ import Waveform from "./components/Waveform";
 import SimilarPanel from "./components/SimilarPanel";
 import ProgressBar from "./components/ProgressBar";
 
-/** Rows fetched per page while filling the list in the background. */
-const PAGE = 1000;
-/** Minimum spacing between list/tree refreshes driven by engine events. */
+/** Rows per page; pages load on demand as the list scrolls to them. */
+const PAGE = 200;
+/** Minimum spacing between list refreshes driven by engine events. */
 const REFRESH_MS = 2000;
+/** Quiet time before loading the pages scrolled to, so a scrollbar drag
+ * across a large library does not query every page it passes. */
+const SCROLL_SETTLE_MS = 80;
+/** Minimum spacing between folder tree refreshes driven by engine events. */
+const TREE_REFRESH_MS = 5000;
 /** Debounce for text typed into the filter bar. */
 const TEXT_DEBOUNCE_MS = 150;
 
@@ -45,6 +50,7 @@ export default function App() {
   const [scope, setScope] = useState<Scope>({ root: null, folder: null });
   const [filter, setFilter] = useState<FilterState>(emptyFilter);
   const [sort, setSort] = useState<Sort>({ key: "path", descending: false });
+  /** Sparse: one slot per match in the scope, filled page by page. */
   const [rows, setRows] = useState<SampleRow[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -62,7 +68,16 @@ export default function App() {
 
   const rootsMap = useMemo(() => new Map(roots.map((r) => [r.id, r])), [roots]);
   const queryFilter = useDebounced(filter, TEXT_DEBOUNCE_MS);
-  const requestId = useRef(0);
+  /** Bumped whenever scope, filter, or sort change; stale pages are dropped. */
+  const generation = useRef(0);
+  const query = useRef({ scope, filter: queryFilter, sort });
+  query.current = { scope, filter: queryFilter, sort };
+  /** Pages whose rows are current, and pages being fetched. */
+  const freshPages = useRef(new Set<number>());
+  const inflightPages = useRef(new Set<number>());
+  const visibleRange = useRef({ start: 0, end: 0 });
+  const knownTotal = useRef(0);
+  const scrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const loadRoots = useCallback(async () => {
     try {
@@ -75,15 +90,25 @@ export default function App() {
   // Throttled refresh of the list and tree on engine events.
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastRefresh = useRef(0);
+  const treeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTreeRefresh = useRef(0);
   const scheduleRefresh = useCallback(() => {
-    if (refreshTimer.current) return;
-    const wait = Math.max(0, REFRESH_MS - (Date.now() - lastRefresh.current));
-    refreshTimer.current = setTimeout(() => {
-      refreshTimer.current = null;
-      lastRefresh.current = Date.now();
-      setListTick((t) => t + 1);
-      setTreeTick((t) => t + 1);
-    }, wait);
+    if (!refreshTimer.current) {
+      const wait = Math.max(0, REFRESH_MS - (Date.now() - lastRefresh.current));
+      refreshTimer.current = setTimeout(() => {
+        refreshTimer.current = null;
+        lastRefresh.current = Date.now();
+        setListTick((t) => t + 1);
+      }, wait);
+    }
+    if (!treeTimer.current) {
+      const wait = Math.max(0, TREE_REFRESH_MS - (Date.now() - lastTreeRefresh.current));
+      treeTimer.current = setTimeout(() => {
+        treeTimer.current = null;
+        lastTreeRefresh.current = Date.now();
+        setTreeTick((t) => t + 1);
+      }, wait);
+    }
   }, []);
 
   useEffect(() => {
@@ -122,36 +147,92 @@ export default function App() {
       live = false;
       if (refreshTimer.current) clearTimeout(refreshTimer.current);
       refreshTimer.current = null;
+      if (treeTimer.current) clearTimeout(treeTimer.current);
+      treeTimer.current = null;
     };
   }, [loadRoots, scheduleRefresh]);
 
-  // Load the listing: first page at once, the rest in the background.
+  // Fetches one page and writes it into its slots. The list keeps whatever
+  // it already shows until the page arrives, so a refresh never blanks or
+  // shrinks it.
+  const fetchPage = useCallback(async (page: number) => {
+    const gen = generation.current;
+    const key = page;
+    if (inflightPages.current.has(key)) return;
+    inflightPages.current.add(key);
+    try {
+      const q = query.current;
+      const res = await api.search(q.scope, q.filter, q.sort, page * PAGE, PAGE);
+      if (gen !== generation.current) return;
+      freshPages.current.add(page);
+      knownTotal.current = res.total;
+      setTotal(res.total);
+      setRows((prev) => {
+        const next = prev.slice(0, res.total);
+        next.length = res.total;
+        res.rows.forEach((row, i) => {
+          if (page * PAGE + i < res.total) next[page * PAGE + i] = row;
+        });
+        return next;
+      });
+    } catch (e) {
+      if (gen === generation.current) setLastError(String(e));
+    } finally {
+      // A page fetched for an older query must not block the same page
+      // number of the current one.
+      if (gen === generation.current) inflightPages.current.delete(key);
+    }
+  }, []);
+
+  /** Loads the pages covering the visible rows (plus one either side). */
+  const ensureVisiblePages = useCallback(() => {
+    const { start, end } = visibleRange.current;
+    const lastPage = Math.max(0, Math.ceil(knownTotal.current / PAGE) - 1);
+    const first = Math.min(lastPage, Math.max(0, Math.floor(start / PAGE) - 1));
+    const last = Math.min(lastPage, Math.floor(Math.max(end, 0) / PAGE) + 1);
+    for (let page = first; page <= last; page++) {
+      if (!freshPages.current.has(page)) void fetchPage(page);
+    }
+  }, [fetchPage]);
+
+  const onVisibleRange = useCallback(
+    (start: number, end: number) => {
+      visibleRange.current = { start, end };
+      if (scrollTimer.current) clearTimeout(scrollTimer.current);
+      scrollTimer.current = setTimeout(() => {
+        scrollTimer.current = null;
+        ensureVisiblePages();
+      }, SCROLL_SETTLE_MS);
+    },
+    [ensureVisiblePages],
+  );
+
+  // A new scope, filter, or sort starts the listing over from the top.
   useEffect(() => {
-    const id = ++requestId.current;
-    let cancelled = false;
+    generation.current += 1;
+    const gen = generation.current;
+    freshPages.current = new Set();
+    inflightPages.current = new Set();
+    visibleRange.current = { start: 0, end: 0 };
+    knownTotal.current = 0;
+    setRows([]);
+    setTotal(0);
     setLoading(true);
-    (async () => {
-      try {
-        const first = await api.search(scope, queryFilter, sort, 0, PAGE);
-        if (cancelled || id !== requestId.current) return;
-        setRows(first.rows);
-        setTotal(first.total);
-        setLoading(false);
-        let acc = first.rows;
-        while (acc.length < first.total) {
-          const page = await api.search(scope, queryFilter, sort, acc.length, PAGE);
-          if (cancelled || id !== requestId.current) return;
-          if (page.rows.length === 0) break;
-          acc = acc.concat(page.rows);
-          setRows(acc);
-        }
-      } catch (e) {
-        if (!cancelled && id === requestId.current) {
-          setLastError(String(e));
-          setLoading(false);
-        }
-      }
-    })();
+    fetchPage(0).finally(() => {
+      if (gen === generation.current) setLoading(false);
+    });
+  }, [scope, queryFilter, sort, fetchPage]);
+
+  // Engine events: refresh the rows on screen in place. Pages off screen are
+  // only marked stale and reload when scrolled back to.
+  useEffect(() => {
+    if (listTick === 0) return;
+    freshPages.current = new Set();
+    ensureVisiblePages();
+  }, [listTick, ensureVisiblePages]);
+
+  useEffect(() => {
+    let cancelled = false;
     api
       .scopeSummary(scope)
       .then((s) => !cancelled && setSummary(s))
@@ -159,7 +240,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [scope, queryFilter, sort, listTick]);
+  }, [scope, listTick]);
 
   // Poll the player while something is playing so the stop button and
   // waveform colour follow one-shots to their end.
@@ -206,6 +287,7 @@ export default function App() {
     try {
       const suggest = await api.correctCategory(sampleId, category);
       setRetrainSuggested(suggest);
+      // `map` skips the unloaded slots of the sparse list.
       setRows((prev) => prev.map((r) => (r.sampleId === sampleId ? { ...r, category } : r)));
     } catch (e) {
       setLastError(String(e));
@@ -259,7 +341,7 @@ export default function App() {
 
   const focused = useMemo(() => {
     if (focusedId === null) return null;
-    const inList = rows.find((r) => r.sampleId === focusedId);
+    const inList = rows.find((r) => r?.sampleId === focusedId);
     if (inList) return inList;
     return focusedFallback && focusedFallback.sampleId === focusedId ? focusedFallback : null;
   }, [rows, focusedId, focusedFallback]);
@@ -296,6 +378,7 @@ export default function App() {
           loading={loading}
           onSortChange={setSort}
           onSelect={onSelect}
+          onVisibleRange={onVisibleRange}
           onCorrect={onCorrect}
           onAnalyzeNow={onAnalyzeNow}
           onRetrain={onRetrain}

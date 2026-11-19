@@ -29,6 +29,9 @@ export default function SimilarPanel({ reference, scope, roots, refreshTick, onP
   const [queued, setQueued] = useState(false);
 
   const referenceId = reference?.sampleId ?? null;
+  // Progress ticks only matter while the reference is still waiting for its
+  // vector; a ranked list is not re-queried (and does not flicker) on them.
+  const pendingTick = detail?.hasVector ? 0 : refreshTick;
   const effectiveScope: Scope = wholeLibrary ? { root: null, folder: null } : scope;
 
   useEffect(() => {
@@ -65,7 +68,7 @@ export default function SimilarPanel({ reference, scope, roots, refreshTick, onP
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [referenceId, wholeLibrary, scope.root, scope.folder, refreshTick]);
+  }, [referenceId, wholeLibrary, scope.root, scope.folder, pendingTick]);
 
   const analyzeNow = () => {
     if (referenceId === null) return;

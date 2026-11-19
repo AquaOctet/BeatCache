@@ -75,3 +75,39 @@ describe("App filter persistence (AE3)", () => {
     expect(screen.getByRole("button", { name: "Kick" })).toHaveAttribute("aria-pressed", "true");
   });
 });
+
+describe("App list loading", () => {
+  it("loads a large scope page by page instead of fetching every row", async () => {
+    stubBackend();
+    const base = invoke.getMockImplementation() as (cmd: string, args?: Record<string, unknown>) => unknown;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd !== "search") return base(cmd, args);
+      const offset = (args?.offset as number) ?? 0;
+      const limit = (args?.limit as number) ?? 0;
+      const rows = Array.from({ length: Math.min(limit, 50_000 - offset) }, (_, i) => ({
+        sampleId: offset + i + 1,
+        rootId: 1,
+        relPath: `Drums/s-${offset + i}.wav`,
+        name: `s-${offset + i}.wav`,
+        state: "analyzed",
+        category: "kick",
+        duration: 1,
+        bpm: null,
+        key: null,
+        loudnessLufs: null,
+        brightness: null,
+        isLoop: false,
+      }));
+      return Promise.resolve({ rows, total: 50_000 });
+    });
+    invoke.mockClear();
+    render(<App />);
+    await screen.findByText(/50,000 samples/);
+    // Give the scroll-settle timer time to request the neighbouring page.
+    await new Promise((r) => setTimeout(r, 250));
+    const offsets = searchCalls().map((c) => c[1]?.offset as number);
+    expect(offsets).toContain(0);
+    expect(Math.max(...offsets)).toBeLessThan(1000);
+    expect(searchCalls().length).toBeLessThan(6);
+  });
+});

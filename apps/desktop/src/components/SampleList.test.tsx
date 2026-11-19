@@ -61,6 +61,31 @@ describe("SampleList", () => {
     expect(screen.getByText(/20,000 samples/)).toBeInTheDocument();
   });
 
+  it("shows placeholders for rows not loaded yet and reports the visible range", () => {
+    // 5,000 matches, only the first 30 loaded: the rest are empty slots.
+    const rows: (SampleRow | undefined)[] = makeRows(30);
+    rows.length = 5000;
+    const onVisibleRange = vi.fn();
+    render(
+      <SampleList
+        {...baseProps}
+        rows={rows}
+        total={5000}
+        onVisibleRange={onVisibleRange}
+        initialRect={{ width: 900, height: 1400 }}
+      />,
+    );
+    const rendered = screen.getAllByRole("row").filter((r) => r.dataset.index !== undefined);
+    expect(rendered.length).toBeGreaterThan(30);
+    expect(rendered[0]).toHaveTextContent("sample-0.wav");
+    expect(rendered.at(-1)).toHaveClass("pending");
+    expect(screen.getByText(/5,000 samples/)).toBeInTheDocument();
+    expect(onVisibleRange).toHaveBeenCalled();
+    const [start, end] = onVisibleRange.mock.calls.at(-1) as [number, number];
+    expect(start).toBe(0);
+    expect(end).toBeGreaterThan(30);
+  });
+
   it("shows an uncertain badge distinct from the waiting state badge", () => {
     const rows = makeRows(2);
     // row 0 is waiting (no category); make row 1 analyzed but uncertain.
