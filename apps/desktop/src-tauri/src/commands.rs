@@ -580,10 +580,10 @@ pub async fn failed_samples(
 // ---- preview ---------------------------------------------------------------
 
 #[tauri::command]
-pub async fn play(state: AppStateRef<'_>, sample: i64) -> Result<(), String> {
+pub async fn play(state: AppStateRef<'_>, sample: i64, start: Option<f64>) -> Result<(), String> {
     blocking(&state, move |s| {
         let path = sample_path(&s.library, SampleId(sample))?;
-        s.player.play(&path).map_err(err)
+        s.player.play_from(&path, start.unwrap_or(0.0)).map_err(err)
     })
     .await
 }

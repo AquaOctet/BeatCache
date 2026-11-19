@@ -227,7 +227,8 @@ export const api = {
   sampleDetail: (sample: number) => invoke<SampleDetail | null>("sample_detail", { sample }),
   failedSamples: (limit: number) => invoke<FailedSample[]>("failed_samples", { limit }),
 
-  play: (sample: number) => invoke<void>("play", { sample }),
+  /** Plays a sample; `start` is a fraction of its length in 0..1. */
+  play: (sample: number, start = 0) => invoke<void>("play", { sample, start }),
   stop: () => invoke<void>("stop"),
   playerState: () => invoke<{ playing: string | null }>("player_state"),
   peaks: (sample: number, width: number) => invoke<[number, number][]>("peaks", { sample, width }),

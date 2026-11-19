@@ -60,6 +60,8 @@ export default function App() {
   /** The focused row when it came from outside the list (similar panel). */
   const [focusedFallback, setFocusedFallback] = useState<SampleRow | null>(null);
   const [playingId, setPlayingId] = useState<number | null>(null);
+  /** Where and when the current playback started, for the playhead. */
+  const [playback, setPlayback] = useState<{ sampleId: number; start: number; at: number } | null>(null);
   const [progress, setProgress] = useState<RootProgress[]>([]);
   const [lastError, setLastError] = useState<string | null>(null);
   const [retrainSuggested, setRetrainSuggested] = useState(false);
@@ -250,23 +252,29 @@ export default function App() {
       api
         .playerState()
         .then((s) => {
-          if (s.playing === null) setPlayingId(null);
+          if (s.playing === null) {
+            setPlayingId(null);
+            setPlayback(null);
+          }
         })
         .catch(() => {});
     }, 500);
     return () => clearInterval(t);
   }, [playingId]);
 
-  const play = useCallback((sampleId: number) => {
+  const play = useCallback((sampleId: number, start = 0) => {
     setPlayingId(sampleId);
-    api.play(sampleId).catch((e) => {
+    setPlayback({ sampleId, start, at: performance.now() });
+    api.play(sampleId, start).catch((e) => {
       setPlayingId(null);
+      setPlayback(null);
       setLastError(String(e));
     });
   }, []);
 
   const stop = useCallback(() => {
     setPlayingId(null);
+    setPlayback(null);
     api.stop().catch(() => {});
   }, []);
 
@@ -384,7 +392,13 @@ export default function App() {
           onRetrain={onRetrain}
           onStop={stop}
         />
-        <Waveform sample={focused} playing={playingId !== null && playingId === focusedId} onPlay={play} onStop={stop} />
+        <Waveform
+          sample={focused}
+          playing={playingId !== null && playingId === focusedId}
+          playback={playback !== null && playback.sampleId === focusedId ? playback : null}
+          onPlay={play}
+          onStop={stop}
+        />
       </main>
       <SimilarPanel
         reference={focused}

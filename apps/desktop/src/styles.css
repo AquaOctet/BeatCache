@@ -431,11 +431,25 @@ select {
   white-space: nowrap;
   color: var(--muted);
 }
+.waveform-track {
+  position: relative;
+}
+.waveform-track.seekable {
+  cursor: pointer;
+}
 .waveform-canvas {
   display: block;
   width: 100%;
   background: var(--bg);
   border-radius: 4px;
+}
+.waveform-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #e8eef7;
+  pointer-events: none;
 }
 
 /* ---- similar panel ---- */
