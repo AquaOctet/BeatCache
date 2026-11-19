@@ -394,3 +394,76 @@ fn content_hash_covers_size_head_and_tail() {
     assert_eq!(ha, content_hash(&big_b).unwrap());
     assert_ne!(ha, content_hash(&big_c).unwrap());
 }
+
+#[test]
+fn reads_do_not_wait_behind_an_open_write_transaction() {
+    // The UI's listing queries run on the library's read connections, so a
+    // writer that holds the database (here: another connection inside an
+    // immediate transaction) must not delay them.
+    let f = fixture();
+    let dir = f.roots.join("a");
+    write_file(&dir, "kick.wav", b"kick");
+    let root = f.lib.add_root(&dir).unwrap();
+    observe(&f.lib, root, &dir, "kick.wav");
+
+    let writer = rusqlite::Connection::open(&f.db_path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    writer
+        .execute("UPDATE samples SET size = size", [])
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(f.lib.list_samples(root, None).unwrap().len(), 1);
+    assert_eq!(f.lib.sample_count().unwrap(), 1);
+    assert_eq!(f.lib.list_roots().unwrap().len(), 1);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "reads waited on the writer: {:?}",
+        started.elapsed()
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn upgrade_relists_samples_failed_by_fixed_decoder_bugs() {
+    let f = fixture();
+    let dir = f.roots.join("a");
+    fs::create_dir_all(&dir).unwrap();
+    let root = f.lib.add_root(&dir).unwrap();
+    let reasons = [
+        "analysis error: resample: Insufficient buffer size 0 for input channel 0, expected 1024",
+        "decode error: malformed stream: riff: chunk length exceeds parent (list) chunk length",
+        "decode error: malformed stream: wav: malformed fmt_pcm chunk",
+        "unsupported audio format: wav: unsupported wave format",
+    ];
+    let mut ids = Vec::new();
+    for (i, reason) in reasons.iter().enumerate() {
+        let name = format!("s{i}.wav");
+        write_file(&dir, &name, format!("content {i}").as_bytes());
+        let id = match observe(&f.lib, root, &dir, &name) {
+            ObserveOutcome::Added { sample } => sample,
+            other => panic!("expected a new sample, got {other:?}"),
+        };
+        f.lib
+            .set_analysis_state(id, AnalysisState::Failed, Some(reason))
+            .unwrap();
+        ids.push(id);
+    }
+    let db_path = f.db_path.clone();
+    let Fixture { _tmp, lib, .. } = f;
+    drop(lib);
+    // Pretend the database was written by the previous schema version.
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute("UPDATE schema_version SET version = 2", [])
+        .unwrap();
+    drop(raw);
+
+    let lib = Library::open(&db_path).unwrap();
+    let state = |id: SampleId| lib.get_sample(id).unwrap().unwrap();
+    for id in &ids[..3] {
+        assert_eq!(state(*id).analysis_state, AnalysisState::Listed);
+        assert_eq!(state(*id).failure_reason, None);
+    }
+    // A genuinely unsupported file stays failed with its reason.
+    assert_eq!(state(ids[3]).analysis_state, AnalysisState::Failed);
+    assert_eq!(state(ids[3]).failure_reason.as_deref(), Some(reasons[3]));
+}
