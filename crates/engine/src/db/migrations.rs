@@ -11,6 +11,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("schema_v2_category_head.sql"), // category head
     include_str!("schema_v3_retry_decode_failures.sql"), // re-list fixed decode failures
+    include_str!("schema_v4_paths_by_key.sql"),  // index for the path-sorted listing
 ];
 
 /// The schema version this build of the engine expects.
