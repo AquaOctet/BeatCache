@@ -249,11 +249,17 @@ fn register_sqlite_vec() {
     });
 }
 
-/// Handle to the library database. One connection per `Library`, guarded by
-/// a mutex so the handle is `Send + Sync`; open a second `Library` on the
-/// same path for concurrent readers (WAL).
+/// Read connections kept beside the writer. Enough for the UI's list, tree,
+/// and summary queries plus the pipeline's own lookups to overlap.
+const READERS: usize = 4;
+
+/// Handle to the library database. One write connection plus a small pool
+/// of read connections on the same file (WAL), each guarded by a mutex so
+/// the handle is `Send + Sync`. Reads never wait behind a write, and a
+/// long listing query never stalls the analysis pipeline's commits.
 pub struct Library {
     conn: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
     path: PathBuf,
 }
 
@@ -293,8 +299,18 @@ impl Library {
              PRAGMA foreign_keys = ON;",
         )?;
         migrations::migrate(&mut conn)?;
+        let mut readers = Vec::with_capacity(READERS);
+        for _ in 0..READERS {
+            let reader = Connection::open(path)?;
+            reader.execute_batch(
+                "PRAGMA busy_timeout = 5000; \
+                 PRAGMA query_only = ON;",
+            )?;
+            readers.push(Mutex::new(reader));
+        }
         Ok(Self {
             conn: Mutex::new(conn),
+            readers,
             path: path.to_path_buf(),
         })
     }
@@ -304,8 +320,25 @@ impl Library {
         &self.path
     }
 
+    /// Runs `f` on the write connection.
     fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+
+    /// Runs a read-only `f` on the first idle read connection, waiting on
+    /// the first one when all are busy. Every statement sees the latest
+    /// committed state, so a read issued after a write returns observes it.
+    fn read<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        use std::sync::TryLockError;
+        for reader in &self.readers {
+            match reader.try_lock() {
+                Ok(mut guard) => return f(&mut guard),
+                Err(TryLockError::Poisoned(e)) => return f(&mut e.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+        }
+        let mut guard = self.readers[0].lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard)
     }
 
@@ -323,11 +356,11 @@ impl Library {
     }
 
     pub fn list_roots(&self) -> Result<Vec<Root>> {
-        self.with(|c| queries::list_roots(c))
+        self.read(|c| queries::list_roots(c))
     }
 
     pub fn get_root(&self, id: RootId) -> Result<Option<Root>> {
-        self.with(|c| queries::get_root(c, id))
+        self.read(|c| queries::get_root(c, id))
     }
 
     pub fn set_root_state(&self, id: RootId, state: RootState) -> Result<()> {
@@ -362,15 +395,15 @@ impl Library {
     // -- samples ------------------------------------------------------------
 
     pub fn get_sample(&self, id: SampleId) -> Result<Option<Sample>> {
-        self.with(|c| queries::get_sample(c, id))
+        self.read(|c| queries::get_sample(c, id))
     }
 
     pub fn get_sample_by_hash(&self, hash: &ContentHash) -> Result<Option<Sample>> {
-        self.with(|c| queries::get_sample_by_hash(c, hash))
+        self.read(|c| queries::get_sample_by_hash(c, hash))
     }
 
     pub fn sample_count(&self) -> Result<u64> {
-        self.with(|c| queries::sample_count(c))
+        self.read(|c| queries::sample_count(c))
     }
 
     pub fn set_analysis_state(
@@ -402,19 +435,19 @@ impl Library {
     }
 
     pub fn paths_for_sample(&self, id: SampleId) -> Result<Vec<PathEntry>> {
-        self.with(|c| queries::paths_for_sample(c, id))
+        self.read(|c| queries::paths_for_sample(c, id))
     }
 
     /// Every path row in a root (present or not) with its sample's size,
     /// ordered by path; the scanner's reconcile input.
     pub fn paths_in_root(&self, root: RootId) -> Result<Vec<StoredPath>> {
-        self.with(|c| queries::paths_in_root(c, root))
+        self.read(|c| queries::paths_in_root(c, root))
     }
 
     /// Present, non-missing samples under a root, optionally filtered by a
     /// case-insensitive relative-path prefix, ordered by path.
     pub fn list_samples(&self, root: RootId, prefix: Option<&str>) -> Result<Vec<SampleEntry>> {
-        self.with(|c| queries::list_samples(c, root, prefix))
+        self.read(|c| queries::list_samples(c, root, prefix))
     }
 
     // -- vectors ------------------------------------------------------------
@@ -425,7 +458,7 @@ impl Library {
     }
 
     pub fn get_vector(&self, id: SampleId) -> Result<Option<Vec<f32>>> {
-        self.with(|c| queries::get_vector(c, id))
+        self.read(|c| queries::get_vector(c, id))
     }
 
     /// The `k` nearest stored vectors to `query`, optionally restricted to
@@ -436,24 +469,24 @@ impl Library {
         k: usize,
         candidates: Option<&[SampleId]>,
     ) -> Result<Vec<Neighbor>> {
-        self.with(|c| queries::nearest(c, query, k, candidates))
+        self.read(|c| queries::nearest(c, query, k, candidates))
     }
 
     // -- diagnostics --------------------------------------------------------
 
     /// The active journal mode (`"wal"` once opened through this type).
     pub fn journal_mode(&self) -> Result<String> {
-        self.with(|c| queries::journal_mode(c))
+        self.read(|c| queries::journal_mode(c))
     }
 
     /// The loaded sqlite-vec version string.
     pub fn vec_version(&self) -> Result<String> {
-        self.with(|c| queries::vec_version(c))
+        self.read(|c| queries::vec_version(c))
     }
 
     /// The schema version recorded in the database.
     pub fn schema_version(&self) -> Result<i64> {
-        self.with(|c| migrations::current_version(c))
+        self.read(|c| migrations::current_version(c))
     }
 }
 
@@ -472,7 +505,7 @@ impl Library {
         offset: usize,
         limit: usize,
     ) -> Result<Page> {
-        self.with(|c| queries::search(c, scope, filter, sort, offset, limit))
+        self.read(|c| queries::search(c, scope, filter, sort, offset, limit))
     }
 
     /// The `k` samples in `scope` nearest to `reference`'s vector, nearest
@@ -485,26 +518,26 @@ impl Library {
         scope: &Scope,
         k: usize,
     ) -> Result<Option<SimilarResult>> {
-        self.with(|c| queries::similar(c, reference, scope, k))
+        self.read(|c| queries::similar(c, reference, scope, k))
     }
 
     /// Child folders of `prefix` (or of the root) with descendant sample and
     /// analysis-state counts, sorted by name (R22).
     pub fn folder_tree(&self, root: RootId, prefix: Option<&str>) -> Result<Vec<FolderNode>> {
-        self.with(|c| queries::folder_tree(c, root, prefix))
+        self.read(|c| queries::folder_tree(c, root, prefix))
     }
 
     /// The samples with the given ids in one query (chunked for large
     /// lists), ascending by id; unknown ids are skipped.
     pub fn samples_by_ids(&self, ids: &[SampleId]) -> Result<Vec<Sample>> {
-        self.with(|c| queries::samples_by_ids(c, ids))
+        self.read(|c| queries::samples_by_ids(c, ids))
     }
 
     /// Every path row of the given samples in one query (chunked for large
     /// lists), ordered by sample id and then as [`Library::paths_for_sample`]
     /// orders them.
     pub fn paths_for_samples(&self, ids: &[SampleId]) -> Result<Vec<PathEntry>> {
-        self.with(|c| queries::paths_for_samples(c, ids))
+        self.read(|c| queries::paths_for_samples(c, ids))
     }
 }
 
@@ -533,7 +566,7 @@ pub struct VectorRow {
 impl Library {
     /// The persisted category head, if one has been trained.
     pub fn load_head(&self) -> Result<Option<StoredHead>> {
-        self.with(|c| queries::load_head(c))
+        self.read(|c| queries::load_head(c))
     }
 
     /// Replaces the persisted category head.
@@ -543,32 +576,32 @@ impl Library {
 
     /// Id of the newest correction, or 0 when there are none.
     pub fn latest_correction_id(&self) -> Result<i64> {
-        self.with(|c| queries::latest_correction_id(c))
+        self.read(|c| queries::latest_correction_id(c))
     }
 
     /// Number of corrections recorded after the given correction id.
     pub fn corrections_after(&self, after: i64) -> Result<u64> {
-        self.with(|c| queries::corrections_after(c, after))
+        self.read(|c| queries::corrections_after(c, after))
     }
 
     /// Samples in any of `states`, ordered by id.
     pub fn samples_in_states(&self, states: &[AnalysisState]) -> Result<Vec<Sample>> {
-        self.with(|c| queries::samples_in_states(c, states))
+        self.read(|c| queries::samples_in_states(c, states))
     }
 
     /// Samples with a `corrected_category`, ordered by id.
     pub fn corrected_samples(&self) -> Result<Vec<Sample>> {
-        self.with(|c| queries::corrected_samples(c))
+        self.read(|c| queries::corrected_samples(c))
     }
 
     /// Every stored vector.
     pub fn all_vectors(&self) -> Result<Vec<VectorRow>> {
-        self.with(|c| queries::all_vectors(c))
+        self.read(|c| queries::all_vectors(c))
     }
 
     /// Every present path as `(sample id, relative path)`.
     pub fn present_paths(&self) -> Result<Vec<(SampleId, String)>> {
-        self.with(|c| queries::present_paths(c))
+        self.read(|c| queries::present_paths(c))
     }
 
     /// Commits the category stage: prediction (`None` = uncertain), its
@@ -584,7 +617,7 @@ impl Library {
 
     /// The sample stored at a path in a root, if any.
     pub fn sample_id_by_path(&self, root: RootId, rel_path: &str) -> Result<Option<SampleId>> {
-        self.with(|c| queries::sample_id_by_path(c, root, rel_path))
+        self.read(|c| queries::sample_id_by_path(c, root, rel_path))
     }
 }
 
@@ -612,6 +645,6 @@ impl Library {
 
     /// Per-root waiting / done / failed counts over present paths (R22).
     pub fn analysis_progress(&self) -> Result<Vec<crate::progress::RootProgress>> {
-        self.with(|c| queries::analysis_progress(c))
+        self.read(|c| queries::analysis_progress(c))
     }
 }

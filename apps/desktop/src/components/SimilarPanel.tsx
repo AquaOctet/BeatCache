@@ -19,6 +19,9 @@ export interface SimilarPanelProps {
 }
 
 const K = 50;
+/** Quiet time before ranking, so stepping through a list with the arrow
+ * keys does not run a library-wide search for every sample passed. */
+const SETTLE_MS = 200;
 
 export default function SimilarPanel({ reference, scope, roots, refreshTick, onPreview, onAnalyzeNow }: SimilarPanelProps) {
   const [wholeLibrary, setWholeLibrary] = useState(false);
@@ -29,6 +32,9 @@ export default function SimilarPanel({ reference, scope, roots, refreshTick, onP
   const [queued, setQueued] = useState(false);
 
   const referenceId = reference?.sampleId ?? null;
+  // Progress ticks only matter while the reference is still waiting for its
+  // vector; a ranked list is not re-queried (and does not flicker) on them.
+  const pendingTick = detail?.hasVector ? 0 : refreshTick;
   const effectiveScope: Scope = wholeLibrary ? { root: null, folder: null } : scope;
 
   useEffect(() => {
@@ -44,7 +50,7 @@ export default function SimilarPanel({ reference, scope, roots, refreshTick, onP
     let live = true;
     setLoading(true);
     setError(null);
-    (async () => {
+    const timer = setTimeout(async () => {
       try {
         const d = await api.sampleDetail(referenceId);
         if (!live) return;
@@ -60,12 +66,13 @@ export default function SimilarPanel({ reference, scope, roots, refreshTick, onP
       } finally {
         if (live) setLoading(false);
       }
-    })();
+    }, SETTLE_MS);
     return () => {
       live = false;
+      clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [referenceId, wholeLibrary, scope.root, scope.folder, refreshTick]);
+  }, [referenceId, wholeLibrary, scope.root, scope.folder, pendingTick]);
 
   const analyzeNow = () => {
     if (referenceId === null) return;

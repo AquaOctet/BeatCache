@@ -167,3 +167,58 @@ fn real_output_plays_kick_fixture() {
     thread::sleep(Duration::from_millis(1200));
     player.stop().expect("stop");
 }
+
+/// A mono 16-bit file whose sample `i` holds `i / step`, so a pulled value
+/// says which frame playback started from.
+fn write_staircase(path: &Path, frames: u64, step: u64) {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(path, spec).expect("create wav");
+    for i in 0..frames {
+        w.write_sample((i / step) as i16).expect("write");
+    }
+    w.finalize().expect("finalize wav");
+}
+
+#[test]
+fn play_from_starts_a_short_file_at_the_requested_fraction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stairs.wav");
+    let frames = u64::from(RATE); // one second
+    write_staircase(&path, frames, 10);
+
+    let (player, probe) = null_player();
+    player.play_from(&path, 0.25).expect("play from 25%");
+    assert_eq!(player.state().unwrap().mode, Some(SourceMode::Memory));
+    let pulled = probe.pull(2 * RATE as usize);
+    assert_eq!(pulled.len() as u64, frames - frames / 4);
+    let expected = (frames / 4 / 10) as f32 / 32768.0;
+    assert!((pulled[0] - expected).abs() < 1e-4, "first {}", pulled[0]);
+
+    // Out-of-range and non-finite starts are clamped, not errors.
+    player.play_from(&path, 7.0).expect("clamped to the end");
+    assert!(probe.pull(16).is_empty());
+    player.play_from(&path, f64::NAN).expect("nan plays from 0");
+    assert_eq!(probe.pull(2 * RATE as usize).len() as u64, frames);
+}
+
+#[test]
+fn play_from_starts_a_streamed_file_at_the_requested_fraction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long-stairs.wav");
+    let frames = ((STREAM_THRESHOLD_SECS + 2.0) * f64::from(RATE)) as u64;
+    let step = u64::from(RATE) / 10;
+    write_staircase(&path, frames, step);
+
+    let (player, probe) = null_player();
+    player.play_from(&path, 0.5).expect("play from 50%");
+    assert_eq!(player.state().unwrap().mode, Some(SourceMode::Streaming));
+    let pulled = probe.pull(64);
+    assert_eq!(pulled.len(), 64);
+    let expected = (frames / 2 / step) as f32 / 32768.0;
+    assert!((pulled[0] - expected).abs() < 1e-4, "first {}", pulled[0]);
+}

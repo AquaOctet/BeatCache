@@ -1,36 +1,48 @@
 // Waveform (R17): peaks drawn on a canvas for the focused sample, with play
-// and stop controls.
+// and stop controls. Clicking the waveform plays from that point, and a
+// playhead follows the playback.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { api, type SampleRow } from "../lib/api";
 
 export interface WaveformProps {
   sample: SampleRow | null;
   playing: boolean;
-  onPlay: (sampleId: number) => void;
+  /** Start fraction (0..1) and `performance.now()` time of the current playback. */
+  playback?: { start: number; at: number } | null;
+  /** `start` is a fraction of the sample's length in 0..1. */
+  onPlay: (sampleId: number, start?: number) => void;
   onStop: () => void;
 }
 
 const HEIGHT = 96;
+/** Quiet time before decoding peaks, so stepping through a list with the
+ * arrow keys does not decode every sample passed on the way. */
+const PEAKS_SETTLE_MS = 120;
 
-export default function Waveform({ sample, playing, onPlay, onStop }: WaveformProps) {
+export default function Waveform({ sample, playing, playback = null, onPlay, onStop }: WaveformProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const headRef = useRef<HTMLDivElement>(null);
   const [peaks, setPeaks] = useState<[number, number][] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const sampleId = sample?.sampleId ?? null;
+  const duration = sample?.duration ?? null;
   useEffect(() => {
     setPeaks(null);
     setError(null);
     if (sampleId === null) return;
     let live = true;
-    const width = Math.max(200, Math.floor(canvasRef.current?.clientWidth ?? 800));
-    api
-      .peaks(sampleId, width)
-      .then((p) => live && setPeaks(p))
-      .catch((e) => live && setError(String(e)));
+    const timer = setTimeout(() => {
+      const width = Math.max(200, Math.floor(canvasRef.current?.clientWidth ?? 800));
+      api
+        .peaks(sampleId, width)
+        .then((p) => live && setPeaks(p))
+        .catch((e) => live && setError(String(e)));
+    }, PEAKS_SETTLE_MS);
     return () => {
       live = false;
+      clearTimeout(timer);
     };
   }, [sampleId]);
 
@@ -57,6 +69,41 @@ export default function Waveform({ sample, playing, onPlay, onStop }: WaveformPr
     }
   }, [peaks, playing]);
 
+  // The playhead is a positioned element moved on animation frames, so the
+  // canvas is not redrawn while audio plays. Its position is estimated from
+  // the start point and the elapsed time.
+  const playStart = playback?.start ?? null;
+  const playAt = playback?.at ?? null;
+  useEffect(() => {
+    const head = headRef.current;
+    if (!head) return;
+    if (playStart === null || playAt === null) {
+      head.style.display = "none";
+      return;
+    }
+    head.style.display = "block";
+    const place = () => {
+      const elapsed = (performance.now() - playAt) / 1000;
+      const at = duration && duration > 0 ? playStart + elapsed / duration : playStart;
+      head.style.left = `${Math.min(1, Math.max(0, at)) * 100}%`;
+      return at < 1;
+    };
+    place();
+    if (!playing || !duration) return;
+    let frame = requestAnimationFrame(function tick() {
+      if (place()) frame = requestAnimationFrame(tick);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [playStart, playAt, playing, duration]);
+
+  const seek = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !sample) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const fraction = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    onPlay(sample.sampleId, fraction);
+  };
+
   return (
     <div className="waveform">
       <div className="waveform-controls">
@@ -71,7 +118,15 @@ export default function Waveform({ sample, playing, onPlay, onStop }: WaveformPr
         </span>
         {error && <span className="error-text">{error}</span>}
       </div>
-      <canvas ref={canvasRef} className="waveform-canvas" style={{ height: HEIGHT }} />
+      <div
+        className={`waveform-track${sample ? " seekable" : ""}`}
+        onPointerDown={seek}
+        title={sample ? "Click to play from here" : undefined}
+        data-testid="waveform-track"
+      >
+        <canvas ref={canvasRef} className="waveform-canvas" style={{ height: HEIGHT }} />
+        <div ref={headRef} className="waveform-playhead" style={{ display: "none" }} />
+      </div>
     </div>
   );
 }

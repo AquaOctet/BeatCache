@@ -5,7 +5,7 @@
 //! prefix for callers (embedding, playback) that need the samples in a `Vec`.
 
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
 
 use rubato::{FftFixedIn, Resampler};
@@ -30,23 +30,54 @@ pub struct Mono {
     pub duration_secs: f64,
 }
 
-/// Streaming mono decoder over any container/codec symphonia was built with.
+/// Streaming mono decoder over any container/codec symphonia was built with,
+/// plus a tolerant reader for uncompressed WAV files whose headers symphonia
+/// rejects (see [`RawWav`]).
 pub struct MonoDecoder {
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn Decoder>,
-    track_id: u32,
+    backend: Backend,
     sample_rate: u32,
     channels: usize,
     declared_frames: Option<u64>,
     frames_decoded: u64,
-    sample_buf: Option<SampleBuffer<f32>>,
     chunk: Vec<f32>,
     finished: bool,
 }
 
+enum Backend {
+    Symphonia {
+        format: Box<dyn FormatReader>,
+        decoder: Box<dyn Decoder>,
+        track_id: u32,
+        sample_buf: Option<SampleBuffer<f32>>,
+    },
+    Raw(RawWav),
+}
+
 impl MonoDecoder {
-    /// Opens `path` and prepares the first decodable audio track.
+    /// Opens `path` and prepares the first decodable audio track. A WAV
+    /// file symphonia refuses (bad chunk sizes, oversized `fmt ` chunks) is
+    /// retried with the tolerant raw reader; when that cannot read it
+    /// either, the original error is returned.
     pub fn open(path: &Path) -> Result<Self> {
+        match Self::open_symphonia(path) {
+            Ok(dec) => Ok(dec),
+            Err(e @ AnalyzeError::Io { .. }) => Err(e),
+            Err(e) => match RawWav::open(path) {
+                Some(raw) => Ok(Self {
+                    sample_rate: raw.sample_rate,
+                    channels: raw.channels,
+                    declared_frames: Some(raw.frames_left),
+                    backend: Backend::Raw(raw),
+                    frames_decoded: 0,
+                    chunk: Vec::new(),
+                    finished: false,
+                }),
+                None => Err(e),
+            },
+        }
+    }
+
+    fn open_symphonia(path: &Path) -> Result<Self> {
         let file = File::open(path).map_err(|source| AnalyzeError::Io {
             path: path.to_path_buf(),
             source,
@@ -79,14 +110,16 @@ impl MonoDecoder {
             .make(&params, &DecoderOptions::default())
             .map_err(map_symphonia)?;
         Ok(Self {
-            format,
-            decoder,
-            track_id,
+            backend: Backend::Symphonia {
+                format,
+                decoder,
+                track_id,
+                sample_buf: None,
+            },
             sample_rate,
             channels,
             declared_frames: params.n_frames,
             frames_decoded: 0,
-            sample_buf: None,
             chunk: Vec::new(),
             finished: false,
         })
@@ -120,7 +153,24 @@ impl MonoDecoder {
             if self.finished {
                 return Ok(None);
             }
-            let packet = match self.format.next_packet() {
+            let (format, decoder, track_id, sample_buf) = match &mut self.backend {
+                Backend::Raw(raw) => {
+                    let frames = raw.read_chunk(&mut self.chunk)?;
+                    if frames == 0 {
+                        self.finished = true;
+                        return Ok(None);
+                    }
+                    self.frames_decoded += frames as u64;
+                    return Ok(Some(&self.chunk));
+                }
+                Backend::Symphonia {
+                    format,
+                    decoder,
+                    track_id,
+                    sample_buf,
+                } => (format, decoder, *track_id, sample_buf),
+            };
+            let packet = match format.next_packet() {
                 Ok(p) => p,
                 Err(SymphoniaError::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
                     self.finished = true;
@@ -134,10 +184,10 @@ impl MonoDecoder {
                 }
                 Err(e) => return Err(map_symphonia(e)),
             };
-            if packet.track_id() != self.track_id {
+            if packet.track_id() != track_id {
                 continue;
             }
-            let decoded = match self.decoder.decode(&packet) {
+            let decoded = match decoder.decode(&packet) {
                 Ok(d) => d,
                 Err(SymphoniaError::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
                     self.finished = true;
@@ -152,11 +202,9 @@ impl MonoDecoder {
             }
             let spec = *decoded.spec();
             let channels = spec.channels.count().max(1);
-            let buf = match &mut self.sample_buf {
+            let buf = match sample_buf {
                 Some(b) if b.capacity() >= frames * channels => b,
-                _ => self
-                    .sample_buf
-                    .insert(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)),
+                _ => sample_buf.insert(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)),
             };
             buf.copy_interleaved_ref(decoded);
             let interleaved = buf.samples();
@@ -189,6 +237,175 @@ impl MonoDecoder {
             }
         }
         Ok(())
+    }
+}
+
+/// Sample encodings the raw WAV reader understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawEncoding {
+    U8,
+    I16,
+    I24,
+    I32,
+    F32,
+    F64,
+}
+
+/// A tolerant reader for uncompressed RIFF/WAVE files. It walks the
+/// top-level chunks itself, reads only the 16 standard bytes of `fmt ` (so a
+/// padded or oversized `fmt ` chunk is fine), trusts the file length over
+/// the declared RIFF and `data` sizes, and ignores everything after `data`.
+/// Sample packs are full of files written this way that every DAW plays.
+struct RawWav {
+    reader: BufReader<File>,
+    encoding: RawEncoding,
+    sample_rate: u32,
+    channels: usize,
+    /// Bytes per frame as stored (block align).
+    frame_bytes: usize,
+    frames_left: u64,
+    buf: Vec<u8>,
+}
+
+/// Frames converted per [`RawWav::read_chunk`] call.
+const RAW_CHUNK_FRAMES: usize = 4096;
+
+impl RawWav {
+    /// `None` when `path` is not an uncompressed WAV this reader can decode.
+    fn open(path: &Path) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let file_len = file.metadata().ok()?.len();
+        let mut reader = BufReader::new(file);
+        let mut head = [0u8; 12];
+        reader.read_exact(&mut head).ok()?;
+        if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
+            return None;
+        }
+        let mut pos: u64 = 12;
+        let mut fmt: Option<(u16, usize, u32, usize, u16)> = None;
+        loop {
+            let mut ch = [0u8; 8];
+            reader.read_exact(&mut ch).ok()?;
+            pos += 8;
+            let len = u64::from(u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]));
+            match &ch[..4] {
+                b"fmt " => {
+                    if len < 16 {
+                        return None;
+                    }
+                    let mut f = vec![0u8; len.min(40) as usize];
+                    reader.read_exact(&mut f).ok()?;
+                    let u16_at = |i: usize| u16::from_le_bytes([f[i], f[i + 1]]);
+                    let mut tag = u16_at(0);
+                    // WAVE_FORMAT_EXTENSIBLE keeps the real tag in the
+                    // first two bytes of the sub-format GUID.
+                    if tag == 0xFFFE && f.len() >= 26 {
+                        tag = u16_at(24);
+                    }
+                    let channels = usize::from(u16_at(2));
+                    let sample_rate = u32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+                    let block_align = usize::from(u16_at(12));
+                    let bits = u16_at(14);
+                    fmt = Some((tag, channels, sample_rate, block_align, bits));
+                    let skip = len + (len & 1) - f.len() as u64;
+                    reader.seek_relative(skip as i64).ok()?;
+                    pos += len + (len & 1);
+                }
+                b"data" => {
+                    let (tag, channels, sample_rate, block_align, bits) = fmt?;
+                    let encoding = match (tag, bits) {
+                        (1, 8) => RawEncoding::U8,
+                        (1, 16) => RawEncoding::I16,
+                        (1, 24) => RawEncoding::I24,
+                        (1, 32) => RawEncoding::I32,
+                        (3, 32) => RawEncoding::F32,
+                        (3, 64) => RawEncoding::F64,
+                        _ => return None,
+                    };
+                    let sample_bytes = usize::from(bits / 8);
+                    if channels == 0 || channels > 64 || sample_rate == 0 {
+                        return None;
+                    }
+                    let frame_bytes = if block_align >= channels * sample_bytes {
+                        block_align
+                    } else {
+                        channels * sample_bytes
+                    };
+                    // A zero or overlong size means "to the end of the file".
+                    let available = file_len.saturating_sub(pos);
+                    let data_len = if len == 0 {
+                        available
+                    } else {
+                        len.min(available)
+                    };
+                    let frames_left = data_len / frame_bytes as u64;
+                    if frames_left == 0 {
+                        return None;
+                    }
+                    return Some(Self {
+                        reader,
+                        encoding,
+                        sample_rate,
+                        channels,
+                        frame_bytes,
+                        frames_left,
+                        buf: Vec::new(),
+                    });
+                }
+                _ => {
+                    let skip = len + (len & 1);
+                    if pos + skip > file_len {
+                        return None;
+                    }
+                    reader.seek_relative(skip as i64).ok()?;
+                    pos += skip;
+                }
+            }
+        }
+    }
+
+    /// Fills `out` with the next mono frames and returns how many; 0 at the end.
+    fn read_chunk(&mut self, out: &mut Vec<f32>) -> Result<usize> {
+        out.clear();
+        let frames = (self.frames_left.min(RAW_CHUNK_FRAMES as u64)) as usize;
+        if frames == 0 {
+            return Ok(0);
+        }
+        self.buf.resize(frames * self.frame_bytes, 0);
+        self.reader
+            .read_exact(&mut self.buf)
+            .map_err(|e| AnalyzeError::Decode(format!("io: {e}")))?;
+        self.frames_left -= frames as u64;
+        let sample_bytes = match self.encoding {
+            RawEncoding::U8 => 1,
+            RawEncoding::I16 => 2,
+            RawEncoding::I24 => 3,
+            RawEncoding::I32 | RawEncoding::F32 => 4,
+            RawEncoding::F64 => 8,
+        };
+        let scale = 1.0 / self.channels as f32;
+        out.reserve(frames);
+        for frame in self.buf.chunks_exact(self.frame_bytes) {
+            let mut sum = 0.0f32;
+            for s in frame.chunks_exact(sample_bytes).take(self.channels) {
+                sum += match self.encoding {
+                    RawEncoding::U8 => (f32::from(s[0]) - 128.0) / 128.0,
+                    RawEncoding::I16 => f32::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0,
+                    RawEncoding::I24 => {
+                        (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0
+                    }
+                    RawEncoding::I32 => {
+                        i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0
+                    }
+                    RawEncoding::F32 => f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                    RawEncoding::F64 => {
+                        f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32
+                    }
+                };
+            }
+            out.push(sum * scale);
+        }
+        Ok(frames)
     }
 }
 
@@ -246,11 +463,16 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
         out.extend_from_slice(&res[0]);
         pos += need;
     }
+    // An input that is an exact multiple of the chunk size leaves nothing
+    // here, and rubato rejects an empty partial buffer; the flush loop below
+    // drains the tail in that case.
     let rest = &samples[pos..];
-    let res = rs
-        .process_partial(Some(&[rest]), None)
-        .map_err(|e| AnalyzeError::Analysis(format!("resample: {e}")))?;
-    out.extend_from_slice(&res[0]);
+    if !rest.is_empty() {
+        let res = rs
+            .process_partial(Some(&[rest]), None)
+            .map_err(|e| AnalyzeError::Analysis(format!("resample: {e}")))?;
+        out.extend_from_slice(&res[0]);
+    }
     while out.len() < delay + expected {
         let res = rs
             .process_partial::<&[f32]>(None, None)

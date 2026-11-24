@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 
 use crate::db::RootId;
 
-/// Default minimum spacing between two progress events.
-pub const DEFAULT_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+/// Default minimum spacing between two progress events. Each event recounts
+/// the library (about 0.2 s at 140,000 samples), so the default leaves most
+/// of every interval free.
+pub const DEFAULT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Counts for one root over its present paths. Waiting covers the internal
 /// `Listed`, `Described`, and `Embedded` states; done is `Categorized`;

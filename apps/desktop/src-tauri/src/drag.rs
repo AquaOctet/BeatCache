@@ -1,8 +1,10 @@
-//! Native drag-out (KTD8, R18, R19): a real OS file drag started from the
-//! list row's pointer-down so DAWs such as Ableton Live receive a normal file
-//! drop. Platform trade-offs: docs/plans/spikes/drag-out.md.
+//! Native drag-out (KTD8, R18, R19): a real OS file drag started while the
+//! mouse button is held on a list row so DAWs such as Ableton Live receive a
+//! normal file drop. Platform trade-offs: docs/plans/spikes/drag-out.md.
 //!
-//! Mechanism: the frontend calls [`start_drag`] from `onPointerDown`; the
+//! Mechanism: the frontend arms the drag on pointer-down and calls
+//! [`start_drag`] from the first pointer move past a small threshold, so a
+//! plain click never opens a drag session; the
 //! command hops to the main thread and hands the absolute paths to
 //! `drag::start_drag` (the engine behind `tauri-plugin-drag`). On macOS the
 //! drag session is asynchronous and the command returns as soon as it starts.
@@ -30,9 +32,10 @@ struct DragResult {
     elapsed_ms: u128,
 }
 
-/// Starts a native file drag for `paths` (one or many). Must be invoked from
-/// a pointer-down handler while the mouse button is held; macOS needs the
-/// live mouse session to attach the dragging session to.
+/// Starts a native file drag for `paths` (one or many). Must be invoked
+/// while the mouse button is held (from a pointer-down or pointer-move
+/// handler); macOS needs the live mouse session to attach the dragging
+/// session to.
 #[tauri::command]
 pub async fn start_drag<R: Runtime>(
     app: AppHandle<R>,

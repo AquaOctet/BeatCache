@@ -81,6 +81,8 @@ pub struct PlayerState {
 enum Command {
     Play {
         path: PathBuf,
+        /// Where to start, as a fraction of the file's length in `0..1`.
+        start: f64,
         reply: Sender<Result<()>>,
     },
     Loaded {
@@ -153,9 +155,21 @@ impl Player {
     /// Decodes `path` and plays it, replacing the current voice. Returns once
     /// the voice has started (or the file failed to open/decode).
     pub fn play(&self, path: &Path) -> Result<()> {
+        self.play_from(path, 0.0)
+    }
+
+    /// Like [`play`](Self::play), starting `start` of the way through the
+    /// file (a fraction, clamped to `0..1`). A file whose container does
+    /// not declare its length plays from the beginning.
+    pub fn play_from(&self, path: &Path, start: f64) -> Result<()> {
         let (reply, rx) = mpsc::channel();
         self.send(Command::Play {
             path: path.to_path_buf(),
+            start: if start.is_finite() {
+                start.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             reply,
         })?;
         rx.recv().map_err(|_| PlayerError::Disconnected)?
@@ -202,9 +216,9 @@ fn audio_loop(mut output: Box<dyn AudioOutput>, rx: Receiver<Command>, tx: Sende
     let mut current: Option<(PathBuf, SourceMode)> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            Command::Play { path, reply } => {
+            Command::Play { path, start, reply } => {
                 generation += 1;
-                spawn_loader(path, generation, tx.clone(), reply);
+                spawn_loader(path, start, generation, tx.clone(), reply);
             }
             Command::Loaded {
                 generation: gen,
@@ -248,13 +262,19 @@ fn audio_loop(mut output: Box<dyn AudioOutput>, rx: Receiver<Command>, tx: Sende
 }
 
 /// Decodes `path` on its own thread and hands the voice back to the audio thread.
-fn spawn_loader(path: PathBuf, generation: u64, tx: Sender<Command>, reply: Sender<Result<()>>) {
+fn spawn_loader(
+    path: PathBuf,
+    start: f64,
+    generation: u64,
+    tx: Sender<Command>,
+    reply: Sender<Result<()>>,
+) {
     // If the spawn fails the closure (and its reply sender) is dropped, so the
     // caller observes `Disconnected` rather than hanging.
     let _ = thread::Builder::new()
         .name("engine-audio-load".into())
         .spawn(move || {
-            let (voice, pump) = match load(&path) {
+            let (voice, pump) = match load(&path, start) {
                 Ok((voice, pump)) => (Ok(voice), pump),
                 Err(e) => (Err(e), None),
             };
@@ -270,19 +290,22 @@ fn spawn_loader(path: PathBuf, generation: u64, tx: Sender<Command>, reply: Send
         });
 }
 
-/// Opens `path` and builds its voice; long files also return the pump that
-/// keeps decoding on the loader thread after the voice has been handed over.
-fn load(path: &Path) -> Result<(Voice, Option<StreamPump>)> {
+/// Opens `path` and builds its voice, starting `start` (a fraction in
+/// `0..1`) of the way in; long files also return the pump that keeps
+/// decoding on the loader thread after the voice has been handed over.
+fn load(path: &Path, start: f64) -> Result<(Voice, Option<StreamPump>)> {
     let mut dec = MonoDecoder::open(path)?;
     let sample_rate = dec.sample_rate();
     let total_frames = dec.declared_frames();
     let secs = total_frames.map(|f| f as f64 / sample_rate as f64);
+    let skip = total_frames.map_or(0, |f| (f as f64 * start) as u64);
     match secs {
         Some(secs) if secs < STREAM_THRESHOLD_SECS => {
             let mut samples: Vec<f32> = Vec::with_capacity(total_frames.unwrap_or(0) as usize);
             while let Some(chunk) = dec.next_chunk()? {
                 samples.extend_from_slice(chunk);
             }
+            samples.drain(..(skip as usize).min(samples.len()));
             Ok((
                 Voice {
                     path: path.to_path_buf(),
@@ -296,6 +319,19 @@ fn load(path: &Path) -> Result<(Voice, Option<StreamPump>)> {
         }
         _ => {
             let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(STREAM_AHEAD_CHUNKS);
+            // Decode and discard up to the start point; the part of the
+            // chunk that straddles it becomes the first audio sent.
+            let mut to_skip = skip;
+            while to_skip > 0 {
+                let Some(chunk) = dec.next_chunk()? else {
+                    break;
+                };
+                if (chunk.len() as u64) > to_skip {
+                    let _ = tx.try_send(chunk[to_skip as usize..].to_vec());
+                    break;
+                }
+                to_skip -= chunk.len() as u64;
+            }
             let mut pump = StreamPump { dec, tx };
             // Prime the channel so the first device callback finds audio ready.
             pump.prime()?;

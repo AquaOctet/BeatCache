@@ -1,14 +1,18 @@
 // Virtualized sample list (R20, KTD2): name, category (with corrections and
 // an "uncertain" badge), BPM, key, duration, loudness, brightness, and the
 // analysis state badge (R22). Multi-select, keyboard preview, and native
-// drag-out from pointer-down (KTD8).
+// drag-out once the pointer moves with the button held (KTD8).
 
 import { useCallback, useEffect, useMemo, useRef, type KeyboardEvent, type PointerEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { absolutePath, api, type Category, type Root, type SampleRow, type Sort, type SortKey } from "../lib/api";
 
 export interface SampleListProps {
-  rows: SampleRow[];
+  /**
+   * One slot per match. The app fills it page by page, so a slot can be
+   * empty (`undefined`) until the list scrolls near it.
+   */
+  rows: (SampleRow | undefined)[];
   total: number;
   categories: Category[];
   roots: Map<number, Root>;
@@ -19,6 +23,8 @@ export interface SampleListProps {
   onSortChange: (sort: Sort) => void;
   /** New selection; `autoPlay` asks the app to preview the focused sample. */
   onSelect: (selected: Set<number>, focusedId: number | null, autoPlay: boolean) => void;
+  /** First and last row index currently rendered; the app loads those rows. */
+  onVisibleRange?: (start: number, end: number) => void;
   onCorrect: (sampleId: number, category: string | null) => void;
   onAnalyzeNow: (sampleId: number) => void;
   onRetrain: () => void;
@@ -30,6 +36,9 @@ export interface SampleListProps {
 }
 
 const ROW_HEIGHT = 28;
+/** Pointer travel, in pixels, before a press on a row becomes a drag. A
+ * plain click must not open a native drag session. */
+const DRAG_THRESHOLD = 5;
 
 export function formatDuration(s: number | null): string {
   if (s === null) return "";
@@ -62,6 +71,7 @@ export default function SampleList(props: SampleListProps) {
     loading,
     onSortChange,
     onSelect,
+    onVisibleRange,
     onCorrect,
     onAnalyzeNow,
     onRetrain,
@@ -71,6 +81,35 @@ export default function SampleList(props: SampleListProps) {
   } = props;
   const parentRef = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<number | null>(null);
+  /** A press that becomes a drag if the pointer travels far enough. */
+  const pendingDrag = useRef<{ x: number; y: number; paths: string[] } | null>(null);
+
+  useEffect(() => {
+    const onMove = (e: globalThis.PointerEvent) => {
+      const p = pendingDrag.current;
+      if (!p) return;
+      if ((e.buttons & 1) === 0) {
+        pendingDrag.current = null;
+        return;
+      }
+      if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < DRAG_THRESHOLD) return;
+      pendingDrag.current = null;
+      // The button is still down, so the native drag session can attach.
+      if (onDrag) onDrag(p.paths);
+      else api.startDrag(p.paths).catch((err) => console.warn("drag failed", err));
+    };
+    const cancel = () => {
+      pendingDrag.current = null;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cancel);
+    window.addEventListener("pointercancel", cancel);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cancel);
+      window.removeEventListener("pointercancel", cancel);
+    };
+  }, [onDrag]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -90,10 +129,29 @@ export default function SampleList(props: SampleListProps) {
   });
 
   const focusedIndex = useMemo(
-    () => (focusedId === null ? -1 : rows.findIndex((r) => r.sampleId === focusedId)),
+    () => (focusedId === null ? -1 : rows.findIndex((r) => r?.sampleId === focusedId)),
     [rows, focusedId],
   );
-  const byId = useMemo(() => new Map(rows.map((r) => [r.sampleId, r])), [rows]);
+  const byId = useMemo(() => {
+    const map = new Map<number, SampleRow>();
+    // `forEach` skips the unloaded slots of a sparse list.
+    rows.forEach((r) => r && map.set(r.sampleId, r));
+    return map;
+  }, [rows]);
+
+  const virtualItems = virtualizer.getVirtualItems();
+  const firstVisible = virtualItems.length > 0 ? virtualItems[0].index : 0;
+  const lastVisible = virtualItems.length > 0 ? virtualItems[virtualItems.length - 1].index : 0;
+  useEffect(() => {
+    onVisibleRange?.(firstVisible, lastVisible);
+  }, [firstVisible, lastVisible, rows.length, onVisibleRange]);
+
+  // A new listing (scope, filter, or sort changed) starts from the top.
+  const hadRows = useRef(false);
+  useEffect(() => {
+    if (rows.length > 0 && !hadRows.current && parentRef.current) parentRef.current.scrollTop = 0;
+    hadRows.current = rows.length > 0;
+  }, [rows.length]);
 
   useEffect(() => {
     if (focusedIndex >= 0) virtualizer.scrollToIndex(focusedIndex, { align: "auto" });
@@ -103,7 +161,11 @@ export default function SampleList(props: SampleListProps) {
   const selectIndex = useCallback(
     (index: number, mode: "single" | "toggle" | "range", autoPlay: boolean) => {
       const row = rows[index];
-      if (!row) return;
+      if (!row) {
+        // Not loaded yet: bring it into view so the app fetches it.
+        if (index >= 0 && index < rows.length) virtualizer.scrollToIndex(index, { align: "auto" });
+        return;
+      }
       let next: Set<number>;
       if (mode === "toggle") {
         next = new Set(selected);
@@ -113,14 +175,17 @@ export default function SampleList(props: SampleListProps) {
       } else if (mode === "range" && anchorRef.current !== null) {
         const [a, b] = [anchorRef.current, index].sort((x, y) => x - y);
         next = new Set(selected);
-        for (let i = a; i <= b; i++) next.add(rows[i].sampleId);
+        for (let i = a; i <= b; i++) {
+          const r = rows[i];
+          if (r) next.add(r.sampleId);
+        }
       } else {
         next = new Set([row.sampleId]);
         anchorRef.current = index;
       }
       onSelect(next, row.sampleId, autoPlay);
     },
-    [rows, selected, onSelect],
+    [rows, selected, onSelect, virtualizer],
   );
 
   const handlePointerDown = (index: number) => (e: PointerEvent<HTMLDivElement>) => {
@@ -128,6 +193,7 @@ export default function SampleList(props: SampleListProps) {
     const target = e.target as HTMLElement;
     if (target.closest("select, button")) return;
     const row = rows[index];
+    if (!row) return;
     const toggle = e.metaKey || e.ctrlKey;
     const range = e.shiftKey;
     const alreadySelected = selected.has(row.sampleId);
@@ -138,7 +204,8 @@ export default function SampleList(props: SampleListProps) {
     else if (!alreadySelected || selected.size <= 1) selectIndex(index, "single", true);
     else onSelect(selected, row.sampleId, true);
 
-    // KTD8: the native drag must start inside the pointer-down handler.
+    // KTD8: the native drag needs the button held, so it is armed here and
+    // started from the first pointer move past the threshold.
     const dragIds = alreadySelected && !toggle ? [...selected] : [row.sampleId];
     const paths = dragIds
       .map((id) => byId.get(id))
@@ -146,8 +213,7 @@ export default function SampleList(props: SampleListProps) {
       .map((r) => absolutePath(roots, r))
       .filter((p): p is string => p !== null);
     if (paths.length === 0) return;
-    if (onDrag) onDrag(paths);
-    else api.startDrag(paths).catch((err) => console.warn("drag failed", err));
+    pendingDrag.current = { x: e.clientX, y: e.clientY, paths };
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -169,7 +235,8 @@ export default function SampleList(props: SampleListProps) {
       selectIndex(rows.length - 1, "single", true);
     } else if (e.key === "a" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      onSelect(new Set(rows.map((r) => r.sampleId)), focusedId, false);
+      // Selects what is loaded; rows never scrolled to are not in memory.
+      onSelect(new Set(byId.keys()), focusedId, false);
     }
   };
 
@@ -217,8 +284,28 @@ export default function SampleList(props: SampleListProps) {
           <div className="empty">{loading ? "Loading…" : "No samples match this scope and filter."}</div>
         ) : (
           <div style={{ height: virtualizer.getTotalSize(), position: "relative", width: "100%" }}>
-            {virtualizer.getVirtualItems().map((item) => {
+            {virtualItems.map((item) => {
               const row = rows[item.index];
+              if (!row) {
+                return (
+                  <div
+                    key={`pending-${item.index}`}
+                    role="row"
+                    data-index={item.index}
+                    className="sample-row pending"
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      height: item.size,
+                      transform: `translateY(${item.start}px)`,
+                    }}
+                  >
+                    <div className="col col-name muted">…</div>
+                  </div>
+                );
+              }
               const isSelected = selected.has(row.sampleId);
               const uncertain = row.state === "analyzed" && row.category === null;
               return (
@@ -290,7 +377,6 @@ export default function SampleList(props: SampleListProps) {
       </div>
       <div className="sample-list-foot">
         {total.toLocaleString("en-US")} samples
-        {rows.length < total ? ` (${rows.length.toLocaleString("en-US")} loaded)` : ""}
         {selected.size > 1 ? ` · ${selected.size} selected` : ""}
       </div>
     </div>

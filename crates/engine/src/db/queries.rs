@@ -746,6 +746,11 @@ fn order_by(sort: Sort) -> String {
         SortKey::AnalysisState => "s.analysis_state",
     };
     let dir = if sort.descending { "DESC" } else { "ASC" };
+    if sort.key == SortKey::Path {
+        // The key is never NULL and is its own tie-break; the bare column
+        // lets SQLite walk an index instead of sorting the scope.
+        return format!("{column} {dir}");
+    }
     format!("{column} {dir} NULLS LAST, p.rel_path_key ASC")
 }
 
