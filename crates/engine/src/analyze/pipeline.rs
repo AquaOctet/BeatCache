@@ -226,9 +226,10 @@ impl PipelineHandle {
     }
 
     /// Handles one scanner event: every observed sample is offered to the
-    /// queue, and a finished reconcile requeues anything pending. Both retry
-    /// read failures first: the file was just seen.
-    fn on_scan_event(&self, event: &ScanEvent) {
+    /// queue, and anything pending is requeued when a root returns and when a
+    /// reconcile is finished. All of them retry read failures first: the file
+    /// was just seen. Returns what to report if the requeueing fails.
+    fn on_scan_event(&self, event: &ScanEvent) -> Option<ScanEvent> {
         let sh = &self.0;
         match event {
             ScanEvent::Observed { root, outcome, .. } => {
@@ -246,20 +247,55 @@ impl PipelineHandle {
                 let _ = self.notify(id);
             }
             ScanEvent::RootReconciled { root, report } => {
-                if report.state == RootState::Available {
-                    let _ = sh.lib.retry_read_failures(*root, None);
+                let available = report.state == RootState::Available;
+                if available {
                     let _ = sh.backfill.send(Some(*root));
                 }
-                // First, so that a sample found out of reach from here on
-                // reports its root again.
-                lock(&sh.reported).remove(root);
-                let _ = self.enqueue_pending();
-                sh.dirty.store(true, Ordering::Release);
+                return self.requeue(*root, available);
             }
+            // The scan has only begun, but may yet end with an error.
+            ScanEvent::RootState {
+                root,
+                state: RootState::Available,
+            } => return self.requeue(*root, true),
             // Offline roots are counted apart.
             ScanEvent::RootState { .. } => sh.dirty.store(true, Ordering::Release),
+            // If this was the scan that samples set aside are waiting for,
+            // no other event follows. The root stays reported: a scan that
+            // fails every time must not be asked for again and again.
+            ScanEvent::Error {
+                root: Some(root), ..
+            } if lock(&sh.reported).contains(root) => {
+                return self.enqueue_pending().err().map(|e| not_queued(*root, &e));
+            }
             ScanEvent::Missing { .. } | ScanEvent::Error { .. } => {}
         }
+        None
+    }
+
+    /// Queues whatever is pending now that `root` has been looked at.
+    fn requeue(&self, root: RootId, available: bool) -> Option<ScanEvent> {
+        let sh = &self.0;
+        let retried = match available {
+            true => sh.lib.retry_read_failures(root, None),
+            false => Ok(0),
+        };
+        // First, so that a sample found out of reach from here on reports its
+        // root again.
+        lock(&sh.reported).remove(&root);
+        let queued = self.enqueue_pending();
+        sh.dirty.store(true, Ordering::Release);
+        retried.and(queued).err().map(|e| not_queued(root, &e))
+    }
+}
+
+fn not_queued(root: RootId, error: &db::Error) -> ScanEvent {
+    ScanEvent::Error {
+        root: Some(root),
+        message: format!(
+            "waiting samples were not queued for analysis: {error}; \
+             rescan the folder to try again"
+        ),
     }
 }
 
@@ -405,7 +441,8 @@ impl Pipeline {
     /// Wires a scanner's event channel into the pipeline: every event is
     /// applied ([`PipelineHandle::notify`] for observed files,
     /// [`PipelineHandle::enqueue_pending`] after a reconcile) and then
-    /// forwarded on the returned channel for the app. The bridge thread ends
+    /// forwarded on the returned channel for the app, followed by an error
+    /// event if samples could not be queued. The bridge thread ends
     /// when the scanner's sender is dropped.
     pub fn attach_scanner(&self, events: Receiver<ScanEvent>) -> Receiver<ScanEvent> {
         let (tx, rx) = mpsc::channel();
@@ -415,8 +452,11 @@ impl Pipeline {
             .name("analyze-scan-bridge".into())
             .spawn(move || {
                 for event in events {
-                    handle.on_scan_event(&event);
+                    let failure = handle.on_scan_event(&event);
                     let _ = tx.send(event);
+                    if let Some(failure) = failure {
+                        let _ = tx.send(failure);
+                    }
                 }
             })
             .expect("spawn analyze-scan-bridge");

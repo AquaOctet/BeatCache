@@ -1187,6 +1187,101 @@ fn a_check_that_finds_the_root_available_queues_its_samples() {
     drive.stop();
 }
 
+fn sql(lib: &Library, statement: &str) {
+    let conn = rusqlite::Connection::open(lib.path()).unwrap();
+    conn.execute_batch(statement).unwrap();
+}
+
+/// The next error event about `root`, skipping others.
+fn next_error(events: &Receiver<ScanEvent>, root: RootId) -> String {
+    loop {
+        match events.recv_timeout(Duration::from_secs(20)) {
+            Ok(ScanEvent::Error { root: r, message }) if r == Some(root) => return message,
+            Ok(_) => {}
+            Err(_) => panic!("no error was reported"),
+        }
+    }
+}
+
+#[test]
+fn a_failure_to_queue_samples_after_a_scan_is_reported() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 4);
+    let report = reconcile_root(&fx.lib, fx.root).unwrap();
+    let (tx, scan_rx) = std::sync::mpsc::channel();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(1)).unwrap();
+    let events = pipeline.attach_scanner(scan_rx);
+
+    sql(&fx.lib, "ALTER TABLE paths RENAME TO paths_hidden");
+    let root = fx.root;
+    tx.send(ScanEvent::RootReconciled { root, report }).unwrap();
+    let message = next_error(&events, root);
+    assert!(message.contains("not queued"), "{message}");
+    assert!(message.contains("no such table"), "{message}");
+    assert!(events.try_recv().is_err(), "once");
+    pipeline.stop();
+}
+
+#[test]
+fn samples_of_a_returned_root_are_queued_although_its_scan_ends_with_an_error() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 12);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let drive = Drive::new(fx);
+    drive.unplug();
+    drive.watcher.startup().unwrap();
+    drive.await_state(RootState::Offline);
+
+    // The scan of the returned drive stops at a new file.
+    fs::write(drive.away().join("new.wav"), b"new").unwrap();
+    sql(
+        &drive.fx.lib,
+        "CREATE TRIGGER full BEFORE INSERT ON paths \
+         BEGIN SELECT RAISE(ABORT, 'disk is full'); END",
+    );
+    drive.replug();
+    let message = next_error(&drive.events, drive.fx.root);
+    assert!(message.contains("disk is full"), "{message}");
+    drive.await_categorized(12);
+    drive.stop();
+}
+
+/// An outage so brief that the root was never marked offline.
+#[test]
+fn samples_set_aside_are_queued_again_when_the_scan_they_asked_for_fails() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 12);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let (tx, scan_rx) = std::sync::mpsc::channel();
+    let (asked, checks) = std::sync::mpsc::channel();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    let _events = pipeline.attach_scanner(scan_rx);
+    pipeline.report_unreachable_roots(move |root| asked.send(root).unwrap());
+
+    let away = fx.root_dir.with_extension("unplugged");
+    fs::rename(&fx.root_dir, &away).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert_eq!(checks.recv_timeout(Duration::from_secs(20)), Ok(fx.root));
+    assert!(wait_for(Duration::from_secs(20), || pipeline.is_idle()));
+    let failed_scan = || ScanEvent::Error {
+        root: Some(fx.root),
+        message: "database error".into(),
+    };
+    // Still away: asking again after every failure could go on for ever.
+    tx.send(failed_scan()).unwrap();
+    fs::rename(&away, &fx.root_dir).unwrap();
+    tx.send(failed_scan()).unwrap();
+    assert!(
+        wait_for(Duration::from_secs(60), || {
+            count(&fx.lib, AnalysisState::Categorized) == 12
+        }),
+        "{:?}",
+        state_counts(&fx.lib)
+    );
+    assert!(checks.try_recv().is_err());
+    pipeline.stop();
+}
+
 /// An fstab or NFS mount leaves its empty mount point behind.
 #[test]
 fn unmounting_a_drive_with_a_persistent_mount_point_fails_nothing() {

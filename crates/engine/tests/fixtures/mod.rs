@@ -416,18 +416,27 @@ pub fn parity_clip() -> Vec<f32> {
     s
 }
 
+/// Peak resident set size of this process in bytes. Not `getrusage`: on Linux
+/// its peak survives `exec`, so a child also reports that of its parent.
+#[cfg(target_os = "linux")]
+pub fn max_rss_bytes() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+    let kib = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|v| v.trim().strip_suffix(" kB"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .expect("VmHWM in /proc/self/status");
+    kib * 1024
+}
+
 /// Peak resident set size of this process in bytes.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 pub fn max_rss_bytes() -> u64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
     assert_eq!(rc, 0, "getrusage failed");
-    let raw = ru.ru_maxrss as u64;
-    if cfg!(target_os = "macos") {
-        raw
-    } else {
-        raw * 1024
-    }
+    ru.ru_maxrss as u64
 }
 
 /// Peak resident set size of this process in bytes (peak working set).
