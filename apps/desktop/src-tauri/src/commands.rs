@@ -371,11 +371,11 @@ fn reconcile_and_report(
     subscribers.report_error(id, format!("Could not scan or watch {path}: {e}"));
 }
 
+/// The root is gone when this returns; its rows are deleted in the background.
 #[tauri::command]
 pub async fn remove_root(state: AppStateRef<'_>, root: i64) -> Result<(), String> {
     blocking(&state, move |s| {
-        let _ = s.watcher.unwatch(RootId(root));
-        s.library.remove_root(RootId(root)).map_err(err)
+        s.watcher.remove_root(RootId(root)).map_err(err)
     })
     .await
 }

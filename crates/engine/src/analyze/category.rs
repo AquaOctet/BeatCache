@@ -17,6 +17,7 @@ use super::embedding::EMBED_DIM;
 use super::seed_labels::{seed_label, seed_weight, LabelSource};
 use super::taxonomy::Category;
 use super::train::{train, Example, TrainConfig, Weights};
+use crate::db::queries::is_usable_vector as is_usable;
 use crate::db::{self, AnalysisState, Descriptors, Library, Sample, SampleId, StoredHead};
 
 /// Predictions with a top probability below this are "uncertain": the
@@ -117,7 +118,16 @@ impl CategoryHead {
     }
 
     /// Predicts from an assembled feature vector (see [`assemble_features`]).
+    /// An unusable vector is uncertain with no confidence at all.
     pub fn predict(&self, features: &[f32]) -> Prediction {
+        if !is_usable(features) {
+            return Prediction {
+                category: None,
+                confidence: 0.0,
+                best: None,
+                probabilities: vec![0.0; self.weights.classes()],
+            };
+        }
         let probabilities = self.weights.probabilities(features);
         let best_index = super::train::argmax(&probabilities);
         let confidence = probabilities.get(best_index).copied().unwrap_or(0.0);
@@ -184,8 +194,13 @@ impl CategoryHead {
     }
 
     /// Loads the persisted head; `None` when none was trained yet or the
-    /// stored blob is from an incompatible format.
+    /// stored blob is from an incompatible format, not finite, or knows a
+    /// single category.
     pub fn load(lib: &Library) -> db::Result<Option<Self>> {
+        Ok(Self::load_any(lib)?.filter(|h| h.weights.tells_classes_apart()))
+    }
+
+    fn load_any(lib: &Library) -> db::Result<Option<Self>> {
         Ok(lib.load_head()?.and_then(|h| {
             Weights::from_bytes(&h.weights).map(|weights| Self {
                 weights,
@@ -193,6 +208,16 @@ impl CategoryHead {
                 last_correction_id: h.last_correction_id,
             })
         }))
+    }
+
+    /// Discards a stored head that was trained on a single category, as
+    /// v0.1.0 did, with the predictions it made: it gives every sample that
+    /// category. Corrections stay.
+    pub fn withdraw_one_sided(lib: &Library) -> db::Result<()> {
+        if Self::load_any(lib)?.is_some_and(|h| !h.weights.tells_classes_apart()) {
+            lib.withdraw_head()?;
+        }
+        Ok(())
     }
 }
 
@@ -207,8 +232,8 @@ pub struct TrainingRow {
 }
 
 /// The labeled subset of the library: every embedded or categorized sample
-/// with a stored vector and either a correction or a keyword seed, at most
-/// [`MAX_SEED_ROWS_PER_CATEGORY`] seeds per category.
+/// with a usable stored vector and either a correction or a keyword seed, at
+/// most [`MAX_SEED_ROWS_PER_CATEGORY`] seeds per category.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainingSet {
     rows: Vec<TrainingRow>,
@@ -265,7 +290,8 @@ impl TrainingSet {
             .collect();
         let mut rows = Vec::with_capacity(wanted.len());
         lib.for_each_vector(|id, vector| {
-            if let Some((s, (category, source, weight))) = wanted.remove(&id) {
+            let row = wanted.remove(&id).filter(|_| is_usable(&vector));
+            if let Some((s, (category, source, weight))) = row {
                 rows.push(TrainingRow {
                     sample_id: id,
                     category,
@@ -293,6 +319,14 @@ impl TrainingSet {
 
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    /// Whether the rows cover at least two categories. A head trained on one
+    /// has nothing to tell it from and gives every sample that category.
+    pub fn is_trainable(&self) -> bool {
+        self.rows
+            .first()
+            .is_some_and(|first| self.rows.iter().any(|r| r.category != first.category))
     }
 
     pub fn labeled_ids(&self) -> Vec<SampleId> {
@@ -332,9 +366,10 @@ pub fn categorize_embedded(lib: &Library, head: &CategoryHead) -> db::Result<usi
 
 /// Applies `head` to every embedded sample, already categorized ones
 /// included, so a retrain improves the whole library and not only what is
-/// analyzed afterwards. Producer corrections are untouched. Checks
-/// `keep_going` between batches and returns `None` when it stopped early,
-/// else how many samples were predicted.
+/// analyzed afterwards. Producer corrections are untouched. A sample whose
+/// stored vector is unusable goes back to the embedding stage instead.
+/// Checks `keep_going` between batches and returns `None` when it stopped
+/// early, else how many samples were predicted.
 pub fn recategorize(
     lib: &Library,
     head: &CategoryHead,
@@ -346,12 +381,17 @@ pub fn recategorize(
         .map(|s| (s.id, (s.duration, s.descriptors)))
         .collect();
     let mut batch = Vec::with_capacity(PREDICTION_BATCH);
+    let mut unusable = Vec::new();
     let mut n = 0;
     let mut finished = true;
     lib.for_each_vector(|id, vector| {
         let Some((duration, descriptors)) = samples.get(&id) else {
             return Ok(true);
         };
+        if !is_usable(&vector) {
+            unusable.push(id);
+            return Ok(true);
+        }
         let p = head.predict(&assemble_features(&vector, *duration, descriptors));
         batch.push((
             id,
@@ -367,6 +407,7 @@ pub fn recategorize(
         Ok(finished)
     })?;
     lib.set_predictions(&batch)?;
+    lib.discard_vectors(&unusable)?;
     Ok(finished.then_some(n))
 }
 

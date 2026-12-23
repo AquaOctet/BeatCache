@@ -512,6 +512,47 @@ fn streaming_vectors_matches_reading_them_one_by_one() {
 }
 
 #[test]
+fn an_unusable_stored_vector_is_left_out_of_training_and_prediction() {
+    let (f, ids) = seeded_library(8);
+    let bad = [ids[0][0], ids[1][0], ids[2][0]];
+    for (id, value) in bad.into_iter().zip([f32::NAN, f32::INFINITY, 1e30]) {
+        f.lib.store_vector(id, &[value; EMBED_DIM]).unwrap();
+    }
+
+    let set = TrainingSet::from_library(&f.lib).unwrap();
+    assert_eq!(set.len(), 37);
+    assert!(bad.iter().all(|id| set.label_for(*id).is_none()));
+
+    let head = CategoryHead::train_from_library(&f.lib).unwrap();
+    head.save(&f.lib).unwrap();
+    assert!(CategoryHead::load(&f.lib).unwrap().is_some());
+    assert_eq!(categorize_embedded(&f.lib, &head).unwrap(), 40);
+    for (class, cat) in CLASSES.iter().enumerate() {
+        for id in &ids[class][1..] {
+            let s = f.lib.get_sample(*id).unwrap().unwrap();
+            assert_eq!(s.category.as_deref(), Some(cat.as_str()), "{id:?}");
+        }
+    }
+    for id in bad {
+        let s = f.lib.get_sample(id).unwrap().unwrap();
+        assert_eq!((s.category, s.category_confidence), (None, Some(0.0)));
+    }
+}
+
+#[test]
+fn a_stored_head_with_non_finite_weights_is_not_loaded() {
+    let (f, _) = seeded_library(4);
+    let head = CategoryHead::train_from_library(&f.lib).unwrap();
+    head.save(&f.lib).unwrap();
+    assert!(CategoryHead::load(&f.lib).unwrap().is_some());
+    let mut stored = f.lib.load_head().unwrap().unwrap();
+    let len = stored.weights.len();
+    stored.weights[len - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+    f.lib.store_head(&stored).unwrap();
+    assert!(CategoryHead::load(&f.lib).unwrap().is_none());
+}
+
+#[test]
 fn seeds_are_capped_per_category_but_corrections_are_not() {
     let (f, ids) = seeded_library(8);
     for id in &ids[0][..5] {

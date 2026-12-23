@@ -1,8 +1,9 @@
-//! Streaming decode to mono `f32` via `symphonia`.
+//! Streaming decode to `f32` via `symphonia`.
 //!
 //! [`MonoDecoder`] yields one packet's worth of mono samples at a time so a
 //! long file is never held in memory; [`decode_mono`] collects a bounded
-//! prefix for callers (embedding, playback) that need the samples in a `Vec`.
+//! prefix for callers (embedding) that need the samples in a `Vec`.
+//! [`PlaybackDecoder`] does the same for the preview player, in stereo.
 
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
@@ -30,15 +31,172 @@ pub struct Mono {
     pub duration_secs: f64,
 }
 
-/// Streaming mono decoder over any container/codec symphonia was built with,
+/// Streaming mono decoder (channels averaged) for the analysis.
+pub struct MonoDecoder(FrameDecoder);
+
+impl MonoDecoder {
+    /// Opens `path` and prepares the first decodable audio track.
+    pub fn open(path: &Path) -> Result<Self> {
+        FrameDecoder::open(path, |_| Mix::Average).map(Self)
+    }
+
+    /// Native sample rate in Hz.
+    pub fn sample_rate(&self) -> u32 {
+        self.0.sample_rate
+    }
+
+    /// Channel count of the source before downmixing.
+    pub fn channels(&self) -> usize {
+        self.0.channels
+    }
+
+    /// Frame count declared by the container, when known.
+    pub fn declared_frames(&self) -> Option<u64> {
+        self.0.declared_frames
+    }
+
+    /// Frames decoded so far.
+    pub fn frames_decoded(&self) -> u64 {
+        self.0.frames_decoded
+    }
+
+    /// Decodes the next packet and returns its mono samples, or `None` at the
+    /// end of the stream. A stream that ends short of the declared length
+    /// yields [`AnalyzeError::Truncated`].
+    pub fn next_chunk(&mut self) -> Result<Option<&[f32]>> {
+        self.0.next_chunk()
+    }
+}
+
+/// Streaming decoder for the preview player: mono files stay mono, stereo
+/// files stay stereo, and files with more channels are mixed down to stereo.
+/// Samples that are not finite come out as silence.
+pub struct PlaybackDecoder {
+    frames: FrameDecoder,
+    channels: u16,
+}
+
+impl PlaybackDecoder {
+    /// Opens `path` and prepares the first decodable audio track.
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut channels = 2;
+        let frames = FrameDecoder::open(path, |declared| {
+            // Some containers leave the count to the decoder; stereo then
+            // holds whatever comes.
+            if declared == Some(1) {
+                channels = 1;
+                Mix::PlayMono
+            } else {
+                Mix::PlayStereo
+            }
+        })?;
+        Ok(Self { frames, channels })
+    }
+
+    /// Native sample rate in Hz.
+    pub fn sample_rate(&self) -> u32 {
+        self.frames.sample_rate
+    }
+
+    /// Channels interleaved in the chunks: 1 or 2.
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    /// Frame count declared by the container, when known.
+    pub fn declared_frames(&self) -> Option<u64> {
+        self.frames.declared_frames
+    }
+
+    /// Like [`MonoDecoder::next_chunk`], with whole interleaved frames.
+    pub fn next_chunk(&mut self) -> Result<Option<&[f32]>> {
+        self.frames.next_chunk()
+    }
+}
+
+/// How the channels of the source map to the samples handed out.
+#[derive(Debug, Clone, Copy)]
+enum Mix {
+    /// One channel, the average of all.
+    Average,
+    /// [`Mix::Average`] for playback.
+    PlayMono,
+    /// Two channels for playback.
+    PlayStereo,
+}
+
+impl Mix {
+    /// Replaces `out` with the mix of `interleaved` frames.
+    fn apply(self, interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
+        // The output device must never see a NaN or an infinity.
+        let finite = |s: f32| if s.is_finite() { s } else { 0.0 };
+        let frames = interleaved.chunks_exact(channels);
+        let average = |frame: &[f32]| frame.iter().sum::<f32>() * (1.0 / channels as f32);
+        out.clear();
+        match (self, channels) {
+            (Mix::Average, 1) => out.extend_from_slice(interleaved),
+            (Mix::Average, _) => out.extend(frames.map(average)),
+            (Mix::PlayMono, _) => out.extend(frames.map(average).map(finite)),
+            (Mix::PlayStereo, 1) => {
+                out.extend(interleaved.iter().flat_map(|s| [finite(*s); 2]));
+            }
+            (Mix::PlayStereo, 2) => out.extend(interleaved.iter().copied().map(finite)),
+            (Mix::PlayStereo, _) => {
+                let gains = stereo_gains(channels);
+                out.extend(frames.flat_map(|frame| {
+                    let mut mixed = [0.0; 2];
+                    for (s, gain) in frame.iter().zip(&gains) {
+                        mixed[0] += finite(*s) * gain[0];
+                        mixed[1] += finite(*s) * gain[1];
+                    }
+                    mixed.map(finite)
+                }));
+            }
+        }
+    }
+}
+
+/// Left and right gain of each channel when mixing more than two down to
+/// stereo. The channels are taken to be in the standard WAV order for their
+/// count. Centre and surround channels go in 3 dB down and the LFE is left
+/// out, as in ITU-R BS.775; each side is scaled so it cannot clip. Beyond 7.1
+/// the channels alternate between left and right.
+fn stereo_gains(channels: usize) -> Vec<[f32; 2]> {
+    const L: [f32; 2] = [1.0, 0.0];
+    const R: [f32; 2] = [0.0, 1.0];
+    const G: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    const C: [f32; 2] = [G, G];
+    const SL: [f32; 2] = [G, 0.0];
+    const SR: [f32; 2] = [0.0, G];
+    const LFE: [f32; 2] = [0.0, 0.0];
+    let mut gains = match channels {
+        3 => vec![L, R, C],
+        4 => vec![L, R, SL, SR],
+        5 => vec![L, R, C, SL, SR],
+        6 => vec![L, R, C, LFE, SL, SR],
+        7 => vec![L, R, C, LFE, C, SL, SR],
+        8 => vec![L, R, C, LFE, SL, SR, SL, SR],
+        _ => (0..channels).map(|i| [L, R][i % 2]).collect(),
+    };
+    for side in 0..2 {
+        let sum: f32 = gains.iter().map(|g| g[side]).sum();
+        for g in &mut gains {
+            g[side] /= sum;
+        }
+    }
+    gains
+}
+
+/// Streaming decoder over any container/codec symphonia was built with,
 /// plus a tolerant reader for uncompressed WAV files whose headers symphonia
 /// rejects (see [`RawWav`]).
-pub struct MonoDecoder {
+struct FrameDecoder {
     backend: Backend,
     sample_rate: u32,
     channels: usize,
     declared_frames: Option<u64>,
     frames_decoded: u64,
+    mix: Mix,
     chunk: Vec<f32>,
     finished: bool,
 }
@@ -53,13 +211,13 @@ enum Backend {
     Raw(RawWav),
 }
 
-impl MonoDecoder {
-    /// Opens `path` and prepares the first decodable audio track. A WAV
-    /// file symphonia refuses (bad chunk sizes, oversized `fmt ` chunks) is
+impl FrameDecoder {
+    /// Opens `path` and prepares the first decodable audio track; `mix`
+    /// picks the output from the declared channel count. A WAV file symphonia refuses (bad chunk sizes, oversized `fmt ` chunks) is
     /// retried with the tolerant raw reader; when that cannot read it
     /// either, the original error is returned.
-    pub fn open(path: &Path) -> Result<Self> {
-        match Self::open_symphonia(path) {
+    fn open(path: &Path, mut mix: impl FnMut(Option<usize>) -> Mix) -> Result<Self> {
+        match Self::open_symphonia(path, &mut mix) {
             Ok(dec) => Ok(dec),
             Err(e @ AnalyzeError::Io { .. }) => Err(e),
             Err(e) => match RawWav::open(path) {
@@ -67,6 +225,7 @@ impl MonoDecoder {
                     sample_rate: raw.sample_rate,
                     channels: raw.channels,
                     declared_frames: Some(raw.frames_left),
+                    mix: mix(Some(raw.channels)),
                     backend: Backend::Raw(raw),
                     frames_decoded: 0,
                     chunk: Vec::new(),
@@ -77,7 +236,7 @@ impl MonoDecoder {
         }
     }
 
-    fn open_symphonia(path: &Path) -> Result<Self> {
+    fn open_symphonia(path: &Path, mix: impl FnOnce(Option<usize>) -> Mix) -> Result<Self> {
         let file = File::open(path).map_err(|source| AnalyzeError::Io {
             path: path.to_path_buf(),
             source,
@@ -105,7 +264,7 @@ impl MonoDecoder {
         let sample_rate = params
             .sample_rate
             .ok_or_else(|| AnalyzeError::Decode("track has no sample rate".into()))?;
-        let channels = params.channels.map(|c| c.count()).unwrap_or(1).max(1);
+        let channels = params.channels.map(|c| c.count());
         let decoder = symphonia::default::get_codecs()
             .make(&params, &DecoderOptions::default())
             .map_err(map_symphonia)?;
@@ -117,49 +276,31 @@ impl MonoDecoder {
                 sample_buf: None,
             },
             sample_rate,
-            channels,
+            channels: channels.unwrap_or(1).max(1),
             declared_frames: params.n_frames,
             frames_decoded: 0,
+            mix: mix(channels),
             chunk: Vec::new(),
             finished: false,
         })
     }
 
-    /// Native sample rate in Hz.
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    /// Channel count of the source before downmixing.
-    pub fn channels(&self) -> usize {
-        self.channels
-    }
-
-    /// Frame count declared by the container, when known.
-    pub fn declared_frames(&self) -> Option<u64> {
-        self.declared_frames
-    }
-
-    /// Frames decoded so far.
-    pub fn frames_decoded(&self) -> u64 {
-        self.frames_decoded
-    }
-
-    /// Decodes the next packet and returns its mono samples, or `None` at the
-    /// end of the stream. A stream that ends short of the declared length
-    /// yields [`AnalyzeError::Truncated`].
-    pub fn next_chunk(&mut self) -> Result<Option<&[f32]>> {
+    /// Decodes the next packet and returns its mixed samples; see
+    /// [`MonoDecoder::next_chunk`].
+    fn next_chunk(&mut self) -> Result<Option<&[f32]>> {
         loop {
             if self.finished {
                 return Ok(None);
             }
             let (format, decoder, track_id, sample_buf) = match &mut self.backend {
                 Backend::Raw(raw) => {
-                    let frames = raw.read_chunk(&mut self.chunk)?;
+                    let frames = raw.read_chunk()?;
                     if frames == 0 {
                         self.finished = true;
                         return Ok(None);
                     }
+                    self.mix
+                        .apply(&raw.interleaved, raw.channels, &mut self.chunk);
                     self.frames_decoded += frames as u64;
                     return Ok(Some(&self.chunk));
                 }
@@ -207,19 +348,8 @@ impl MonoDecoder {
                 _ => sample_buf.insert(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)),
             };
             buf.copy_interleaved_ref(decoded);
-            let interleaved = buf.samples();
-            self.chunk.clear();
-            self.chunk.reserve(frames);
-            if channels == 1 {
-                self.chunk.extend_from_slice(&interleaved[..frames]);
-            } else {
-                let scale = 1.0 / channels as f32;
-                self.chunk.extend(
-                    interleaved[..frames * channels]
-                        .chunks_exact(channels)
-                        .map(|frame| frame.iter().sum::<f32>() * scale),
-                );
-            }
+            let interleaved = &buf.samples()[..frames * channels];
+            self.mix.apply(interleaved, channels, &mut self.chunk);
             self.frames_decoded += frames as u64;
             return Ok(Some(&self.chunk));
         }
@@ -265,6 +395,8 @@ struct RawWav {
     frame_bytes: usize,
     frames_left: u64,
     buf: Vec<u8>,
+    /// The frames of the last [`RawWav::read_chunk`].
+    interleaved: Vec<f32>,
 }
 
 /// Frames converted per [`RawWav::read_chunk`] call.
@@ -350,6 +482,7 @@ impl RawWav {
                         frame_bytes,
                         frames_left,
                         buf: Vec::new(),
+                        interleaved: Vec::new(),
                     });
                 }
                 _ => {
@@ -364,9 +497,10 @@ impl RawWav {
         }
     }
 
-    /// Fills `out` with the next mono frames and returns how many; 0 at the end.
-    fn read_chunk(&mut self, out: &mut Vec<f32>) -> Result<usize> {
-        out.clear();
+    /// Fills `interleaved` with the next frames and returns how many; 0 at
+    /// the end.
+    fn read_chunk(&mut self) -> Result<usize> {
+        self.interleaved.clear();
         let frames = (self.frames_left.min(RAW_CHUNK_FRAMES as u64)) as usize;
         if frames == 0 {
             return Ok(0);
@@ -383,12 +517,10 @@ impl RawWav {
             RawEncoding::I32 | RawEncoding::F32 => 4,
             RawEncoding::F64 => 8,
         };
-        let scale = 1.0 / self.channels as f32;
-        out.reserve(frames);
+        self.interleaved.reserve(frames * self.channels);
         for frame in self.buf.chunks_exact(self.frame_bytes) {
-            let mut sum = 0.0f32;
             for s in frame.chunks_exact(sample_bytes).take(self.channels) {
-                sum += match self.encoding {
+                self.interleaved.push(match self.encoding {
                     RawEncoding::U8 => (f32::from(s[0]) - 128.0) / 128.0,
                     RawEncoding::I16 => f32::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0,
                     RawEncoding::I24 => {
@@ -401,9 +533,8 @@ impl RawWav {
                     RawEncoding::F64 => {
                         f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32
                     }
-                };
+                });
             }
-            out.push(sum * scale);
         }
         Ok(frames)
     }
@@ -417,8 +548,26 @@ fn map_symphonia(e: SymphoniaError) -> AnalyzeError {
     }
 }
 
+/// Largest sample magnitude the analysis accepts. Full scale is 1.0, but some
+/// float files hold unscaled integers (up to 2^31), which analyze fine; from
+/// somewhere above 1e18 the model's own arithmetic overflows to NaN.
+pub const MAX_SAMPLE_MAGNITUDE: f32 = 1e10;
+
+/// Rejects samples that are NaN, infinite, or beyond [`MAX_SAMPLE_MAGNITUDE`]:
+/// the resampler panics on the first two and the model turns the last into a
+/// NaN vector.
+pub(super) fn check_samples(samples: &[f32]) -> Result<()> {
+    // Written so that a NaN, which compares false, is rejected too.
+    if samples.iter().all(|s| s.abs() <= MAX_SAMPLE_MAGNITUDE) {
+        Ok(())
+    } else {
+        Err(AnalyzeError::InvalidSamples)
+    }
+}
+
 /// Decodes `path` to mono at its native sample rate, keeping at most
-/// `max_seconds` of audio (all of it when `None`).
+/// `max_seconds` of audio (all of it when `None`). Unusable sample values are
+/// [`AnalyzeError::InvalidSamples`].
 pub fn decode_mono(path: &Path, max_seconds: Option<f64>) -> Result<Mono> {
     let mut dec = MonoDecoder::open(path)?;
     let sample_rate = dec.sample_rate();
@@ -433,6 +582,7 @@ pub fn decode_mono(path: &Path, max_seconds: Option<f64>) -> Result<Mono> {
             _ => samples.extend_from_slice(chunk),
         }
     }
+    check_samples(&samples)?;
     Ok(Mono {
         sample_rate,
         duration_secs: samples.len() as f64 / sample_rate as f64,
@@ -440,11 +590,13 @@ pub fn decode_mono(path: &Path, max_seconds: Option<f64>) -> Result<Mono> {
     })
 }
 
-/// Resamples mono `samples` from `from` Hz to `to` Hz with `rubato`'s FFT resampler.
+/// Resamples mono `samples` from `from` Hz to `to` Hz with `rubato`'s FFT
+/// resampler, which panics on a non-finite sample, so those are rejected.
 pub fn resample(samples: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
     if from == to || samples.is_empty() {
         return Ok(samples.to_vec());
     }
+    check_samples(samples)?;
     let chunk = 1024;
     let mut rs = FftFixedIn::<f32>::new(from as usize, to as usize, chunk, 2, 1)
         .map_err(|e| AnalyzeError::Analysis(format!("resampler: {e}")))?;

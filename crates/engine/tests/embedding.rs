@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use engine::analyze::decode_mono;
-use engine::analyze::embedding::{default_model_path, Embedder, Embedding, EMBED_DIM};
-use engine::analyze::Mono;
+use engine::analyze::embedding::{
+    default_model_path, Embedder, Embedding, EMBED_DIM, MODEL_SAMPLE_RATE,
+};
+use engine::analyze::{AnalyzeError, Mono};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -190,4 +192,18 @@ fn default_model_path_points_at_committed_model() {
         "{}",
         p.display()
     );
+}
+
+#[test]
+fn a_clip_that_overflows_the_model_is_an_error_not_a_nan_vector() {
+    let mut embedder = Embedder::load(&default_model_path()).expect("load model");
+    let clip = |value: f32| Mono {
+        sample_rate: MODEL_SAMPLE_RATE,
+        samples: vec![value; 1000],
+        duration_secs: 1000.0 / f64::from(MODEL_SAMPLE_RATE),
+    };
+    let batch = [clip(0.5), clip(1e20)];
+    let err = embedder.embed_batch(&batch).map(|e| e.len()).unwrap_err();
+    assert!(matches!(err, AnalyzeError::Model(_)), "{err}");
+    assert_eq!(embedder.embed_batch(&[clip(0.5)]).unwrap().len(), 1);
 }

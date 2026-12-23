@@ -12,7 +12,8 @@
 //! pumped chunk by chunk from the loader thread through a bounded channel so
 //! the device callback never touches the disk. Preview is a single voice: a
 //! new `play` replaces the previous one, and a `play` that is superseded
-//! before it finishes loading is discarded.
+//! before it finishes loading is discarded. Stereo files play in stereo, mono
+//! files on both speakers; see [`PlaybackDecoder`] for the rest.
 
 pub mod output;
 pub mod peaks;
@@ -22,7 +23,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 
-use crate::analyze::{AnalyzeError, MonoDecoder};
+use crate::analyze::{AnalyzeError, PlaybackDecoder};
 
 pub use output::{
     AudioOutput, NullOutput, NullProbe, NullSnapshot, PlayedVoice, RetryOutput, RodioOutput, Voice,
@@ -299,24 +300,28 @@ fn spawn_loader(
 /// `0..1`) of the way in; long files also return the pump that keeps
 /// decoding on the loader thread after the voice has been handed over.
 fn load(path: &Path, start: f64) -> Result<(Voice, Option<StreamPump>)> {
-    let mut dec = MonoDecoder::open(path)?;
+    let mut dec = PlaybackDecoder::open(path)?;
+    let channels = dec.channels();
+    let width = usize::from(channels);
     let sample_rate = dec.sample_rate();
     let total_frames = dec.declared_frames();
     let secs = total_frames.map(|f| f as f64 / sample_rate as f64);
     let skip = total_frames.map_or(0, |f| (f as f64 * start) as u64);
     match secs {
         Some(secs) if secs < STREAM_THRESHOLD_SECS => {
-            let mut samples: Vec<f32> = Vec::with_capacity(total_frames.unwrap_or(0) as usize);
+            let mut samples: Vec<f32> =
+                Vec::with_capacity(total_frames.unwrap_or(0) as usize * width);
             while let Some(chunk) = dec.next_chunk()? {
                 samples.extend_from_slice(chunk);
             }
-            samples.drain(..(skip as usize).min(samples.len()));
+            samples.drain(..(skip as usize * width).min(samples.len()));
             Ok((
                 Voice {
                     path: path.to_path_buf(),
                     mode: SourceMode::Memory,
                     sample_rate,
-                    total_frames: Some(samples.len() as u64),
+                    channels,
+                    total_frames: Some((samples.len() / width) as u64),
                     samples: Box::new(samples.into_iter()),
                 },
                 None,
@@ -326,7 +331,7 @@ fn load(path: &Path, start: f64) -> Result<(Voice, Option<StreamPump>)> {
             let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(STREAM_AHEAD_CHUNKS);
             // Decode and discard up to the start point; the part of the
             // chunk that straddles it becomes the first audio sent.
-            let mut to_skip = skip;
+            let mut to_skip = skip * u64::from(channels);
             while to_skip > 0 {
                 let Some(chunk) = dec.next_chunk()? else {
                     break;
@@ -345,11 +350,14 @@ fn load(path: &Path, start: f64) -> Result<(Voice, Option<StreamPump>)> {
                     path: path.to_path_buf(),
                     mode: SourceMode::Streaming,
                     sample_rate,
+                    channels,
                     total_frames,
                     samples: Box::new(StreamSamples {
                         rx,
                         buf: Vec::new(),
                         pos: 0,
+                        channels: width,
+                        silence: 0,
                     }),
                 },
                 Some(pump),
@@ -360,7 +368,7 @@ fn load(path: &Path, start: f64) -> Result<(Voice, Option<StreamPump>)> {
 
 /// Decoder side of a streaming voice: lives on the loader thread.
 struct StreamPump {
-    dec: MonoDecoder,
+    dec: PlaybackDecoder,
     tx: SyncSender<Vec<f32>>,
 }
 
@@ -394,8 +402,12 @@ impl StreamPump {
 /// never blocks; an underrun yields silence and a closed channel ends the voice.
 struct StreamSamples {
     rx: Receiver<Vec<f32>>,
+    /// The current chunk; chunks hold whole frames.
     buf: Vec<f32>,
     pos: usize,
+    channels: usize,
+    /// Samples of silence still owed to complete a frame.
+    silence: usize,
 }
 
 impl Iterator for StreamSamples {
@@ -403,6 +415,10 @@ impl Iterator for StreamSamples {
 
     fn next(&mut self) -> Option<f32> {
         loop {
+            if self.silence > 0 {
+                self.silence -= 1;
+                return Some(0.0);
+            }
             if self.pos < self.buf.len() {
                 let s = self.buf[self.pos];
                 self.pos += 1;
@@ -413,9 +429,35 @@ impl Iterator for StreamSamples {
                     self.buf = chunk;
                     self.pos = 0;
                 }
-                Err(TryRecvError::Empty) => return Some(0.0),
+                // A whole frame, or the next chunk would start on the wrong
+                // channel and swap left and right from there on.
+                Err(TryRecvError::Empty) => self.silence = self.channels,
                 Err(TryRecvError::Disconnected) => return None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_underrun_keeps_left_and_right_apart() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let mut samples = StreamSamples {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+            channels: 2,
+            silence: 0,
+        };
+        tx.send(vec![0.1, -0.1]).unwrap();
+        let mut pulled: Vec<f32> = samples.by_ref().take(3).collect();
+        // The chunk arrives in the middle of a frame of silence.
+        tx.send(vec![0.2, -0.2]).unwrap();
+        drop(tx);
+        pulled.extend(samples);
+        assert_eq!(pulled, [0.1, -0.1, 0.0, 0.0, 0.2, -0.2]);
     }
 }

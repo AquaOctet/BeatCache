@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use engine::db::{AnalysisState, Library, ObserveOutcome, RootId, RootState};
 use engine::path::RelPath;
+use engine::scan::reconcile::reconcile_root_with;
 use engine::scan::watcher::{notify, DebouncedEvent};
 use engine::scan::{reconcile_path, reconcile_root, walk, ScanEvent, Watcher};
 use tempfile::TempDir;
@@ -448,4 +449,462 @@ fn scoped_reconcile_leaves_similarly_named_siblings_alone() {
     let report = reconcile_path(&f.lib, root, &RelPath::new("Pack"), &mut |_| {}).unwrap();
     assert_eq!(report.missing, 2);
     assert_eq!(rel_paths(&f.lib, root).len(), 4);
+}
+
+// ---------------------------------------------------------------------------
+// Drives that go away, folders that cannot be read, renames in place
+// ---------------------------------------------------------------------------
+
+fn root_state(lib: &Library, root: RootId) -> RootState {
+    lib.get_root(root).unwrap().unwrap().state
+}
+
+/// Makes a folder unreadable until dropped. `None` when the permission does
+/// not bind (running as root), so there is nothing to test.
+#[cfg(unix)]
+struct Locked(PathBuf);
+
+#[cfg(unix)]
+impl Locked {
+    fn new(dir: PathBuf) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let locked = Self(dir);
+        fs::read_dir(&locked.0).is_err().then_some(locked)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Locked {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn a_populated_root_that_turns_up_empty_goes_offline_and_returns_unhashed() {
+    let f = fixture();
+    write_file(&f.root_dir, "a.wav", b"aaa");
+    write_file(&f.root_dir, "Drums/b.wav", b"bbb");
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    reconcile_root(&f.lib, root).unwrap();
+
+    // Unmounted, but the mount point stays behind (fstab, NFS), here with a
+    // hidden marker file in it.
+    let parked = f.root_dir.with_file_name("parked");
+    fs::rename(&f.root_dir, &parked).unwrap();
+    fs::create_dir(&f.root_dir).unwrap();
+    write_file(&f.root_dir, ".nomount", b"");
+
+    let report = reconcile_root(&f.lib, root).unwrap();
+    assert_eq!(report.state, RootState::Offline);
+    assert_eq!(report.missing, 0);
+    assert_eq!(root_state(&f.lib, root), RootState::Offline);
+    assert!(f
+        .lib
+        .paths_in_scope(root, "")
+        .unwrap()
+        .iter()
+        .all(|p| p.present));
+
+    fs::remove_dir_all(&f.root_dir).unwrap();
+    fs::rename(&parked, &f.root_dir).unwrap();
+    let report = reconcile_root(&f.lib, root).unwrap();
+    assert_eq!(report.state, RootState::Available);
+    assert_eq!((report.hashed, report.unchanged), (0, 2));
+}
+
+#[test]
+fn an_empty_root_is_available_when_nothing_in_it_was_present() {
+    let f = fixture();
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    assert_eq!(
+        reconcile_root(&f.lib, root).unwrap().state,
+        RootState::Available,
+        "a new, still empty folder"
+    );
+
+    // Its only file is deleted while the app can see it happen.
+    write_file(&f.root_dir, "a.wav", b"aaa");
+    reconcile_root(&f.lib, root).unwrap();
+    fs::remove_file(f.root_dir.join("a.wav")).unwrap();
+    let gone = reconcile_path(&f.lib, root, &RelPath::new("a.wav"), &mut |_| {}).unwrap();
+    assert_eq!(gone.missing, 1);
+    assert_eq!(
+        reconcile_root(&f.lib, root).unwrap().state,
+        RootState::Available
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn files_in_an_unreadable_folder_stay_listed_and_the_folder_is_reported() {
+    let f = fixture();
+    write_file(&f.root_dir, "a.wav", b"aaa");
+    write_file(&f.root_dir, "gone.wav", b"ggg");
+    write_file(&f.root_dir, "Locked/Deep/b.wav", b"bbb");
+    write_file(&f.root_dir, "Locked Too/c.wav", b"ccc");
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    reconcile_root(&f.lib, root).unwrap();
+
+    fs::remove_file(f.root_dir.join("gone.wav")).unwrap();
+    fs::remove_file(f.root_dir.join("Locked Too/c.wav")).unwrap();
+    let Some(_locked) = Locked::new(f.root_dir.join("Locked")) else {
+        return;
+    };
+    let mut errors = Vec::new();
+    let report = engine::scan::reconcile::reconcile_root_with(&f.lib, root, &mut |e| {
+        if let ScanEvent::Error { root, message } = e {
+            errors.push((root, message));
+        }
+    })
+    .unwrap();
+
+    assert_eq!(report.missing, 2, "only the files that are really gone");
+    assert_eq!(rel_paths(&f.lib, root), ["a.wav", "Locked/Deep/b.wav"]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, Some(root));
+    assert!(errors[0].1.contains("Locked"), "{errors:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_event_for_a_file_that_cannot_be_checked_does_not_mark_it_missing() {
+    let f = fixture();
+    write_file(&f.root_dir, "Locked/b.wav", b"bbb");
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    let (watcher, events) = Watcher::start(Arc::clone(&f.lib)).unwrap();
+    watcher.reconcile_now(root).unwrap();
+    let Some(_locked) = Locked::new(f.root_dir.join("Locked")) else {
+        return;
+    };
+
+    let touched = notify::Event::new(notify::EventKind::Any)
+        .add_path(f.root_dir.join("Locked").join("b.wav"));
+    watcher.inject(Ok(vec![DebouncedEvent::new(touched, Instant::now())]));
+    let error = loop {
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            ScanEvent::Error { message, .. } => break message,
+            ScanEvent::Missing { rel_path, .. } => panic!("{rel_path} marked missing"),
+            _ => {}
+        }
+    };
+    assert!(error.contains("Locked"), "{error}");
+    assert_eq!(rel_paths(&f.lib, root), ["Locked/b.wav"]);
+    watcher.stop();
+}
+
+#[test]
+fn a_rename_that_only_changes_case_updates_the_stored_spelling() {
+    let f = fixture();
+    write_file(&f.root_dir, "Kick.wav", b"kick");
+    write_file(&f.root_dir, "Drums/Snare.wav", b"snare");
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    reconcile_root(&f.lib, root).unwrap();
+    let kick = f.lib.sample_id_by_path(root, "Kick.wav").unwrap().unwrap();
+
+    fs::rename(f.root_dir.join("Kick.wav"), f.root_dir.join("kick.wav")).unwrap();
+    fs::rename(f.root_dir.join("Drums"), f.root_dir.join("DRUMS")).unwrap();
+    let mut observed = Vec::new();
+    let report = engine::scan::reconcile::reconcile_root_with(&f.lib, root, &mut |e| {
+        if let ScanEvent::Observed { rel_path, .. } = e {
+            observed.push(rel_path);
+        }
+    })
+    .unwrap();
+
+    assert_eq!(rel_paths(&f.lib, root), ["DRUMS/Snare.wav", "kick.wav"]);
+    assert_eq!((report.moved, report.hashed, report.missing), (2, 0, 0));
+    observed.sort();
+    assert_eq!(observed, ["DRUMS/Snare.wav", "kick.wav"], "the UI is told");
+    assert_eq!(f.lib.paths_for_sample(kick).unwrap().len(), 1);
+    assert_eq!(reconcile_root(&f.lib, root).unwrap().moved, 0);
+}
+
+#[test]
+fn a_live_rename_that_only_changes_case_keeps_the_file_listed() {
+    let f = fixture();
+    write_file(&f.root_dir, "Kick.wav", b"kick");
+    write_file(&f.root_dir, "Drums/Snare.wav", b"snare");
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    let (watcher, events) = Watcher::start(Arc::clone(&f.lib)).unwrap();
+    watcher.reconcile_now(root).unwrap();
+
+    let rename = |from: &str, to: &str| {
+        fs::rename(f.root_dir.join(from), f.root_dir.join(to)).unwrap();
+        let kind = notify::EventKind::Modify(notify::event::ModifyKind::Name(
+            notify::event::RenameMode::Both,
+        ));
+        let event = notify::Event::new(kind)
+            .add_path(f.root_dir.join(from))
+            .add_path(f.root_dir.join(to));
+        watcher.inject(Ok(vec![DebouncedEvent::new(event, Instant::now())]));
+    };
+    rename("Kick.wav", "kick.wav");
+    rename("Drums", "DRUMS");
+
+    let expected = ["DRUMS/Snare.wav", "kick.wav"];
+    assert!(
+        wait_for(Duration::from_secs(5), || rel_paths(&f.lib, root)
+            == expected),
+        "{:?}",
+        rel_paths(&f.lib, root)
+    );
+    assert!(
+        !events
+            .try_iter()
+            .any(|e| matches!(e, ScanEvent::Missing { .. })),
+        "never reported missing on the way"
+    );
+    watcher.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Watching without gaps
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_file_added_during_the_first_scan_is_listed() {
+    let f = fixture();
+    for i in 0..3000 {
+        write_file(&f.root_dir, &format!("{i:04}.wav"), &[7u8; 64]);
+    }
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    let (watcher, events) = Watcher::start(Arc::clone(&f.lib)).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| watcher.reconcile_now(root).unwrap());
+        // Files are hashed after the walk, so the walk is over by now.
+        while !matches!(events.recv().unwrap(), ScanEvent::Observed { .. }) {}
+        write_file(&f.root_dir, "late.wav", b"late");
+    });
+    assert!(
+        wait_for(Duration::from_secs(10), || f
+            .lib
+            .sample_id_by_path(root, "late.wav")
+            .unwrap()
+            .is_some()),
+        "the file added during the scan was never listed"
+    );
+    watcher.stop();
+}
+
+#[test]
+fn a_root_found_again_by_a_queued_rescan_is_watched_again() {
+    let f = fixture();
+    write_file(&f.root_dir, "a.wav", b"aaa");
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    let (watcher, _events) = Watcher::start(Arc::clone(&f.lib)).unwrap();
+    watcher.reconcile_now(root).unwrap();
+    assert_eq!(watcher.watched(), [root]);
+
+    let parked = f.root_dir.with_file_name("parked");
+    fs::rename(&f.root_dir, &parked).unwrap();
+    watcher.reconcile_now(root).unwrap();
+    assert_eq!(root_state(&f.lib, root), RootState::Offline);
+    assert!(watcher.watched().is_empty(), "an offline root is let go");
+
+    fs::rename(&parked, &f.root_dir).unwrap();
+    watcher.rescan_all().unwrap();
+    assert!(
+        wait_for(Duration::from_secs(5), || watcher.watched() == [root]
+            && root_state(&f.lib, root) == RootState::Available),
+        "watched: {:?}",
+        watcher.watched()
+    );
+    write_file(&f.root_dir, "b.wav", b"bbb");
+    assert!(
+        wait_for(Duration::from_secs(5), || rel_paths(&f.lib, root)
+            == ["a.wav", "b.wav"]),
+        "{:?}",
+        rel_paths(&f.lib, root)
+    );
+    watcher.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_root_that_cannot_be_read_is_reported() {
+    let f = fixture();
+    write_file(&f.root_dir, "a.wav", b"aaa");
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    let (watcher, events) = Watcher::start(Arc::clone(&f.lib)).unwrap();
+    let Some(_locked) = Locked::new(f.root_dir.clone()) else {
+        return;
+    };
+    assert!(watcher.reconcile_now(root).is_err());
+    let messages: Vec<String> = events
+        .try_iter()
+        .filter_map(|e| match e {
+            ScanEvent::Error { root: r, message } if r == Some(root) => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        messages.iter().any(|m| m.contains("Samples")),
+        "{messages:?}"
+    );
+    watcher.stop();
+}
+
+#[test]
+fn a_removed_root_is_gone_at_once_and_its_rows_soon_after() {
+    let f = fixture();
+    write_file(&f.root_dir, "a.wav", b"aaa");
+    let old_dir = f.root_dir.with_file_name("Old");
+    write_file(&old_dir, "old.wav", b"ooo");
+    let old = f.lib.add_root(&old_dir).unwrap();
+    reconcile_root(&f.lib, old).unwrap();
+    // Left over from a session that was closed too early.
+    f.lib.mark_root_removed(old).unwrap();
+
+    let (watcher, events) = Watcher::start(Arc::clone(&f.lib)).unwrap();
+    assert!(
+        wait_for(Duration::from_secs(5), || f.lib.sample_count().unwrap()
+            == 0),
+        "the earlier removal was not finished"
+    );
+
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    watcher.reconcile_now(root).unwrap();
+    watcher.remove_root(root).unwrap();
+    assert!(f.lib.list_roots().unwrap().is_empty());
+    assert!(watcher.watched().is_empty());
+    assert!(watcher.remove_root(root).is_err(), "already removed");
+
+    let again = f.lib.add_root(&f.root_dir).unwrap();
+    watcher.reconcile_now(again).unwrap();
+    assert!(
+        wait_for(Duration::from_secs(5), || f
+            .lib
+            .paths_in_scope(root, "")
+            .unwrap()
+            .is_empty()),
+        "the rows of the removed root are still there"
+    );
+    assert_eq!(rel_paths(&f.lib, again), ["a.wav"]);
+    assert_eq!(f.lib.sample_count().unwrap(), 1);
+    let errors = |e| matches!(e, ScanEvent::Error { .. });
+    assert!(!events.try_iter().any(errors));
+    watcher.stop();
+}
+
+/// Only on a case-sensitive disk (Linux, or `TMPDIR` on such a volume).
+#[test]
+fn of_two_names_that_differ_in_case_the_listed_one_stays() {
+    let f = fixture();
+    write_file(&f.root_dir, "Kick.wav", b"one");
+    if f.root_dir.join("kick.wav").exists() {
+        return;
+    }
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    reconcile_root(&f.lib, root).unwrap();
+    write_file(&f.root_dir, "kick.wav", b"another");
+    for _ in 0..2 {
+        let report = reconcile_root(&f.lib, root).unwrap();
+        assert_eq!((report.hashed, report.moved), (0, 0));
+        assert_eq!(rel_paths(&f.lib, root), ["Kick.wav"]);
+    }
+    fs::remove_file(f.root_dir.join("kick.wav")).unwrap();
+    reconcile_path(&f.lib, root, &RelPath::new("kick.wav"), &mut |_| {}).unwrap();
+    assert_eq!(rel_paths(&f.lib, root), ["Kick.wav"]);
+}
+
+/// Whatever wrote the state while the files were compared: they were just
+/// read, so the root is there.
+#[test]
+fn an_offline_mark_set_during_a_reconcile_does_not_outlast_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("Samples");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("a.wav"), b"a").unwrap();
+    let lib = Library::open(&tmp.path().join("library.db")).unwrap();
+    let root = lib.add_root(&dir).unwrap();
+    let mut states = Vec::new();
+    let report = reconcile_root_with(&lib, root, &mut |event| match event {
+        ScanEvent::Observed { .. } => lib.set_root_state(root, RootState::Offline).unwrap(),
+        ScanEvent::RootState { state, .. } => states.push(state),
+        _ => {}
+    })
+    .unwrap();
+    assert_eq!(report.state, RootState::Available);
+    let stored = lib.get_root(root).unwrap().unwrap().state;
+    assert_eq!(stored, RootState::Available);
+    assert_eq!(states, [RootState::Available], "and it is announced");
+}
+
+/// Every ext4 drive has a `lost+found` that only root can read.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_subfolder_is_mentioned_once_and_the_rest_stays_live() {
+    let f = fixture();
+    for rel in [
+        "lost+found/x.wav",
+        "Packs/Private/p.wav",
+        "Packs/Open/o.wav",
+    ] {
+        write_file(&f.root_dir, rel, rel.as_bytes());
+    }
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    let (Some(_lost), Some(_private)) = (
+        Locked::new(f.root_dir.join("lost+found")),
+        Locked::new(f.root_dir.join("Packs/Private")),
+    ) else {
+        return;
+    };
+    let (watcher, events) = Watcher::start(Arc::clone(&f.lib)).unwrap();
+    for _ in 0..3 {
+        watcher.reconcile_now(root).unwrap();
+    }
+    let errors: Vec<String> = events
+        .try_iter()
+        .filter_map(|e| match e {
+            ScanEvent::Error { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("Private") && !errors[0].contains("lost+found"));
+    assert_eq!(watcher.watched(), [root]);
+
+    write_file(&f.root_dir, "top.wav", b"top");
+    write_file(&f.root_dir, "Packs/Open/deep.wav", b"deep");
+    write_file(&f.root_dir, "Packs/New/first.wav", b"first");
+    let expected = [
+        "Packs/New/first.wav",
+        "Packs/Open/deep.wav",
+        "Packs/Open/o.wav",
+        "top.wav",
+    ];
+    assert!(
+        wait_for(Duration::from_secs(5), || rel_paths(&f.lib, root)
+            == expected),
+        "{:?}",
+        rel_paths(&f.lib, root)
+    );
+    watcher.stop();
+}
+
+/// Linux names are bytes: the stored form has to follow the disk. macOS opens
+/// both forms and always stores the composed one.
+#[test]
+fn a_rename_that_only_changes_the_unicode_form_keeps_the_file_open() {
+    let f = fixture();
+    let (decomposed, composed) = ("Cafe\u{0301}.wav", "Caf\u{00e9}.wav");
+    write_file(&f.root_dir, decomposed, b"coffee");
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    let (watcher, _events) = Watcher::start(Arc::clone(&f.lib)).unwrap();
+    watcher.reconcile_now(root).unwrap();
+
+    fs::rename(f.root_dir.join(decomposed), f.root_dir.join(composed)).unwrap();
+    let opens = || {
+        let listed = rel_paths(&f.lib, root);
+        listed.len() == 1 && listed[0] == composed && f.root_dir.join(&listed[0]).is_file()
+    };
+    assert!(
+        wait_for(Duration::from_secs(5), opens),
+        "{:?}",
+        rel_paths(&f.lib, root)
+    );
+    watcher.stop();
 }
