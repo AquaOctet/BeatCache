@@ -39,9 +39,9 @@ pub struct TrainConfig {
 impl Default for TrainConfig {
     fn default() -> Self {
         Self {
-            epochs: 25,
+            epochs: 10,
             min_steps: 200,
-            learning_rate: 0.5,
+            learning_rate: 2.0,
             l2: 1e-4,
             batch_size: 32,
             seed: 0x5eed_cafe,

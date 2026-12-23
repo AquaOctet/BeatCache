@@ -35,6 +35,16 @@ pub const RETRAIN_CORRECTIONS_THRESHOLD: usize = 25;
 /// Training weight of a producer correction; a strong seed weighs 1.0.
 pub const CORRECTION_WEIGHT: f32 = 4.0;
 
+/// Most keyword-seeded rows per category in a training set. Sample packs are
+/// lopsided (tens of thousands of loops, a couple of thousand pads), so an
+/// uncapped set both biases the head and grows without bound; on a
+/// 139,000-sample library more rows than this did not improve held-out
+/// accuracy. Corrections are never capped.
+pub const MAX_SEED_ROWS_PER_CATEGORY: usize = 2000;
+
+/// Predictions written per transaction by [`recategorize`].
+const PREDICTION_BATCH: usize = 2000;
+
 /// Number of normalized descriptors appended to the embedding.
 pub const NUM_DESCRIPTOR_FEATURES: usize = 4;
 
@@ -131,22 +141,34 @@ impl CategoryHead {
     }
 
     pub fn train_from_library_with(lib: &Library, cfg: &TrainConfig) -> db::Result<Self> {
-        let set = TrainingSet::from_library(lib)?;
+        Self::train_next(lib, &TrainingSet::from_library(lib)?, cfg)
+    }
+
+    /// Trains on an already loaded `set`, numbered after the stored head.
+    pub fn train_next(lib: &Library, set: &TrainingSet, cfg: &TrainConfig) -> db::Result<Self> {
         let previous = lib.load_head()?.map_or(0, |h| h.version);
+        let mut head = Self::train_on(set, cfg, |_| true);
+        head.version = previous + 1;
+        Ok(head)
+    }
+
+    /// Trains on the rows of `set` whose sample passes `keep` (version 0).
+    pub fn train_on(set: &TrainingSet, cfg: &TrainConfig, keep: impl Fn(SampleId) -> bool) -> Self {
         let examples: Vec<Example> = set
             .rows
             .iter()
+            .filter(|r| keep(r.sample_id))
             .map(|r| Example {
                 features: r.features.clone(),
                 label: r.category.index(),
                 weight: r.weight,
             })
             .collect();
-        Ok(Self {
+        Self {
             weights: train(&examples, Category::COUNT, cfg),
-            version: previous + 1,
+            version: 0,
             last_correction_id: set.last_correction_id,
-        })
+        }
     }
 
     /// Persists the head, replacing any stored one.
@@ -185,7 +207,8 @@ pub struct TrainingRow {
 }
 
 /// The labeled subset of the library: every embedded or categorized sample
-/// with a stored vector and either a correction or a keyword seed.
+/// with a stored vector and either a correction or a keyword seed, at most
+/// [`MAX_SEED_ROWS_PER_CATEGORY`] seeds per category.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainingSet {
     rows: Vec<TrainingRow>,
@@ -194,24 +217,23 @@ pub struct TrainingSet {
 
 impl TrainingSet {
     pub fn from_library(lib: &Library) -> db::Result<Self> {
+        Self::from_library_capped(lib, MAX_SEED_ROWS_PER_CATEGORY)
+    }
+
+    /// [`from_library`](Self::from_library) with at most `max_seeds` keyword
+    /// seeds per category.
+    pub fn from_library_capped(lib: &Library, max_seeds: usize) -> db::Result<Self> {
         let last_correction_id = lib.latest_correction_id()?;
         let samples =
             lib.samples_in_states(&[AnalysisState::Embedded, AnalysisState::Categorized])?;
-        let mut vectors: std::collections::HashMap<SampleId, Vec<f32>> = lib
-            .all_vectors()?
-            .into_iter()
-            .map(|v| (v.sample_id, v.vector))
-            .collect();
         let mut paths: std::collections::HashMap<SampleId, Vec<String>> =
             std::collections::HashMap::new();
         for (id, rel) in lib.present_paths()? {
             paths.entry(id).or_default().push(rel);
         }
-        let mut rows = Vec::new();
+        // Label first, then load only the vectors that are kept.
+        let mut labeled: Vec<(Sample, (Category, LabelSource, f32))> = Vec::new();
         for s in samples {
-            let Some(vector) = vectors.remove(&s.id) else {
-                continue;
-            };
             let label = match s.corrected_category.as_deref().and_then(Category::parse) {
                 Some(c) => Some((c, LabelSource::Correction, CORRECTION_WEIGHT)),
                 None => paths
@@ -222,17 +244,39 @@ impl TrainingSet {
                     .max_by_key(|seed| seed.tier)
                     .map(|seed| (seed.category, seed.source, seed_weight(seed.tier))),
             };
-            let Some((category, source, weight)) = label else {
-                continue;
-            };
-            rows.push(TrainingRow {
-                sample_id: s.id,
-                category,
-                source,
-                weight,
-                features: assemble_features(&vector, s.duration, &s.descriptors),
-            });
+            if let Some(label) = label {
+                labeled.push((s, label));
+            }
         }
+        // Content-hash order is a stable shuffle, so the seeds kept for a
+        // category are spread over every pack rather than the first ones.
+        labeled.sort_by_key(|(s, _)| (s.content_hash.digest, s.id));
+        let mut seeds = [0usize; Category::COUNT];
+        labeled.retain(|(_, (category, source, _))| {
+            if *source == LabelSource::Correction {
+                return true;
+            }
+            seeds[category.index()] += 1;
+            seeds[category.index()] <= max_seeds
+        });
+        let mut wanted: std::collections::HashMap<SampleId, _> = labeled
+            .into_iter()
+            .map(|(s, label)| (s.id, (s, label)))
+            .collect();
+        let mut rows = Vec::with_capacity(wanted.len());
+        lib.for_each_vector(|id, vector| {
+            if let Some((s, (category, source, weight))) = wanted.remove(&id) {
+                rows.push(TrainingRow {
+                    sample_id: id,
+                    category,
+                    source,
+                    weight,
+                    features: assemble_features(&vector, s.duration, &s.descriptors),
+                });
+            }
+            Ok(!wanted.is_empty())
+        })?;
+        rows.sort_by_key(|r| r.sample_id);
         Ok(Self {
             rows,
             last_correction_id,
@@ -284,6 +328,46 @@ pub fn categorize_embedded(lib: &Library, head: &CategoryHead) -> db::Result<usi
         n += 1;
     }
     Ok(n)
+}
+
+/// Applies `head` to every embedded sample, already categorized ones
+/// included, so a retrain improves the whole library and not only what is
+/// analyzed afterwards. Producer corrections are untouched. Checks
+/// `keep_going` between batches and returns `None` when it stopped early,
+/// else how many samples were predicted.
+pub fn recategorize(
+    lib: &Library,
+    head: &CategoryHead,
+    keep_going: impl Fn() -> bool,
+) -> db::Result<Option<usize>> {
+    let samples: std::collections::HashMap<SampleId, (Option<f64>, Descriptors)> = lib
+        .samples_in_states(&[AnalysisState::Embedded, AnalysisState::Categorized])?
+        .into_iter()
+        .map(|s| (s.id, (s.duration, s.descriptors)))
+        .collect();
+    let mut batch = Vec::with_capacity(PREDICTION_BATCH);
+    let mut n = 0;
+    let mut finished = true;
+    lib.for_each_vector(|id, vector| {
+        let Some((duration, descriptors)) = samples.get(&id) else {
+            return Ok(true);
+        };
+        let p = head.predict(&assemble_features(&vector, *duration, descriptors));
+        batch.push((
+            id,
+            p.category.map(Category::as_str),
+            f64::from(p.confidence),
+        ));
+        n += 1;
+        if batch.len() == PREDICTION_BATCH {
+            lib.set_predictions(&batch)?;
+            batch.clear();
+            finished = keep_going();
+        }
+        Ok(finished)
+    })?;
+    lib.set_predictions(&batch)?;
+    Ok(finished.then_some(n))
 }
 
 /// Records a producer correction (`None` clears it). The stored prediction

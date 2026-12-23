@@ -7,7 +7,10 @@
 //!
 //! The CSV has three columns, `path,category,is_loop`, one absolute path per
 //! line (a header row is optional). Every path must be under a root of the
-//! library and already categorized; unknown paths count as wrong. Prints
+//! library and already categorized; unknown paths count as wrong. Categories
+//! are scored on held-out predictions: each labeled sample is predicted by a
+//! head trained without it, so in-app corrections cannot vouch for
+//! themselves. Prints
 //! per-category precision and recall, overall accuracy, loop accuracy, and a
 //! PASS/FAIL line against the SC1 thresholds. Exit status: 0 on PASS, 1 on
 //! FAIL, 2 on a usage or I/O error.

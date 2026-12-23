@@ -26,18 +26,19 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::category::{assemble_features, CategoryHead, TrainingSet};
+use super::category::{assemble_features, recategorize, CategoryHead, TrainingSet};
 use super::decode::decode_mono;
 use super::descriptors::analyze_descriptors;
 use super::embedding::{default_model_path, Embedder, MAX_BATCH, WINDOW_SECS};
 use super::queue::{Queue, Stage, Work};
 use super::taxonomy::Category;
+use super::train::TrainConfig;
 use super::AnalyzeError;
 use crate::db::{self, AnalysisState, Library, ObserveOutcome, SampleId};
 use crate::progress::{Progress, DEFAULT_PROGRESS_INTERVAL};
@@ -51,6 +52,15 @@ pub const MIN_SEED_ROWS: usize = 8;
 /// Minimum spacing between two attempts to seed a head from the library
 /// (each attempt scans every stored vector).
 pub const SEED_TRAIN_RETRY: Duration = Duration::from_secs(1);
+
+/// Whether a head trained when the library held `then` embedded samples is
+/// out of date now that it holds `now`. While indexing runs the head is
+/// refreshed each time the library doubles, which keeps the total training
+/// work proportional to the final size; once the queue is idle, growth of a
+/// fifth is enough. `then` is 0 for a head that was never fully applied.
+fn head_outgrown(now: u64, then: u64, idle: bool) -> bool {
+    now > 0 && (now >= then.saturating_mul(2) || (idle && now >= then + then.div_ceil(5)))
+}
 
 /// Errors from starting the pipeline.
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +117,8 @@ struct Shared {
     embedded_since_attempt: AtomicUsize,
     /// Set whenever a sample changed state; the reporter clears it.
     dirty: AtomicBool,
+    /// Times a head was applied to the library; see [`Progress::predictions`].
+    predictions: AtomicU64,
 }
 
 /// A cheap, cloneable handle for feeding the pipeline from other threads
@@ -171,14 +183,16 @@ impl PipelineHandle {
     }
 
     /// Trains a new head from the library's corrections and seeds, persists
-    /// it, installs it, and requeues every `Embedded` sample.
+    /// and installs it, and applies it to every embedded or categorized
+    /// sample. Blocks until done (seconds on a large library).
     pub fn retrain(&self) -> db::Result<()> {
         let _guard = self.0.training.lock().unwrap_or_else(|e| e.into_inner());
-        let head = CategoryHead::train_from_library(&self.0.lib)?;
-        head.save(&self.0.lib)?;
-        *write(&self.0.head) = Some(Arc::new(head));
-        drop(_guard);
-        self.requeue_embedded()
+        train_and_apply(&self.0, &TrainingSet::from_library(&self.0.lib)?)
+    }
+
+    /// See [`Progress::predictions`].
+    pub fn predictions(&self) -> u64 {
+        self.0.predictions.load(Ordering::Acquire)
     }
 
     /// True when nothing is queued or being processed.
@@ -187,10 +201,7 @@ impl PipelineHandle {
     }
 
     fn requeue_embedded(&self) -> db::Result<()> {
-        for s in self.0.lib.samples_in_states(&[AnalysisState::Embedded])? {
-            self.0.queue.push(Stage::Category, s.id);
-        }
-        Ok(())
+        requeue_embedded(&self.0)
     }
 
     /// Handles one scanner event: every observed sample is offered to the
@@ -252,6 +263,7 @@ impl Pipeline {
             trainer_wake,
             embedded_since_attempt: AtomicUsize::new(0),
             dirty: AtomicBool::new(false),
+            predictions: AtomicU64::new(0),
         });
         let mut workers = Vec::with_capacity(cfg.workers.max(1));
         for i in 0..cfg.workers.max(1) {
@@ -462,13 +474,17 @@ fn embed_loop(sh: &Shared, mut embedder: Embedder) {
     }
 }
 
-/// Seeds a category head once enough labeled samples are embedded. Woken
-/// by the embedding stage while no head exists; attempts are spaced by
-/// [`SEED_TRAIN_RETRY`] and skipped when nothing new was embedded since the
-/// last one. On success the head is persisted and installed and every
-/// `Embedded` sample is requeued for the category stage.
+/// Keeps the category head in step with the library. The first head is
+/// seeded once [`MIN_SEED_ROWS`] labeled samples are embedded, so early
+/// samples get a category at once; it has only seen the first folder or two,
+/// so it is retrained and reapplied as the library outgrows it (see
+/// [`head_outgrown`]). Woken by the embedding stage while no head exists and
+/// otherwise by the timeout; attempts are spaced by [`SEED_TRAIN_RETRY`] and
+/// skipped when nothing was embedded since the last check.
 fn trainer_loop(sh: &Shared, wake: Receiver<()>) {
     let mut last_attempt: Option<Instant> = None;
+    // Start pending: a stored head may predate most of the library.
+    let mut pending = true;
     while !matches!(
         wake.recv_timeout(SEED_TRAIN_RETRY),
         Err(RecvTimeoutError::Disconnected)
@@ -476,17 +492,20 @@ fn trainer_loop(sh: &Shared, wake: Receiver<()>) {
         if sh.queue.is_cancelled() {
             break;
         }
-        if current_head(sh).is_some() {
-            continue;
-        }
         if last_attempt.is_some_and(|t| t.elapsed() < SEED_TRAIN_RETRY) {
             continue;
         }
-        if sh.embedded_since_attempt.swap(0, Ordering::AcqRel) == 0 {
+        // Read before the counter: anything embedded after this check is
+        // seen by the next one.
+        let idle = sh.queue.is_idle();
+        pending |= sh.embedded_since_attempt.swap(0, Ordering::AcqRel) > 0;
+        if !pending {
             continue;
         }
         last_attempt = Some(Instant::now());
-        try_seed_head(sh);
+        refresh_head(sh, idle);
+        // While indexing runs keep checking, so the final idle check happens.
+        pending = !idle;
     }
 }
 
@@ -496,7 +515,11 @@ fn reporter_loop(sh: &Shared, interval: Duration, tx: Sender<Progress>, stop: Re
         if let Ok(roots) = sh.lib.analysis_progress() {
             let now = Instant::now();
             *last_emit = Some(now);
-            let _ = tx.send(Progress { roots, at: now });
+            let _ = tx.send(Progress {
+                roots,
+                predictions: sh.predictions.load(Ordering::Acquire),
+                at: now,
+            });
         }
     };
     // A stop signal (or a dropped sender) ends the loop; a timeout is a tick.
@@ -596,8 +619,8 @@ fn describe(sh: &Shared, id: SampleId) -> Option<Stage> {
 fn commit_embedding(sh: &Shared, id: SampleId, features: &[f32]) -> Option<Stage> {
     match sh.lib.commit_vector(id, features) {
         Ok(true) => {
+            sh.embedded_since_attempt.fetch_add(1, Ordering::AcqRel);
             if current_head(sh).is_none() {
-                sh.embedded_since_attempt.fetch_add(1, Ordering::AcqRel);
                 let _ = sh.trainer_wake.send(());
             }
             Some(Stage::Category)
@@ -654,33 +677,79 @@ fn current_head(sh: &Shared) -> Option<Arc<CategoryHead>> {
         .map(Arc::clone)
 }
 
-/// One seeding attempt: trains, persists, and installs a head when at
-/// least [`MIN_SEED_ROWS`] labeled samples exist, then requeues every
-/// `Embedded` sample. Serialized with [`PipelineHandle::retrain`].
-fn try_seed_head(sh: &Shared) {
-    let guard = sh.training.lock().unwrap_or_else(|e| e.into_inner());
-    if current_head(sh).is_some() {
-        return;
-    }
-    let Ok(set) = TrainingSet::from_library(&sh.lib) else {
+/// Trains and applies a head when there is none or the stored one is
+/// outgrown, provided [`MIN_SEED_ROWS`] labeled samples exist. Serialized
+/// with [`PipelineHandle::retrain`].
+fn refresh_head(sh: &Shared, idle: bool) {
+    let _guard = sh.training.lock().unwrap_or_else(|e| e.into_inner());
+    let (Ok(now), Ok(then)) = (sh.lib.embedded_count(), sh.lib.vectors_at_training()) else {
         return;
     };
-    if set.len() < MIN_SEED_ROWS {
+    if current_head(sh).is_some() && !head_outgrown(now, then, idle) {
         return;
     }
-    let Ok(head) = CategoryHead::train_from_library(&sh.lib) else {
+    if now < MIN_SEED_ROWS as u64 {
         return;
-    };
-    let _ = head.save(&sh.lib);
-    *write(&sh.head) = Some(Arc::new(head));
-    drop(guard);
-    if let Ok(samples) = sh.lib.samples_in_states(&[AnalysisState::Embedded]) {
-        for s in samples {
-            sh.queue.push(Stage::Category, s.id);
+    }
+    let result = TrainingSet::from_library(&sh.lib).and_then(|set| {
+        if set.len() < MIN_SEED_ROWS {
+            return Ok(());
         }
+        train_and_apply(sh, &set)
+    });
+    if let Err(e) = result {
+        eprintln!("[engine] category head refresh failed: {e}");
     }
+}
+
+/// Trains, persists, and installs a head, then applies it to the whole
+/// library. The caller holds the training lock. When a shutdown interrupts
+/// the last step the head stays unmarked, so the next start redoes it.
+fn train_and_apply(sh: &Shared, set: &TrainingSet) -> db::Result<()> {
+    let embedded = sh.lib.embedded_count()?;
+    let head = Arc::new(CategoryHead::train_next(
+        &sh.lib,
+        set,
+        &TrainConfig::default(),
+    )?);
+    head.save(&sh.lib)?;
+    *write(&sh.head) = Some(Arc::clone(&head));
+    let applied = recategorize(&sh.lib, &head, || !sh.queue.is_cancelled())?;
+    // Samples that found no head at the category stage are waiting in
+    // `Embedded`, some possibly since the pass above took its snapshot.
+    requeue_embedded(sh)?;
+    if applied.is_some() {
+        sh.lib.mark_head_applied(embedded)?;
+    }
+    sh.predictions.fetch_add(1, Ordering::AcqRel);
+    sh.dirty.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn requeue_embedded(sh: &Shared) -> db::Result<()> {
+    for s in sh.lib.samples_in_states(&[AnalysisState::Embedded])? {
+        sh.queue.push(Stage::Category, s.id);
+    }
+    Ok(())
 }
 
 fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_head_is_outgrown_by_doubling_or_by_a_fifth_when_idle() {
+        assert!(!head_outgrown(0, 0, true), "nothing embedded");
+        assert!(head_outgrown(9, 0, false), "never applied");
+        assert!(!head_outgrown(199, 100, false));
+        assert!(head_outgrown(200, 100, false));
+        assert!(!head_outgrown(119, 100, true));
+        assert!(head_outgrown(120, 100, true));
+        assert!(!head_outgrown(1, 1, true), "nothing new, nothing to do");
+        assert!(!head_outgrown(50, 100, true), "library shrank");
+    }
 }

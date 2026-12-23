@@ -299,6 +299,105 @@ fn progress_interval_is_configurable_and_respected() {
 }
 
 // ---------------------------------------------------------------------------
+// The category head follows the library
+// ---------------------------------------------------------------------------
+
+/// Samples whose predicted category is the one their folder names.
+fn right_categories(lib: &Library, root: RootId, rels: &[String]) -> usize {
+    rels.iter()
+        .filter(|rel| {
+            let s = lib.get_sample(sample_at(lib, root, rel)).unwrap().unwrap();
+            let want = match rel.split('/').next().unwrap() {
+                "Kicks" => "kick",
+                "Bass" => "bass",
+                "FX" => "fx",
+                _ => "lead",
+            };
+            s.category.as_deref() == Some(want)
+        })
+        .count()
+}
+
+#[test]
+fn head_is_retrained_as_the_library_outgrows_the_folder_it_was_seeded_on() {
+    let fx = fixture();
+    let rels = write_seeded_clips(&fx.root_dir, 60);
+    // Only the kicks exist at first, so the first head knows nothing else.
+    let hidden = fx.root_dir.parent().unwrap().join("later");
+    fs::create_dir_all(&hidden).unwrap();
+    for dir in ["Bass", "FX", "Leads"] {
+        fs::rename(fx.root_dir.join(dir), hidden.join(dir)).unwrap();
+    }
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(wait_for(Duration::from_secs(60), || {
+        fx.lib.vectors_at_training().unwrap() == 15
+    }));
+
+    for dir in ["Bass", "FX", "Leads"] {
+        fs::rename(hidden.join(dir), fx.root_dir.join(dir)).unwrap();
+    }
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(
+        wait_for(Duration::from_secs(60), || {
+            fx.lib.vectors_at_training().unwrap() >= 50 && pipeline.is_idle()
+        }),
+        "head last applied at {} samples",
+        fx.lib.vectors_at_training().unwrap()
+    );
+    pipeline.stop();
+    let right = right_categories(&fx.lib, fx.root, &rels);
+    assert!(right >= 54, "{right}/60 categories right");
+}
+
+#[test]
+fn a_head_never_applied_to_the_whole_library_is_replaced_on_start() {
+    let fx = fixture();
+    let rels = write_seeded_clips(&fx.root_dir, 40);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(wait_for(Duration::from_secs(60), || {
+        count(&fx.lib, AnalysisState::Categorized) == 40 && pipeline.is_idle()
+    }));
+    pipeline.stop();
+
+    // What a library written by an earlier version looks like: everything
+    // categorized, by a head from the start of the scan.
+    let lib = fx.reopen();
+    for s in all_samples(&lib) {
+        lib.set_prediction(s.id, None, 0.2).unwrap();
+    }
+    lib.mark_head_applied(0).unwrap();
+    let before = lib.load_head().unwrap().unwrap().version;
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&lib), config(2)).unwrap();
+    assert_eq!(pipeline.enqueue_pending().unwrap(), 0, "nothing to analyze");
+    assert!(wait_for(Duration::from_secs(30), || {
+        lib.vectors_at_training().unwrap() == 40
+    }));
+    let right = right_categories(&lib, fx.root, &rels);
+    assert!(right >= 36, "{right}/40 categories right");
+    let after = lib.load_head().unwrap().unwrap().version;
+    assert_eq!(after, before + 1);
+
+    // Up to date now: no further training while nothing changes.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(lib.load_head().unwrap().unwrap().version, after);
+
+    // An explicit retrain also reaches samples categorized long ago.
+    let id = sample_at(&lib, fx.root, &rels[0]);
+    lib.set_prediction(id, None, 0.2).unwrap();
+    pipeline.retrain().unwrap();
+    assert_eq!(
+        lib.get_sample(id).unwrap().unwrap().category.as_deref(),
+        Some("kick")
+    );
+    pipeline.stop();
+}
+
+// ---------------------------------------------------------------------------
 // Resume after a stop: committed stages are not recomputed (AE1)
 // ---------------------------------------------------------------------------
 

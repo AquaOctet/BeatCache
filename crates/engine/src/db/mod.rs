@@ -556,13 +556,6 @@ pub struct StoredHead {
     pub trained_at: i64,
 }
 
-/// One stored vector.
-#[derive(Debug, Clone, PartialEq)]
-pub struct VectorRow {
-    pub sample_id: SampleId,
-    pub vector: Vec<f32>,
-}
-
 impl Library {
     /// The persisted category head, if one has been trained.
     pub fn load_head(&self) -> Result<Option<StoredHead>> {
@@ -594,9 +587,32 @@ impl Library {
         self.read(|c| queries::corrected_samples(c))
     }
 
-    /// Every stored vector.
-    pub fn all_vectors(&self) -> Result<Vec<VectorRow>> {
-        self.read(|c| queries::all_vectors(c))
+    /// Streams every stored vector to `f` without holding them all in
+    /// memory; `f` returns `Ok(false)` to stop. `f` may write through this
+    /// library: the scan runs on a read connection.
+    pub fn for_each_vector(&self, f: impl FnMut(SampleId, Vec<f32>) -> Result<bool>) -> Result<()> {
+        self.read(|c| queries::for_each_vector(c, f))
+    }
+
+    /// Samples past the embedding stage (`Embedded` or `Categorized`).
+    pub fn embedded_count(&self) -> Result<u64> {
+        self.read(|c| queries::embedded_count(c))
+    }
+
+    /// How many embedded samples the stored head was trained over and applied
+    /// to; 0 when there is no head or it was never applied to the library.
+    pub fn vectors_at_training(&self) -> Result<u64> {
+        self.read(|c| queries::vectors_at_training(c))
+    }
+
+    /// Records that the stored head was applied to the whole library.
+    pub fn mark_head_applied(&self, vectors: u64) -> Result<()> {
+        self.with(|c| queries::mark_head_applied(c, vectors))
+    }
+
+    /// Commits many category predictions in one transaction.
+    pub fn set_predictions(&self, predictions: &[(SampleId, Option<&str>, f64)]) -> Result<()> {
+        self.with(|c| queries::set_predictions(c, predictions))
     }
 
     /// Every present path as `(sample id, relative path)`.

@@ -32,8 +32,14 @@ pub struct AppState {
 #[derive(Serialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ProgressEvent {
-    Progress { roots: Vec<RootProgressDto> },
-    Scan { events: Vec<ScanEventDto> },
+    Progress {
+        roots: Vec<RootProgressDto>,
+        /// Changes when categories were recomputed for the whole library.
+        predictions: u64,
+    },
+    Scan {
+        events: Vec<ScanEventDto>,
+    },
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -103,6 +109,7 @@ impl AppState {
         if let Ok(p) = self.library.analysis_progress() {
             let _ = channel.send(ProgressEvent::Progress {
                 roots: progress_dto(&p),
+                predictions: self.handle.predictions(),
             });
         }
         self.subscribers
@@ -150,6 +157,7 @@ pub fn spawn_forwarder(
                     match progress.recv_timeout(Duration::from_millis(50)) {
                         Ok(p) => state.broadcast(ProgressEvent::Progress {
                             roots: progress_dto(&p.roots),
+                            predictions: p.predictions,
                         }),
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => progress_open = false,
