@@ -56,6 +56,10 @@ beforeEach(() => {
       const [a, b] = [from, to].map((p) => all.findIndex((r) => r.relPath === p.relPath)).sort((x, y) => x - y);
       return a < 0 ? null : all.slice(a, b + 1).map((r) => [r.rootId, r.relPath]);
     },
+    listing_gone: ({ scope, keys }) => {
+      const there = new Set(inScope(scope).map((r) => `${r.rootId}/${r.relPath}`));
+      return keys.filter((key: string) => !there.has(key));
+    },
     scope_summary: () => ({ total: 0, analyzed: 0 }),
     sample_detail: () => ({ hasVector: true, state: "analyzed" }),
     similar: () => ({ neighbors: neighbors.map((row, i) => ({ row, distance: i / 10 })), excludedWithoutVector: 0 }),
@@ -110,6 +114,13 @@ const dragOut = (el: HTMLElement) => {
 };
 /** The files of every native drag asked for. */
 const drags = (): string[][] => callsOf("start_drag").map((c) => c.paths);
+/** Holds back the answers to range lookups until they are called. */
+const deferRanges = () => {
+  const pending: (() => void)[] = [];
+  const answer = answers.listing_range;
+  answers.listing_range = (args) => new Promise((done) => pending.push(() => done(answer(args))));
+  return pending;
+};
 const similarPanel = () => screen.getByRole("complementary", { name: "Similar sounds" });
 const waveformName = () => document.querySelector(".waveform-name")?.textContent;
 
@@ -350,13 +361,6 @@ describe("a drag whose files are still being checked", () => {
 });
 
 describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
-  const deferRanges = () => {
-    const pending: (() => void)[] = [];
-    const answer = answers.listing_range;
-    answers.listing_range = (args) => new Promise((done) => pending.push(() => done(answer(args))));
-    return pending;
-  };
-
   /** Focuses row 0, jumps to a far row and Shift-clicks it. */
   const selectFar = async (to = 20_000) => {
     listing = many(30_000);
@@ -579,6 +583,140 @@ describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
     // The next range starts from it.
     click(await row(name(8)), { shiftKey: true });
     await waitFor(() => expect(selectedNames()).toEqual([name(6), name(7), name(8)]));
+  });
+});
+
+describe("a selected file that leaves the listing", () => {
+  const later = { timeout: 3000 };
+  const footer = () => document.querySelector(".sample-list-foot")?.textContent;
+  const changed = () => emit({ kind: "scan", events: [{ type: "changed", roots: [1], files: 1 }] });
+  const drop = (...names: string[]) => (listing = listing.filter((r) => !names.includes(r.relPath)));
+  const selectRange = async (from: string, to: string) => {
+    render(<App />);
+    click(await row(from));
+    click(await row(to), { shiftKey: true });
+  };
+
+  it("is not selected, counted or dragged after a correction under a filter", async () => {
+    listing = ["a.wav", "b.wav", "c.wav", "d.wav"].map((n, i) => ({ ...sample(i + 1, n), category: "kick" }));
+    answers.categories = () => [{ id: "kick", name: "Kick" }, { id: "snare", name: "Snare" }];
+    answers.correct_category = () => (drop("b.wav"), false);
+    await selectRange("a.wav", "d.wav");
+    expect(footer()).toBe("4 samples · 4 selected");
+    // No event of the engine follows a correction.
+    fireEvent.change(within(await row("b.wav")).getByRole("combobox"), { target: { value: "snare" } });
+    await waitFor(() => expect(footer()).toBe("3 samples · 3 selected"), later);
+    dragOut(await row("a.wav"));
+    await waitFor(() => expect(drags()).toEqual([["/lib/a.wav", "/lib/c.wav", "/lib/d.wav"]]));
+  });
+
+  it("is not dragged even before the list has refreshed", async () => {
+    listing = [sample(1, "a.wav"), sample(2, "b.wav"), sample(3, "c.wav")];
+    await selectRange("a.wav", "c.wav");
+    drop("b.wav");
+    dragOut(await row("a.wav"));
+    await waitFor(() => expect(drags()).toEqual([["/lib/a.wav", "/lib/c.wav"]]));
+    expect(screen.getByText(/1 selected file was not dragged/)).toBeInTheDocument();
+    expect(footer()).toMatch(/2 selected/);
+    release();
+    drop("a.wav");
+    click(await row("a.wav"));
+    dragOut(await row("a.wav"));
+    await act(async () => {});
+    expect(drags()).toHaveLength(1);
+  });
+
+  it("is found out by the engine when its row is not loaded", async () => {
+    listing = many(3000);
+    render(<App />);
+    await row(name(0));
+    fireEvent.keyDown(list(), { key: "a", ctrlKey: true });
+    await waitFor(() => expect(footer()).toMatch(/3,000 selected/));
+    drop(name(2000), name(2001));
+    changed();
+    await waitFor(() => expect(footer()).toBe("2,998 samples · 2,998 selected"), later);
+  });
+
+  it("does not come back with the answer of a range lookup", async () => {
+    listing = many(3000);
+    const pending = deferRanges();
+    render(<App />);
+    click(await row(name(0)));
+    click(await row(name(3)), { ctrlKey: true });
+    scrollList(1500 * 28);
+    click(await row(name(1500)), { shiftKey: true });
+    await waitFor(() => expect(pending).toHaveLength(1));
+    // The row is in the answer, which was read before it went.
+    const answer = pending[0];
+    const before = listing;
+    drop(name(3));
+    changed();
+    await waitFor(() => expect(footer()).toMatch(/^2,999 samples/), later);
+    const now = listing;
+    listing = before;
+    await act(async () => {
+      answer();
+      listing = now;
+    });
+    await waitFor(() => expect(footer()).toMatch(/^2,999 samples · 1,498 selected$/), later);
+  });
+
+  it("is dropped when only scrolling back shows that it is gone", async () => {
+    listing = many(3000);
+    render(<App />);
+    await row(name(0));
+    scrollList(1500 * 28);
+    await row(name(1500));
+    drop(name(3));
+    changed();
+    await waitFor(() => expect(footer()).toMatch(/^2,999 samples/), later);
+    // The rows at the top are still the old ones for a moment.
+    scrollList(0);
+    click(await row(name(3)));
+    click(await row(name(2)), { ctrlKey: true });
+    await waitFor(() => expect(within(list()).queryByTitle(name(3))).toBeNull());
+    await waitFor(() => expect(selectedNames()).toEqual([name(2)]));
+    fireEvent.keyDown(list(), { key: "x" });
+    expect(footer()).toBe("2,999 samples");
+  });
+
+  it("costs no query while nothing, or only rows on screen, are selected", async () => {
+    listing = many(3000);
+    render(<App />);
+    await row(name(0));
+    const searches = () => callsOf("search").length;
+    for (const pick of [() => {}, async () => click(await row(name(1)))]) {
+      await pick();
+      const before = searches();
+      changed();
+      await waitFor(() => expect(searches()).toBeGreaterThan(before), later);
+      await act(async () => {});
+      expect(callsOf("listing_gone")).toEqual([]);
+    }
+  });
+
+  it("is looked for once at a time, and again when more changed meanwhile", async () => {
+    listing = many(3000);
+    render(<App />);
+    await row(name(0));
+    fireEvent.keyDown(list(), { key: "a", ctrlKey: true });
+    await waitFor(() => expect(footer()).toMatch(/3,000 selected/));
+    const pending: (() => void)[] = [];
+    const answer = answers.listing_gone;
+    answers.listing_gone = (args) => {
+      const gone = answer(args);
+      return new Promise((done) => pending.push(() => done(gone)));
+    };
+    changed();
+    await waitFor(() => expect(pending).toHaveLength(1), later);
+    drop(name(2000));
+    changed();
+    await waitFor(() => expect(footer()).toMatch(/^2,999 samples/), later);
+    expect(pending).toHaveLength(1);
+    await act(async () => pending[0]());
+    await waitFor(() => expect(pending).toHaveLength(2));
+    await act(async () => pending[1]());
+    expect(footer()).toBe("2,999 samples · 2,999 selected");
   });
 });
 

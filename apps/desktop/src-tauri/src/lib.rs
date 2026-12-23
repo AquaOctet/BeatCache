@@ -109,6 +109,7 @@ pub fn run() {
             commands::search,
             commands::listing_all,
             commands::listing_range,
+            commands::listing_gone,
             commands::scope_summary,
             commands::similar,
             commands::sample_detail,

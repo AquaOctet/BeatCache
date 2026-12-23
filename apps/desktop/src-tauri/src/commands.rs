@@ -4,13 +4,14 @@
 //! as plain `i64`; analysis states are collapsed to the four the producer
 //! sees (waiting, analyzed, failed, missing; R22).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use engine::analyze::category::{self, CONFIDENCE_FLOOR};
 use engine::analyze::taxonomy::Category;
 use engine::db::{AnalysisState, Library, PathEntry, RootId, RootState, Sample, SampleId};
+use engine::path::RelPath;
 use engine::search::{Filter, Scope, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
@@ -484,6 +485,82 @@ pub async fn listing_range(
     .await
 }
 
+/// Those of `keys` (`<root id>/<relative path>`, as the frontend names rows)
+/// that are not in a listing, so that no row the user cannot see any more
+/// stays selected.
+#[tauri::command]
+pub async fn listing_gone(
+    state: AppStateRef<'_>,
+    scope: ScopeDto,
+    filter: FilterDto,
+    keys: Vec<String>,
+) -> Result<Vec<String>, String> {
+    blocking(&state, move |s| {
+        gone_from_listing(&s.library, &scope.to_scope(), &filter.to_filter(), keys)
+    })
+    .await
+}
+
+/// Up to this many folders are listed one by one instead of the whole scope.
+const FEW_FOLDERS: usize = 3;
+
+fn gone_from_listing(
+    lib: &Library,
+    scope: &Scope,
+    filter: &Filter,
+    keys: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let split = |key: &str| {
+        let (root, path) = key.split_once('/')?;
+        Some((root.parse::<i64>().ok()?, path.to_string()))
+    };
+    let mut folders = HashSet::new();
+    for (root, path) in keys.iter().filter_map(|k| split(k)) {
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        folders.insert((root, folder.to_string()));
+        if folders.len() > FEW_FOLDERS {
+            break;
+        }
+    }
+    let scopes: Vec<Scope> = if folders.len() > FEW_FOLDERS {
+        vec![scope.clone()]
+    } else {
+        let inside = folders
+            .iter()
+            .filter(|(root, folder)| contains(scope, *root, folder));
+        inside
+            .map(|(root, folder)| Scope::folder(RootId(*root), folder))
+            .collect()
+    };
+    let mut listed: HashSet<RowPath> = HashSet::new();
+    for scope in &scopes {
+        listed.extend(listing_paths(
+            lib,
+            scope,
+            filter,
+            Sort::default(),
+            0,
+            ALL_ROWS,
+        )?);
+    }
+    let gone = |key: &String| split(key).is_none_or(|row| !listed.contains(&row));
+    Ok(keys.into_iter().filter(gone).collect())
+}
+
+/// Whether the files directly in a folder are in the scope.
+fn contains(scope: &Scope, root: i64, folder: &str) -> bool {
+    match scope {
+        Scope::Library => true,
+        Scope::Folder { root: r, prefix } => {
+            r.0 == root
+                && prefix.as_ref().is_none_or(|prefix| {
+                    format!("{}/", RelPath::new(folder).key())
+                        .starts_with(&format!("{}/", prefix.key()))
+                })
+        }
+    }
+}
+
 const ALL_ROWS: usize = i64::MAX as usize;
 
 fn listing_paths(
@@ -873,6 +950,84 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(all(&filter), expected[..10]);
+    }
+
+    #[test]
+    fn rows_that_left_the_listing_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let roots = ["one", "two"].map(|n| lib.add_root(&dir.path().join(n)).unwrap());
+        let paths = [
+            "top.wav",
+            "Kicks/a.wav",
+            "Kicks/Deep/b.wav",
+            "Kicks Extra/c.wav",
+            "Snares/d.wav",
+        ];
+        let mut all = Vec::new();
+        for root in roots {
+            for path in paths {
+                lib.observe(&engine::db::Observation {
+                    root,
+                    rel_path: path,
+                    hash: engine::hash::content_hash_bytes(format!("{root:?}{path}").as_bytes()),
+                    mtime: 0,
+                })
+                .unwrap();
+                all.push(format!("{}/{path}", root.0));
+            }
+        }
+        let [one, two] = roots;
+        let id = lib.sample_id_by_path(one, "Kicks/a.wav").unwrap().unwrap();
+        lib.set_category(id, "kick", 0.9).unwrap();
+        let missing = "Kicks/Deep/b.wav";
+        lib.mark_path_missing(one, missing).unwrap();
+
+        // Whatever is asked for, a few keys or all, the answer has to agree
+        // with the listing.
+        let check = || {
+            let kicks = Filter {
+                categories: vec!["kick".into()],
+                ..Default::default()
+            };
+            for scope in [
+                Scope::Library,
+                Scope::root(one),
+                Scope::folder(one, "kicks"),
+                Scope::folder(two, "Kicks/Deep"),
+            ] {
+                for filter in [&Filter::default(), &kicks] {
+                    let listing =
+                        listing_paths(&lib, &scope, filter, Sort::default(), 0, ALL_ROWS).unwrap();
+                    let listed: Vec<String> =
+                        listing.iter().map(|(r, p)| format!("{r}/{p}")).collect();
+                    let gone = |keys: &[String]| {
+                        gone_from_listing(&lib, &scope, filter, keys.to_vec()).unwrap()
+                    };
+                    let expected: Vec<String> = all
+                        .iter()
+                        .filter(|k| !listed.contains(k))
+                        .cloned()
+                        .collect();
+                    assert_eq!(gone(&all), expected, "{scope:?}");
+                    for key in &all {
+                        let one = std::slice::from_ref(key);
+                        assert_eq!(gone(one).len(), usize::from(!listed.contains(key)), "{key}");
+                    }
+                }
+            }
+        };
+        check();
+        lib.set_root_state(two, RootState::Offline).unwrap();
+        check();
+        let gone = |key: &str| {
+            let keys = vec![key.to_string()];
+            gone_from_listing(&lib, &Scope::Library, &Filter::default(), keys).unwrap()
+        };
+        assert!(gone(&all[1]).is_empty());
+        assert_eq!(gone(&all[2]).len(), 1); // missing
+        assert_eq!(gone(&all[6]).len(), 1); // offline
+        assert_eq!(gone("nonsense").len(), 1);
     }
 
     /// What the frontend gets on the progress channel, scanner events only.

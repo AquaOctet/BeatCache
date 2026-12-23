@@ -13,12 +13,12 @@ import { api } from "./api";
 /** Pointer travel, in pixels, before a press on a row becomes a drag. */
 const DRAG_THRESHOLD = 5;
 
-/** Files to drag; `null` starts no drag, and "wait" asks again on the next
+/** What to drag, as the user of the hook names it; `null` starts no drag, and "wait" asks again on the next
  * pointer move because the selection is still being looked up. */
 export type DragPaths = string[] | null | "wait";
 
 /** Starts the native drag of a press; settles when it started or failed. */
-export type OnDrag = (paths: string[], press: number) => Promise<void>;
+export type OnDrag = (items: string[], press: number) => Promise<void>;
 
 interface Press {
   x: number;

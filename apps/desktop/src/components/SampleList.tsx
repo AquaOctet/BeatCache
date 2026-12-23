@@ -6,11 +6,9 @@
 import { useCallback, useEffect, useMemo, useRef, type KeyboardEvent, type PointerEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  keyPath,
   rowKey,
   type Category,
   type ListingPos,
-  type Root,
   type SampleRow,
   type Sort,
   type SortKey,
@@ -25,7 +23,6 @@ export interface SampleListProps {
   rows: (SampleRow | undefined)[];
   total: number;
   categories: Category[];
-  roots: Map<number, Root>;
   /** Keys of the selected rows and of the focused one, see `rowKey`. */
   selected: Set<string>;
   focusedKey: string | null;
@@ -37,15 +34,9 @@ export interface SampleListProps {
   /** New selection; `focused === null` leaves the focus where it is, and
    * `autoPlay` asks the app to preview the focused sample. */
   onSelect: (selected: Set<string>, focused: SampleRow | null, autoPlay: boolean) => void;
-  /** Adds the rows from `from` to `to` to `selected`. If `from` is no longer
+  /** Adds the rows from `from` to `to` to the selection. If `from` is no longer
    * in the listing only `to` is selected, and `onRestart` is called. */
-  onSelectRange: (
-    selected: Set<string>,
-    from: ListingPos,
-    to: ListingPos,
-    autoPlay: boolean,
-    onRestart: () => void,
-  ) => void;
+  onSelectRange: (from: ListingPos, to: ListingPos, autoPlay: boolean, onRestart: () => void) => void;
   onSelectAll: () => void;
   /** The selection as of now, or "wait" while it is being looked up. */
   currentSelection: () => Set<string> | "wait";
@@ -57,7 +48,8 @@ export interface SampleListProps {
   /** A retrain is running (it takes seconds on a large library). */
   retraining?: boolean;
   onStop: () => void;
-  /** Starts the native drag; the pointer is moving with the button held. */
+  /** Starts the native drag of the rows with these keys; the pointer is moving
+   * with the button held. */
   onDrag: OnDrag;
   /** Scroll viewport size before layout; used by tests under jsdom. */
   initialRect?: { width: number; height: number };
@@ -89,7 +81,6 @@ export default function SampleList(props: SampleListProps) {
     rows,
     total,
     categories,
-    roots,
     selected,
     focusedKey,
     selecting,
@@ -165,7 +156,7 @@ export default function SampleList(props: SampleListProps) {
         else next.add(key);
         anchorRef.current = { index, row };
       } else if (mode === "range" && anchorRef.current !== null) {
-        onSelectRange(selected, anchorRef.current, { index, row }, autoPlay, () => {
+        onSelectRange(anchorRef.current, { index, row }, autoPlay, () => {
           anchorRef.current = { index, row };
           disarmDrag();
         });
@@ -188,8 +179,6 @@ export default function SampleList(props: SampleListProps) {
     const toggle = e.metaKey || e.ctrlKey;
     const range = e.shiftKey;
     const key = rowKey(row);
-    const toPaths = (keys: Iterable<string>) =>
-      [...keys].map((k) => keyPath(roots, k)).filter((p): p is string => p !== null);
     const selectOnly = (autoPlay: boolean) => {
       anchorRef.current = { index, row };
       onSelect(new Set([key]), row, autoPlay);
@@ -201,7 +190,7 @@ export default function SampleList(props: SampleListProps) {
     const wholeSelection = () => {
       const now = currentSelection();
       if (now === "wait") return now;
-      return now.has(key) ? toPaths(now) : null;
+      return now.has(key) ? [...now] : null;
     };
     if (range) {
       selectIndex(index, "range", false);
@@ -227,7 +216,7 @@ export default function SampleList(props: SampleListProps) {
     // selection is only reduced to this row once the button is released.
     armDrag(
       e,
-      () => toPaths(alreadySelected && !toggle ? selected : [key]),
+      () => (alreadySelected && !toggle ? [...selected] : [key]),
       inMultiSelection ? () => selectOnly(false) : undefined,
     );
   };

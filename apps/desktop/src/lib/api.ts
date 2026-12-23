@@ -266,6 +266,10 @@ export const api = {
     return paths && toKeys(paths);
   },
 
+  /** Those of `keys` that are not in the listing (any more). */
+  listingGone: ({ scope, filter }: ListingQuery, keys: string[]) =>
+    invoke<string[]>("listing_gone", { scope, filter: toEngineFilter(filter), keys }),
+
   scopeSummary: (scope: Scope) => invoke<ScopeSummary>("scope_summary", { scope }),
 
   similar: (reference: number, scope: Scope, k: number) =>
