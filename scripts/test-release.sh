@@ -320,6 +320,7 @@ for run in a b; do
   mkfifo "$box/$run/log"
 done
 mkfifo "$box/gate"
+exec 5<>"$box/gate" # so that opening the gate cannot block if no build got there
 inside() { env -i PATH="$box/bin" HOME="$box" GATE="${GATE:-}" "$box/bin/bash" "$box/$1/run.sh" "$2" >"$box/$1/log" 2>&1; }
 until_line() { # fd, pattern...: reads until a line matches one of them
   local fd=$1 line pattern
@@ -345,7 +346,7 @@ inside b check &
 second=$!
 exec 4<"$box/b/log"
 reached=$(until_line 4 installing 'waiting*')
-echo >"$box/gate"
+echo >&5
 cat <&3 >/dev/null &
 cat <&4 >/dev/null &
 status=0
@@ -354,7 +355,7 @@ check "the first run succeeds" succeeded
 status=0
 wait "$second" || status=$?
 wait
-exec 3<&- 4<&-
+exec 3<&- 4<&- 5<&-
 check "the second run succeeds" succeeded
 check "the second run says that it waits" [ "${reached%%:*}" = waiting ]
 check "the first run builds its own source" [ "$(cat "$box/a/out/App.deb")" = "from a" ]
