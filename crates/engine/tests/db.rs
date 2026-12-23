@@ -254,7 +254,9 @@ fn path_normalization_follows_ktd13() {
     // NFD (e + combining acute) and NFC (precomposed e-acute) compare equal.
     let nfd = RelPath::new("Loops/Caf\u{0065}\u{0301}.wav");
     let nfc = RelPath::new("Loops/Caf\u{00e9}.wav");
-    assert_eq!(nfd.as_str(), nfc.as_str());
+    if cfg!(target_os = "macos") {
+        assert_eq!(nfd.as_str(), nfc.as_str());
+    }
     assert_eq!(nfd.key(), nfc.key());
     assert_eq!(fold_key("ÄBC"), fold_key("äbc"));
 

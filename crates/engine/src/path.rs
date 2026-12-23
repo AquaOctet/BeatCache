@@ -1,22 +1,34 @@
 //! Path normalization (KTD13): paths are stored as a root id plus a UTF-8
-//! relative path with forward slashes, NFC-normalized, and compared
-//! case-insensitively. Display forms keep the original case; comparison keys
-//! fold it.
+//! relative path with forward slashes, and compared case-insensitively and
+//! regardless of Unicode form. Display forms keep the original case and, where
+//! the filesystem needs it to open the file, the original Unicode form;
+//! comparison keys are NFC and folded.
 
 use std::fmt;
 use std::path::{Component, Path};
 
 use unicode_normalization::UnicodeNormalization;
 
-/// A normalized path relative to a root: forward slashes, NFC, no leading
-/// slash or drive letter, no `.` segments. Case is preserved.
+/// The Unicode form a path is stored in. macOS opens a file under either form,
+/// so paths are NFC there. Elsewhere a name is just its bytes: a decomposed
+/// name (usual in packs zipped on a Mac) only opens if kept as it is on disk.
+fn stored_form(s: &str) -> String {
+    if cfg!(target_os = "macos") {
+        s.nfc().collect()
+    } else {
+        s.to_string()
+    }
+}
+
+/// A normalized path relative to a root: forward slashes, no leading slash or
+/// drive letter, no `.` segments, NFC on macOS. Case is preserved.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RelPath(String);
 
 impl RelPath {
     /// Normalizes any relative-path-like input. Windows separators become
     /// `/`, a leading drive letter (`C:`) or slash is dropped, `.` segments and
-    /// empty segments are removed, and the result is NFC.
+    /// empty segments are removed, and the result is NFC on macOS.
     pub fn new(input: &str) -> Self {
         let slashed = input.replace('\\', "/");
         let mut rest = slashed.as_str();
@@ -30,7 +42,7 @@ impl RelPath {
             .filter(|seg| !seg.is_empty() && *seg != ".")
             .collect::<Vec<_>>()
             .join("/");
-        Self(joined.nfc().collect())
+        Self(stored_form(&joined))
     }
 
     /// Builds the relative path of `full` under `root`, or `None` when `full`
@@ -55,7 +67,7 @@ impl RelPath {
         Some(Self(rel.join("/")))
     }
 
-    /// The display form: NFC, forward slashes, original case.
+    /// The display form, which also opens the file: forward slashes, original case.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -94,7 +106,7 @@ pub fn fold_key(s: &str) -> String {
 }
 
 /// Normalizes an absolute path (a root, or a file under one) to a forward
-/// slash, NFC string without a trailing slash. A Windows drive letter is
+/// slash string (NFC on macOS) without a trailing slash. A Windows drive letter is
 /// kept because roots own their volume; a UNC or verbatim prefix is kept as
 /// its OS string.
 pub fn normalize_absolute(path: &Path) -> String {
@@ -122,11 +134,11 @@ pub fn normalize_absolute(path: &Path) -> String {
             }
         }
     }
-    let nfc: String = out.replace('\\', "/").nfc().collect();
-    if nfc.len() > 1 {
-        nfc.trim_end_matches('/').to_string()
+    let stored = stored_form(&out.replace('\\', "/"));
+    if stored.len() > 1 {
+        stored.trim_end_matches('/').to_string()
     } else {
-        nfc
+        stored
     }
 }
 

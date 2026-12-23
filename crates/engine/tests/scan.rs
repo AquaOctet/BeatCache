@@ -390,3 +390,27 @@ fn simulated_overflow_triggers_full_root_reconcile() {
     );
     watcher.stop();
 }
+
+#[test]
+fn decomposed_names_from_mac_packs_still_open_after_a_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    // "Drüm/Café.wav" with combining marks, as macOS tools write it.
+    let dir = tmp.path().join("Packs u\u{0308}").join("Dru\u{0308}m");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("Cafe\u{0301} C#.wav"), b"RIFF one").unwrap();
+    let lib = Library::open(&tmp.path().join("db").join("library.db")).unwrap();
+    let root = lib.add_root(dir.parent().unwrap()).unwrap();
+    reconcile_root(&lib, root).unwrap();
+
+    let listed = lib.list_samples(root, None).unwrap();
+    assert_eq!(listed.len(), 1);
+    let full = lib.full_path(root, &listed[0].rel_path).unwrap();
+    assert!(full.is_file(), "cannot open {full:?}");
+    // Either form finds it, and a second pass sees nothing new.
+    let composed = lib
+        .sample_id_by_path(root, "Dr\u{00fc}m/Caf\u{00e9} C#.wav")
+        .unwrap();
+    assert!(composed.is_some());
+    reconcile_root(&lib, root).unwrap();
+    assert_eq!(lib.list_samples(root, None).unwrap().len(), 1);
+}
