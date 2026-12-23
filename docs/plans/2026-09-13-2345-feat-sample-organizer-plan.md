@@ -14,13 +14,14 @@ deepened: 2026-09-14
 
 ## Goal Capsule
 
-- **Objective:** A producer with thousands of audio samples can browse, auto-categorize, find similar sounds, preview, and drag samples into Ableton from one fast desktop tool on macOS and Windows, replacing Waves Cosmos and Sononym in their own sessions.
+- **Objective:** A producer with thousands of audio samples can browse, auto-categorize, find similar sounds, preview, and drag samples into Ableton (or, on Linux, another DAW) from one fast desktop tool on macOS and Linux, replacing Waves Cosmos and Sononym in their own sessions.
 - **Means:** A reusable Rust engine crate with a Tauri 2 desktop app as its first client (KTD1, KTD2).
 - **Product authority:** This plan owns the sample library organizer only. The sample editor, the Ableton bridge plugin, and the Ableton copilot are future areas described under How This Work Fits Together and are not active scope.
 - **Authority hierarchy:** Requirements win on product behavior. Key Technical Decisions win on mechanism within their cited requirements. Units override neither.
-- **Execution profile:** Solo owner, greenfield repo, macOS primary development machine, Windows machine available for SC3. Each unit lands as one merge request on the GitLab project.
+- **Execution profile:** Solo owner, greenfield repo, macOS primary development machine; a Linux machine is needed for SC3. Each unit lands as one merge request on the GitLab project.
 - **Stop conditions:** Stop and surface a blocker if the drag-out spike (U2) fails on either platform, if the embedding model cannot be exported to ONNX with numeric parity (U6), or if any dependency needed for a unit is GPL or AGPL licensed (KTD9).
 - **Tail ownership:** The implementer owns tests, clippy, and the merge request per unit. The owner runs the manual acceptance passes (AE5, SC1, SC3).
+- **Platform change (owner, 2026-12-22):** the targets are macOS and Linux; Windows is parked, not removed. R2, SC3, AE7 and U12 now say Linux where they said Windows. Windows code stays, and Windows-specific steps recorded in U2 and U4 are history, not open work. GitLab runner minutes cost money, so pipelines only start by hand; `scripts/linux.sh` checks and builds in local Docker, and where this plan asks for green CI, that script must pass instead. IDs are unchanged.
 - **Product Contract preservation:** changed: R21, R22 added, Dependencies and Outstanding Questions resolved in place — confirmed with the owner during planning synthesis; all original R-IDs, flows, and acceptance examples keep their meaning.
 
 ---
@@ -87,7 +88,7 @@ This plan owns the **sample library organizer**. The breakdown below is the curr
 **Platform and engine**
 
 - R1. The engine (scan, analyze, index, search, playback) is a standalone library the desktop app calls, with no UI dependency.
-- R2. The desktop app runs on macOS and Windows from the same codebase.
+- R2. The desktop app runs on macOS and Linux from the same codebase.
 - R3. The app runs fully offline with no account or network dependency.
 - R4. The producer chooses one or more root folders to index and can add or remove roots at any time. Nested or overlapping roots are rejected with a message.
 - R5. The tool never moves, renames, deletes, or rewrites source sample files.
@@ -159,7 +160,7 @@ This plan owns the **sample library organizer**. The breakdown below is the curr
 - AE4. **Covers R14.** Given a selected snare and the scope set to the whole library, when the producer asks for similar sounds, then results come from every root and the closest match is first.
 - AE5. **Covers R18.** Given Ableton Live is open, when the producer drags a sample from the app onto an audio track, then Ableton creates a clip from that file.
 - AE6. **Covers R5.** Given any operation in the app, when the producer inspects the root folder on disk, then every original file is unchanged in name, location, and content.
-- AE7. **Covers R17.** Given a sample is selected, when the producer presses play, then audio begins within a perceptible instant on both macOS and Windows.
+- AE7. **Covers R17.** Given a sample is selected, when the producer presses play, then audio begins within a perceptible instant on both macOS and Linux.
 - AE8. **Covers R10, R22.** Given a sample was deleted on disk while the app runs, when the producer filters or searches, then that sample is hidden from results and, if shown in the tree, is marked missing.
 - AE9. **Covers R4, R22.** Given a root on an external drive that is not mounted at startup, when the app opens, then the root shows as offline, its samples stay in the index, and nothing is re-analyzed when the drive returns.
 - AE10. **Covers R14, R22.** Given a reference sample that has no vector yet, when the producer asks for similar sounds, then the action is unavailable with an "analyze now" option that moves the sample to the front of the queue.
@@ -168,7 +169,7 @@ This plan owns the **sample library organizer**. The breakdown below is the curr
 
 - SC1. **Grouping quality gate.** On a hand-labeled slice of at least three hundred samples drawn evenly across the taxonomy from the owner's real library, the automatic category matches the owner's label for at least 85 percent of samples, and the loop versus one-shot decision matches for at least 95 percent. Measured by the evaluation command in U7.
 - SC2. The owner completes one full song using only this tool for sample browsing, with Cosmos and Sononym closed.
-- SC3. The same feature set works on both macOS and Windows, verified on a real Windows machine, not only by compiling.
+- SC3. The same feature set works on both macOS and Linux, verified on a real Linux machine, not only by compiling.
 
 ### Scope Boundaries
 
@@ -202,7 +203,7 @@ This plan owns the **sample library organizer**. The breakdown below is the curr
 - Zero-shot text prompts are not good enough for the drum taxonomy. Research found no evidence for sub-second one-shots, so categories come from a trained head (KTD4). SC1 is the check.
 - Ableton Live accepts native OS file drops produced by the drag plugin on both platforms. Not confirmed by public evidence; U2 is the spike that settles it before UI work.
 - Ableton Live 12 ships its own similarity search and sample swapping, so this tool competes on grouping, drilling, speed, and ownership.
-- The owner develops primarily on macOS and has access to a Windows machine for SC3.
+- The owner develops primarily on macOS; SC3 needs a Linux desktop.
 - Node.js is available through nvm on the owner's machine for the Tauri toolchain. Cargo 1.88 and glab are installed.
 - A one-time Python 3 environment with torch, torchaudio, onnx, and the EfficientAT checkout is needed for the U6 model export and parity reference, with versions pinned in `crates/engine/models/EXPORT.md`.
 - The smallest version that fills the gap is grouping plus deep drilling plus instant preview at scale; the owner stated flexible expectations beyond that.
@@ -240,12 +241,12 @@ This plan owns the **sample library organizer**. The breakdown below is the curr
 - KTD5. **One SQLite database in the platform app-data directory, WAL mode, `rusqlite` bundled, vectors in a `sqlite-vec` table, brute-force KNN.** Concurrent readers are free under WAL, writes stay in the app, and 20k vectors search in single-digit milliseconds. Chosen over a sidecar per folder and over an ANN library. Governs R9, R14, R15, R20.
 - KTD6. **Sample identity is a content hash (file size plus BLAKE3 of the first 4 MB and last 64 KB), stored as a unique column beside an integer primary key, with paths as mutable attributes.** Moves and renames are metadata updates, duplicates share one analysis row. Governs R9, R10, R14.
 - KTD7. **Watching uses `notify` with `notify-debouncer-full` and `NoCache`, treating events as hints and a startup reconcile scan (path, size, mtime) as truth.** Buffer overflow on Windows triggers a root rescan. Governs R10, R21.
-- KTD8. **Native drag-out uses `tauri-plugin-drag` started from the pointer-down handler on the main thread, with a Windows watchdog that cancels a stuck modal drag.** Chosen over HTML5 dataTransfer, which DAWs do not accept. Governs R18, R19.
+- KTD8. **Native drag-out uses `tauri-plugin-drag` (on Linux, our own GTK drag, because the library drops the files there) started from the pointer-down handler on the main thread, with a Windows watchdog that cancels a stuck modal drag.** Chosen over HTML5 dataTransfer, which DAWs do not accept. Governs R18, R19.
 - KTD9. **All engine dependencies must be MIT, Apache-2.0, MPL-2.0, BSD, ISC, or CC0-1.0, enforced by `cargo-deny` in CI.** CC0-1.0 is admitted because the `notify` watcher crate requires it. Keeps the future plugin distributable. Rules out aubio, bliss-audio, libkeyfinder, and Essentia. Governs R1.
 - KTD10. **Descriptors are pure Rust: `symphonia` decode, `rubato` resample, `ebur128` loudness, spectral centroid over `rustfft` for brightness, `stratum-dsp` for BPM and key on loops only, and an onset-envelope heuristic for loop versus one-shot.** Governs R7, R8.
 - KTD11. **Preview playback uses `rodio` with one persistent output stream opened at app start, one-shots decoded fully into memory on a worker, and long files streamed.** A dedicated audio thread owns the output stream because the stream type cannot be sent across threads; the engine's player is a thread-safe handle that sends play, stop, and set-source commands over a channel. Chosen over raw cpal for simplicity; swap to cpal only if AE7 fails. Governs R17.
 - KTD12. **Analysis runs on a fixed worker pool of cores minus one, in three stages per sample (descriptors, embedding, category), each stage committed transactionally so a crash resumes from the last stage.** Workers run the descriptors and category stages; one dedicated embedding thread owns the model session, drains Described samples in batches of up to 16, and commits each vector individually. The session's intra-op threads are set so the workers are not oversubscribed. Playback decoding has its own thread. Governs R9, R11.
-- KTD13. **Paths are stored as root id plus a UTF-8 relative path with forward slashes, NFC-normalized, compared case-insensitively.** Governs R2, R12, R16.
+- KTD13. **Paths are stored as root id plus a UTF-8 relative path with forward slashes, NFC-normalized, compared case-insensitively.** Amended 2026-12-22 for Linux: the comparison key is always NFC, but off macOS the stored path keeps the Unicode form it has on disk, because Linux cannot open the file otherwise. Known limit there: two files in one folder whose names differ only in case count as one. Governs R2, R12, R16.
 
 ### High-Level Technical Design
 
@@ -347,7 +348,7 @@ docs/plans/                     this plan
 
 ### Assumptions
 
-- The Windows machine can run the Rust toolchain and Node; if not, SC3 is checked with a portable build produced on macOS through GitLab CI runners.
+- SC3 can be checked with the `.deb` or `.AppImage` from `scripts/linux.sh build`, so the Linux machine needs no toolchain.
 - Sample packs name files informatively enough that folder and filename hints produce a usable seed label for most drum one-shots; where they do not, the owner's corrections fill the gap before SC1 is measured.
 
 ### Risks & Dependencies
@@ -365,11 +366,11 @@ docs/plans/                     this plan
 | Preview latency through `rodio` is not "instant" on Windows | Low | Persistent stream and in-memory one-shots; AE7 manual check; fallback to raw cpal named in KTD11 | U10 |
 | Node toolchain not loaded in the automation shell | High for agents | Verification Contract notes the nvm step; CI image bundles Node | U1 |
 
-Material dependencies: EfficientAT weights (MIT, downloaded once and committed through LFS), ONNX Runtime binaries pulled by `ort`, `tauri-plugin-drag` from CrabNebula, and a Windows machine for SC3.
+Material dependencies: EfficientAT weights (MIT, downloaded once and committed through LFS), ONNX Runtime binaries pulled by `ort`, `tauri-plugin-drag` from CrabNebula, and a Linux machine for SC3.
 
 ### Sequencing
 
-U1 first. U2 runs immediately after U1 and before any UI investment. U3 through U10 are engine units in dependency order and can be tested without the app. U11 is the app and depends on all engine units. U12 closes with Windows parity and the quality gate.
+U1 first. U2 runs immediately after U1 and before any UI investment. U3 through U10 are engine units in dependency order and can be tested without the app. U11 is the app and depends on all engine units. U12 closes with Linux parity and the quality gate.
 
 ---
 
@@ -390,7 +391,7 @@ U1 first. U2 runs immediately after U1 and before any UI investment. U3 through 
 | U9 | Search API | `crates/engine/src/search.rs` | U3, U7 |
 | U10 | Preview player and waveform | `crates/engine/src/player/` | U5 |
 | U11 | Desktop app | `apps/desktop/src-tauri/src/`, `apps/desktop/src/` | U2, U8, U9, U10 |
-| U12 | Windows parity and quality gate | `apps/desktop/src-tauri/tauri.conf.json`, `docs/plans/spikes/quality-gate.md` | U11 |
+| U12 | Linux parity and quality gate | `apps/desktop/src-tauri/tauri.conf.json`, `docs/plans/spikes/quality-gate.md` | U11 |
 
 ### U1. Workspace scaffold and CI
 
@@ -709,28 +710,29 @@ U1 first. U2 runs immediately after U1 and before any UI investment. U3 through 
   - Manual: removing a drive shows the offline banner and no crash.
 - **Verification:** `pnpm --dir apps/desktop test` and `cargo clippy` pass; manual flows F1 through F4 recorded as passing on macOS.
 
-### U12. Windows parity and quality gate
+### U12. Linux parity and quality gate
 
-- **Goal:** The same build works on a real Windows machine and the grouping quality gate is measured and passed on the owner's library.
+- **Goal:** The same build works on a real Linux machine and the grouping quality gate is measured and passed on the owner's library.
 - **Requirements:** R2, SC1, SC2, SC3, AE5, AE7
 - **Dependencies:** U11
 - **Files:**
   - `apps/desktop/src-tauri/tauri.conf.json`
-  - `.gitlab-ci.yml` (Windows app build job or artifact, extending the U1 Windows test job)
+  - `.gitlab-ci.yml` (pipelines by hand only)
+  - `scripts/linux.sh` (Linux checks, bundles and smoke test in local Docker)
   - `docs/plans/spikes/quality-gate.md`
   - `docs/plans/spikes/labels.csv` (owner's labeled slice)
 - **Approach:**
-  1. Build the app on Windows (or via CI) and run the manual acceptance pass: F1 on a real root, AE5, AE7, watcher on an external drive, path with Unicode and spaces.
+  1. Build the app for Linux (`scripts/linux.sh`) and run the manual acceptance pass: F1 on a real root, AE5, AE7, watcher on an external drive, path with Unicode and spaces.
   2. Fix parity bugs found; add regression tests to the engine where the bug was in engine code.
   3. Owner labels at least 300 samples across the taxonomy using the correction dropdown; export labels to CSV; run the evaluate binary; iterate on seed keywords and head training until SC1 passes; record the numbers.
   4. Owner completes one song using only this tool (SC2) and notes friction for the next slice.
 - **Execution note:** Parity and gate are evidence steps; prefer recorded manual results over new unit tests except for parity regressions.
 - **Patterns to follow:** none.
 - **Test scenarios:**
-  - Manual: full acceptance checklist on Windows with each AE marked pass or fail.
+  - Manual: full acceptance checklist on Linux with each AE marked pass or fail.
   - Manual: evaluate report shows category accuracy at or above 85 percent and loop accuracy at or above 95 percent.
-  - Regression tests added for any Windows-only engine bug.
-- **Verification:** The quality-gate note records passing SC1 numbers, the Windows checklist has no open fails, and SC2 is noted as done.
+  - Regression tests added for any Linux-only engine bug.
+- **Verification:** The quality-gate note records passing SC1 numbers, the Linux checklist has no open fails, and SC2 is noted as done.
 
 ---
 
@@ -776,4 +778,4 @@ Node must be loaded through nvm in the shell before pnpm and Tauri commands run;
 - U9: search tests and benchmark pass.
 - U10: player tests pass; AE7 manual pass.
 - U11: frontend tests pass; F1–F4 manual pass on macOS.
-- U12: Windows checklist clean; SC1 numbers recorded.
+- U12: Linux checklist clean; SC1 numbers recorded.

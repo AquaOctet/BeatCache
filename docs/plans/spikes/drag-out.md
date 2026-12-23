@@ -6,6 +6,10 @@ pointer-down handler on the main thread, Windows watchdog for a stuck modal
 drag). Covers R18, R19, AE5. Stop condition from the Goal Capsule: if a drop
 fails on either platform, stop and surface it before U11.
 
+> **2026-12-22:** Windows is parked and Linux is the second target. The Windows
+> rows below are kept for reference only. Linux drag-out is covered by AE5 in
+> `quality-gate.md`.
+
 ## What was built (throwaway)
 
 | Piece | Where | Notes |
