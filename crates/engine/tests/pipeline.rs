@@ -331,8 +331,9 @@ fn head_is_retrained_as_the_library_outgrows_the_folder_it_was_seeded_on() {
     reconcile_root(&fx.lib, fx.root).unwrap();
     let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
     pipeline.enqueue_pending().unwrap();
+    // Not necessarily all 15: a head trained on 13 is still current at 15.
     assert!(wait_for(Duration::from_secs(60), || {
-        fx.lib.vectors_at_training().unwrap() == 15
+        fx.lib.vectors_at_training().unwrap() > 0 && pipeline.is_idle()
     }));
 
     for dir in ["Bass", "FX", "Leads"] {
@@ -350,6 +351,48 @@ fn head_is_retrained_as_the_library_outgrows_the_folder_it_was_seeded_on() {
     pipeline.stop();
     let right = right_categories(&fx.lib, fx.root, &rels);
     assert!(right >= 54, "{right}/60 categories right");
+}
+
+#[test]
+fn a_folder_without_recognizable_names_finishes_and_is_categorized_later() {
+    let fx = fixture();
+    let rels = write_seeded_clips(&fx.root_dir, 60);
+    let hidden = fx.root_dir.parent().unwrap().join("later");
+    fs::create_dir_all(&hidden).unwrap();
+    for dir in ["Kicks", "Bass", "FX", "Leads"] {
+        fs::rename(fx.root_dir.join(dir), hidden.join(dir)).unwrap();
+    }
+    let kick = rels.iter().find(|r| r.starts_with("Kicks/")).unwrap();
+    fs::create_dir_all(fx.root_dir.join("Misc")).unwrap();
+    // Different content, or it would be the same sample as the kick.
+    let mut bytes = fs::read(hidden.join(kick)).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(fx.root_dir.join("Misc/001.wav"), bytes).unwrap();
+
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(
+        wait_for(Duration::from_secs(60), || {
+            count(&fx.lib, AnalysisState::Categorized) == 1
+        }),
+        "still waiting: {:?}",
+        state_counts(&fx.lib)
+    );
+    let id = sample_at(&fx.lib, fx.root, "Misc/001.wav");
+    let category = || fx.lib.get_sample(id).unwrap().unwrap().category;
+    assert_eq!(category(), None);
+
+    for dir in ["Kicks", "Bass", "FX", "Leads"] {
+        fs::rename(hidden.join(dir), fx.root_dir.join(dir)).unwrap();
+    }
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(wait_for(Duration::from_secs(60), || {
+        category().as_deref() == Some("kick")
+    }));
+    pipeline.stop();
 }
 
 #[test]

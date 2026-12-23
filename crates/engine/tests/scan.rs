@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::db::{AnalysisState, Library, ObserveOutcome, RootId, RootState};
+use engine::path::RelPath;
 use engine::scan::watcher::{notify, DebouncedEvent};
-use engine::scan::{reconcile_root, walk, ScanEvent, Watcher};
+use engine::scan::{reconcile_path, reconcile_root, walk, ScanEvent, Watcher};
 use tempfile::TempDir;
 
 struct Fixture {
@@ -413,4 +414,38 @@ fn decomposed_names_from_mac_packs_still_open_after_a_scan() {
     assert!(composed.is_some());
     reconcile_root(&lib, root).unwrap();
     assert_eq!(lib.list_samples(root, None).unwrap().len(), 1);
+}
+
+#[test]
+fn scoped_reconcile_leaves_similarly_named_siblings_alone() {
+    let f = fixture();
+    for rel in [
+        "Pack/a.wav",
+        "Pack/Sub/b.wav",
+        "Pack 2/c.wav",
+        "Pack-x.wav",
+        "Pack0/d.wav",
+        "PackZ.wav",
+    ] {
+        write_file(&f.root_dir, rel, rel.as_bytes());
+    }
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    reconcile_root(&f.lib, root).unwrap();
+
+    let scoped = |scope: &str| -> Vec<String> {
+        f.lib
+            .paths_in_scope(root, scope)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.rel_path)
+            .collect()
+    };
+    assert_eq!(scoped("").len(), 6);
+    assert_eq!(scoped("pack"), ["Pack/a.wav", "Pack/Sub/b.wav"]);
+    assert_eq!(scoped("Pack/a.wav"), ["Pack/a.wav"]);
+
+    fs::remove_dir_all(f.root_dir.join("Pack")).unwrap();
+    let report = reconcile_path(&f.lib, root, &RelPath::new("Pack"), &mut |_| {}).unwrap();
+    assert_eq!(report.missing, 2);
+    assert_eq!(rel_paths(&f.lib, root).len(), 4);
 }

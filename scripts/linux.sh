@@ -6,6 +6,8 @@
 #   scripts/linux.sh build          .deb and .AppImage into dist-linux/
 #   scripts/linux.sh smoke          installs that .deb on a bare Ubuntu, runs the
 #                                   app and drags samples into another program
+#   scripts/linux.sh load DIR       indexes DIR (read-only) in the packaged app,
+#                                   then plays, seeks, searches and drags
 #   ARCH=amd64 scripts/linux.sh ... for x86-64 PCs (emulated, slower on a Mac)
 #
 # ARCH defaults to this machine's own. JOBS (default 4) limits parallel rustc.
@@ -13,7 +15,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 mode=${1:-}
-case "$mode" in check | build | smoke) ;; *) sed -n '2,12p' "$0"; exit 2 ;; esac
+case "$mode" in check | build | smoke | load) ;; *) sed -n '2,14p' "$0"; exit 2 ;; esac
 
 arch=${ARCH:-$(docker version --format '{{.Server.Arch}}')}
 if [ "$mode" = smoke ]; then
@@ -21,6 +23,16 @@ if [ "$mode" = smoke ]; then
   exec docker run --rm --platform "linux/$arch" --shm-size 512m \
     -v "$PWD/dist-linux:/out" -v "$PWD/scripts/linux:/s:ro" \
     ubuntu:24.04 bash /s/smoke.sh "${deb#./}"
+fi
+
+if [ "$mode" = load ]; then
+  samples=$(cd "${2:?usage: scripts/linux.sh load DIR}" && pwd)
+  deb=$(cd dist-linux && ls -t ./*_"$arch".deb | head -1)
+  docker build -q --platform "linux/$arch" -t "sample-organizer-load:$arch" \
+    -f scripts/linux/Dockerfile.load scripts/linux
+  exec docker run --rm --init --platform "linux/$arch" --shm-size 1g \
+    -v "$PWD/dist-linux:/out" -v "$PWD/scripts/linux:/s:ro" -v "$samples:/samples:ro" \
+    "sample-organizer-load:$arch" bash /s/load.sh "${deb#./}"
 fi
 
 image=sample-organizer-linux:$arch

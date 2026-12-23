@@ -3,6 +3,7 @@
 // an offline banner when any root is unreachable (AE9).
 
 import { useCallback, useEffect, useState } from "react";
+import { homeDir } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, type FolderNode, type Root, type Scope } from "../lib/api";
 
@@ -136,7 +137,10 @@ export default function FolderTree({
   const pickRoot = useCallback(async () => {
     setError(null);
     try {
-      const picked = await open({ directory: true, multiple: false, title: "Add a sample root" });
+      // GTK opens on "Recent", where no folder can be chosen; macOS remembers
+      // the last folder by itself.
+      const defaultPath = navigator.userAgent.includes("Linux") ? await homeDir() : undefined;
+      const picked = await open({ directory: true, multiple: false, title: "Add a sample root", defaultPath });
       if (typeof picked !== "string") return;
       setBusy(true);
       await onAddRoot(picked);

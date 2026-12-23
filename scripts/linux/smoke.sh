@@ -21,26 +21,6 @@ for name, hz in [("a kick.wav", 60), ("bass C#.wav", 69), ("c 100% wu\u0308t.wav
     w.writeframes(b"".join(struct.pack("<h", int(
         20000 * math.exp(-i / 8000) * math.sin(2 * math.pi * hz * i / 44100))) for i in range(30000)))
 PY
-cat >/tmp/target.py <<'PY'
-import gi
-gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, Gio, Gtk
-w = Gtk.Window(title="DropTarget")
-w.set_default_size(300, 300)
-box = Gtk.EventBox()
-w.add(box)
-box.drag_dest_set(Gtk.DestDefaults.ALL, [], Gdk.DragAction.COPY)
-box.drag_dest_add_uri_targets()
-def received(_w, _c, _x, _y, data, _i, _t):
-    for uri in data.get_uris() or ["nothing"]:
-        ok = uri != "nothing" and Gio.File.new_for_uri(uri).query_exists(None)
-        print("ok" if ok else "bad", uri, flush=True)
-box.connect("drag-data-received", received)
-w.show_all()
-w.move(1250, 100)
-Gtk.main()
-PY
-
 Xvfb :9 -screen 0 1600x900x24 >/dev/null 2>&1 &
 sleep 1
 openbox >/dev/null 2>&1 &
@@ -69,7 +49,7 @@ wait_for 40 "app did not start" grep -q "queued 0 pending" /tmp/app.log
 kill "$app"; wait "$app" || true
 sqlite3 "$db" "insert into roots (path, path_key) values ('/root/Samples', '/root/samples')"
 
-python3 /tmp/target.py >/tmp/drops &
+python3 /s/drop_target.py >/tmp/drops &
 start
 wait_for 60 "samples were not analyzed" \
   query "select count(*) from samples where analysis_state in ('embedded', 'categorized')" 3

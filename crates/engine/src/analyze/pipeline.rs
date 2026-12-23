@@ -46,7 +46,7 @@ use crate::scan::ScanEvent;
 
 /// A category head is seeded from the library once at least this many
 /// labeled (corrected or keyword-seeded) embedded samples exist. Until then
-/// samples wait in `Embedded`.
+/// samples wait in `Embedded`, or end up uncategorized when indexing is over.
 pub const MIN_SEED_ROWS: usize = 8;
 
 /// Minimum spacing between two attempts to seed a head from the library
@@ -678,7 +678,8 @@ fn current_head(sh: &Shared) -> Option<Arc<CategoryHead>> {
 }
 
 /// Trains and applies a head when there is none or the stored one is
-/// outgrown, provided [`MIN_SEED_ROWS`] labeled samples exist. Serialized
+/// outgrown, provided [`MIN_SEED_ROWS`] labeled samples exist; without them
+/// an idle library is finished uncategorized. Serialized
 /// with [`PipelineHandle::retrain`].
 fn refresh_head(sh: &Shared, idle: bool) {
     let _guard = sh.training.lock().unwrap_or_else(|e| e.into_inner());
@@ -688,18 +689,34 @@ fn refresh_head(sh: &Shared, idle: bool) {
     if current_head(sh).is_some() && !head_outgrown(now, then, idle) {
         return;
     }
-    if now < MIN_SEED_ROWS as u64 {
-        return;
-    }
     let result = TrainingSet::from_library(&sh.lib).and_then(|set| {
-        if set.len() < MIN_SEED_ROWS {
-            return Ok(());
+        if set.len() >= MIN_SEED_ROWS {
+            train_and_apply(sh, &set)
+        } else if idle && current_head(sh).is_none() {
+            finish_uncertain(sh)
+        } else {
+            Ok(())
         }
-        train_and_apply(sh, &set)
     });
     if let Err(e) = result {
         eprintln!("[engine] category head refresh failed: {e}");
     }
+}
+
+/// Finishes the samples waiting in `Embedded` without a category. With
+/// nothing left to index and too few recognizable names to seed a head, they
+/// would otherwise count as waiting for good. The first head, once there is
+/// one, is applied to them like to every other sample.
+fn finish_uncertain(sh: &Shared) -> db::Result<()> {
+    let waiting = sh.lib.samples_in_states(&[AnalysisState::Embedded])?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let none: Vec<_> = waiting.iter().map(|s| (s.id, None, 0.0)).collect();
+    sh.lib.set_predictions(&none)?;
+    sh.predictions.fetch_add(1, Ordering::AcqRel);
+    sh.dirty.store(true, Ordering::Release);
+    Ok(())
 }
 
 /// Trains, persists, and installs a head, then applies it to the whole

@@ -470,14 +470,23 @@ fn path_from_row(r: &Row<'_>) -> rusqlite::Result<PathEntry> {
     })
 }
 
-/// All path rows in a root with their sample's size (scanner reconcile input).
-pub fn paths_in_root(conn: &Connection, root: RootId) -> Result<Vec<StoredPath>> {
-    let mut stmt = conn.prepare(
+/// Path rows of `scope` itself and of everything below it, with their
+/// sample's size (scanner reconcile input). Both arms use the unique index on
+/// (root_id, rel_path_key), so one changed file costs one lookup and not a
+/// read of the whole root; `0` is the character after `/`.
+pub fn paths_in_scope(conn: &Connection, root: RootId, scope: &str) -> Result<Vec<StoredPath>> {
+    let key = RelPath::new(scope).key();
+    let filter = if key.is_empty() {
+        "?2 = ''"
+    } else {
+        "(p.rel_path_key = ?2 OR (p.rel_path_key > ?2 || '/' AND p.rel_path_key < ?2 || '0'))"
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT p.sample_id, p.rel_path, p.mtime, s.size, p.present \
          FROM paths p JOIN samples s ON s.id = p.sample_id \
-         WHERE p.root_id = ?1 ORDER BY p.rel_path_key",
-    )?;
-    let rows = stmt.query_map([root.0], |r| {
+         WHERE p.root_id = ?1 AND {filter} ORDER BY p.rel_path_key",
+    ))?;
+    let rows = stmt.query_map(params![root.0, key], |r| {
         Ok(StoredPath {
             sample_id: SampleId(r.get(0)?),
             rel_path: r.get(1)?,
