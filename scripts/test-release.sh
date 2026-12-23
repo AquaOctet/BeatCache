@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Tests scripts/release.sh in seconds, without building, uploading or pushing.
+# Tests scripts/release.sh, and the lock in scripts/linux/run.sh, in seconds,
+# without building, uploading or pushing.
 #
 # The real release.sh and linux.sh run in a temporary directory that is not a
 # git repository. PATH holds only a few harmless tools and stubs for cargo,
 # pnpm, codesign, docker, git, glab and uname, so no real one of those can be
-# reached. A stub fails the test run on any call it does not expect.
+# reached. run.sh runs with its container paths moved into the same directory. A stub fails the test run on any call it does not expect.
 #
 #   scripts/test-release.sh            runs release.sh with /bin/bash (3.2 on macOS)
 #   BASH_UNDER_TEST=/path/to/bash ...  runs it with another bash
@@ -20,7 +21,7 @@ failures=0
 
 mkdir -p "$bin"
 ln -s "${BASH_UNDER_TEST:-/bin/bash}" "$bin/bash"
-for tool in basename cat cp dirname env head jq ls mkdir rm sed tail touch wc; do
+for tool in basename cat cp dirname env find grep head jq ls mkdir rm sed sh tail tee touch wc xargs; do
   ln -s "$(command -v "$tool")" "$bin/$tool"
 done
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v shasum)" >"$bin/shasum"
@@ -86,7 +87,10 @@ for arg in "$@"; do
   esac
 done
 case "$*" in
-*"run.sh check") fail_if linux-check ;;
+*"run.sh check")
+  [ -z "${QUEUED:-}" ] || echo "waiting: stub lock"
+  fail_if linux-check
+  ;;
 *"run.sh build")
   fail_if "linux-build-$arch"
   processor=$arch
@@ -103,6 +107,8 @@ case "$*" in
       echo newer >"$STATE/origin"
       ;;
     edit) echo " M src/lib.rs" >"$STATE/dirty" ;;
+    # Edited and put back: the same content, so HEAD and status show nothing.
+    revert) echo code >src/lib.rs ;;
     esac
   fi
   ;;
@@ -117,7 +123,10 @@ case "$*" in
 "fetch -q origin main --tags") ;;
 "rev-parse HEAD") cat "$STATE/head" ;;
 "rev-parse origin/main") cat "$STATE/origin" ;;
-"ls-remote --tags origin refs/tags/v9.9.9") ;;
+"ls-remote --tags origin refs/tags/v9.9.9")
+  [ "${FAIL:-}" != ls-remote ] || exit 128
+  ;;
+"ls-files -z") printf '%s\0' Cargo.toml src/lib.rs ;;
 "tag -a v9.9.9 -m Sample Organizer 9.9.9" | "push origin refs/tags/v9.9.9")
   echo "$*" >>"$STATE/published"
   ;;
@@ -138,12 +147,13 @@ EOF
 fresh() { # a new checkout, holding installers left over from an earlier build
   rm -rf "$work" "$state"
   mkdir -p "$work/scripts" "$work/docs/releases" "$work/apps/desktop/src-tauri" \
-    "$work/crates/engine/models" "$work/dist-linux" "$state"
+    "$work/crates/engine/models" "$work/dist-linux" "$work/src" "$state"
   cp "$repo/scripts/release.sh" "$repo/scripts/linux.sh" "$work/scripts/"
   chmod +x "$work/scripts/"*.sh
   printf '[workspace.package]\nversion = "9.9.9"\n' >"$work/Cargo.toml"
   echo '{"version": "9.9.9"}' >"$work/apps/desktop/src-tauri/tauri.conf.json"
   echo notes >"$work/docs/releases/v9.9.9.md"
+  echo code >"$work/src/lib.rs"
   printf '%01000000d' 0 >"$work/crates/engine/models/mn10_as.onnx"
   local file
   for file in arm64.deb aarch64.AppImage amd64.deb amd64.AppImage; do
@@ -154,10 +164,10 @@ fresh() { # a new checkout, holding installers left over from an earlier build
   : >"$state/dirty"
 }
 
-release() { # build|publish, with FAIL, EMPTY and DURING passed through
+release() { # build|publish, with FAIL, EMPTY, DURING and QUEUED passed through
   status=0
   env -i PATH="$bin" HOME="$tmp" STATE="$state" \
-    FAIL="${FAIL:-}" EMPTY="${EMPTY:-}" DURING="${DURING:-}" \
+    FAIL="${FAIL:-}" EMPTY="${EMPTY:-}" DURING="${DURING:-}" QUEUED="${QUEUED:-}" \
     "$bin/bash" "$work/scripts/release.sh" "$1" >"$state/output" 2>&1 || status=$?
   if [ -e "$state/unexpected" ]; then
     cat "$state/unexpected" >&2
@@ -228,7 +238,7 @@ for arch in arm64 amd64; do
   check "no leftover installer is taken" no_stale_installer
 done
 
-for change in newer-main edit; do
+for change in newer-main edit revert; do
   echo "the checkout changes during the build: $change"
   fresh
   DURING=$change release build
@@ -239,6 +249,115 @@ for change in newer-main edit; do
   check "publish refuses" failed
   check "nothing is uploaded or tagged" nothing_published
 done
+
+echo "a step waits for the Linux lock"
+fresh
+QUEUED=1 release build
+check "build succeeds" succeeded
+check "says so on screen" says "waiting: stub lock"
+
+echo "origin cannot be asked whether the tag exists"
+fresh
+FAIL=ls-remote release build
+check "build fails" failed
+check "no commit is recorded" not_recorded
+fresh
+release build
+FAIL=ls-remote release publish
+check "publish fails" failed
+check "nothing is uploaded or tagged" nothing_published
+
+# Two containers share the /work volume of one architecture. Here both are the
+# real run.sh, with /work, /src and /out moved into directories of this test.
+echo "two Linux runs share the work volume"
+box=$tmp/box
+mkdir -p "$box/bin" "$box/work" "$box/a/src" "$box/a/out" "$box/b/src" "$box/b/out"
+for tool in bash cat cp find mkdir rm; do
+  ln -s "$(command -v "$tool")" "$box/bin/$tool"
+done
+if command -v flock >/dev/null; then
+  ln -s "$(command -v flock)" "$box/bin/flock"
+else
+  # macOS has no flock command; this takes the same kernel lock on the same fd.
+  cat >"$box/bin/flock" <<EOF
+#!/bin/sh
+[ "\$1" = -n ] && { mode=6; shift; } || mode=2
+exec "$(command -v perl)" -e 'open(F, ">&=", \$ARGV[0]) && flock(F, \$ARGV[1]) or exit 1' "\$1" \$mode
+EOF
+fi
+cat >"$box/bin/rsync" <<'EOF'
+#!/usr/bin/env bash
+# Stands in for "rsync ... --delete SOURCE/ TARGET/".
+while [ $# -gt 2 ]; do shift; done
+mkdir -p "$2" && cp -R "$1". "$2"
+EOF
+cat >"$box/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat >"$box/bin/pnpm" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+*install*)
+  echo installing
+  [ -z "${GATE:-}" ] || read -r _ <"$GATE"
+  ;;
+*"--bundles deb" | *"--bundles appimage")
+  kind=${!#}
+  mkdir -p "$CARGO_TARGET_DIR/release/bundle/$kind"
+  extension=deb
+  [ "$kind" = deb ] || extension=AppImage
+  cat source >"$CARGO_TARGET_DIR/release/bundle/$kind/App.$extension"
+  ;;
+esac
+EOF
+chmod +x "$box/bin/rsync" "$box/bin/cargo" "$box/bin/pnpm"
+[ -L "$box/bin/flock" ] || chmod +x "$box/bin/flock"
+for run in a b; do
+  echo "from $run" >"$box/$run/src/source"
+  sed -e "s#/work#$box/work#g" -e "s# /src/# $box/$run/src/#g" -e "s#/out/#$box/$run/out/#g" \
+    "$repo/scripts/linux/run.sh" >"$box/$run/run.sh"
+  mkfifo "$box/$run/log"
+done
+mkfifo "$box/gate"
+inside() { env -i PATH="$box/bin" HOME="$box" GATE="${GATE:-}" "$box/bin/bash" "$box/$1/run.sh" "$2" >"$box/$1/log" 2>&1; }
+until_line() { # fd, pattern...: reads until a line matches one of them
+  local fd=$1 line pattern
+  shift
+  while IFS= read -r line <&"$fd"; do
+    for pattern in "$@"; do
+      # shellcheck disable=SC2053 # a pattern on purpose
+      if [[ "$line" == $pattern ]]; then
+        echo "$line"
+        return
+      fi
+    done
+  done
+}
+
+# a builds, and stops between copying its source and building it.
+GATE=$box/gate inside a build &
+first=$!
+exec 3<"$box/a/log"
+until_line 3 installing >/dev/null
+# b checks meanwhile: it either starts to work or says that it waits.
+inside b check &
+second=$!
+exec 4<"$box/b/log"
+reached=$(until_line 4 installing 'waiting*')
+echo >"$box/gate"
+cat <&3 >/dev/null &
+cat <&4 >/dev/null &
+status=0
+wait "$first" || status=$?
+check "the first run succeeds" succeeded
+status=0
+wait "$second" || status=$?
+wait
+exec 3<&- 4<&-
+check "the second run succeeds" succeeded
+check "the second run says that it waits" [ "${reached%%:*}" = waiting ]
+check "the first run builds its own source" [ "$(cat "$box/a/out/App.deb")" = "from a" ]
 
 if [ "$failures" != 0 ]; then
   echo "test-release: $failures checks failed" >&2

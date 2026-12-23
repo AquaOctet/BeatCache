@@ -30,10 +30,15 @@ preflight() {
   [ "$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)" = "$version" ] ||
     die "tauri.conf.json does not say $version"
   [ -s "docs/releases/$tag.md" ] || die "docs/releases/$tag.md is missing"
-  [ -z "$(git status --porcelain)" ] || die "there are uncommitted changes"
+  local changes existing
+  changes=$(git status --porcelain)
+  [ -z "$changes" ] || die "there are uncommitted changes"
   git fetch -q origin main --tags
   [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || die "HEAD is not origin/main"
-  [ -z "$(git ls-remote --tags origin "refs/tags/$tag")" ] || die "$tag already exists"
+  # On a line of its own: a failure here must not read as "no such tag".
+  existing=$(git ls-remote --tags origin "refs/tags/$tag") ||
+    die "could not ask origin whether $tag exists"
+  [ -z "$existing" ] || die "$tag already exists"
 }
 
 macos() {
@@ -64,11 +69,13 @@ step() { # name, command...
   # Not "if (...)": bash ignores set -e in everything run as a condition, so a
   # function would go on after a failed command.
   set +e
+  # Lines starting "waiting: " also reach the screen, so a queued step does not
+  # look hung.
   (
     set -e
     "$@"
-  ) >"$log" 2>&1
-  status=$?
+  ) 2>&1 | tee "$log" | grep --line-buffered '^waiting: ' >&2
+  status=${PIPESTATUS[0]}
   set -e
   if [ "$status" != 0 ]; then
     tail -30 "$log" >&2
@@ -79,10 +86,11 @@ step() { # name, command...
 
 build() {
   preflight
-  local commit changes
+  local commit changes touched
   commit=$(git rev-parse HEAD)
   rm -rf "$out"
   mkdir "$out"
+  : >"$out/started"
   step macos macos
   step linux-check env ARCH=arm64 scripts/linux.sh check
   step linux-arm64 linux arm64 aarch64
@@ -91,8 +99,12 @@ build() {
   # Every step reads the checkout as it is then. publish only accepts a build
   # that has a recorded commit, so record it only if the checkout held still.
   changes=$(git status --porcelain)
-  [ "$(git rev-parse HEAD)" = "$commit" ] && [ -z "$changes" ] ||
+  # A file changed and put back leaves no trace there, only a newer time.
+  touched=$(git ls-files -z | xargs -0 sh -c 'find "$@" -prune -newer "$0"' "$out/started")
+  if [ "$(git rev-parse HEAD)" != "$commit" ] || [ -n "$changes$touched" ]; then
+    [ -z "$touched" ] || printf 'written during the build:\n%s\n' "$touched" >&2
     die "the checkout changed during the build; run: scripts/release.sh build"
+  fi
   echo "$commit" >"$out/commit"
 }
 
