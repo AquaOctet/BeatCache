@@ -17,7 +17,7 @@ describe("SimilarPanel", () => {
 
   it("previews on a click and drags only once the pointer moves", async () => {
     const onPreview = vi.fn();
-    const onDrag = vi.fn();
+    const onDrag = vi.fn(() => Promise.resolve());
     render(
       <SimilarPanel
         reference={row(1, "ref.wav")}
@@ -41,6 +41,6 @@ describe("SimilarPanel", () => {
 
     fireEvent.pointerDown(near, { button: 0, buttons: 1, clientX: 10, clientY: 10 });
     fireEvent.pointerMove(window, { buttons: 1, clientX: 30, clientY: 10 });
-    expect(onDrag).toHaveBeenCalledExactlyOnceWith(["/s/near.wav"]);
+    expect(onDrag).toHaveBeenCalledExactlyOnceWith(["/s/near.wav"], expect.any(Number));
   });
 });

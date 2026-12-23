@@ -103,10 +103,13 @@ const click = (el: HTMLElement, init = {}) => {
   press(el, init);
   release();
 };
+const move = (clientX = 60) => fireEvent.pointerMove(window, { buttons: 1, clientX, clientY: 10 });
 const dragOut = (el: HTMLElement) => {
   press(el);
-  fireEvent.pointerMove(window, { buttons: 1, clientX: 60, clientY: 10 });
+  move();
 };
+/** The files of every native drag asked for. */
+const drags = (): string[][] => callsOf("start_drag").map((c) => c.paths);
 const similarPanel = () => screen.getByRole("complementary", { name: "Similar sounds" });
 const waveformName = () => document.querySelector(".waveform-name")?.textContent;
 
@@ -186,7 +189,7 @@ describe("identical files in two folders (DESKTOP-02)", () => {
     render(<App />);
     const first = await row("a/k.wav");
     dragOut(first);
-    await waitFor(() => expect(callsOf("start_drag")).toEqual([{ paths: ["/lib/a/k.wav"] }]));
+    await waitFor(() => expect(drags()).toEqual([["/lib/a/k.wav"]]));
     expect(first).toHaveAttribute("aria-selected", "true");
     expect(await row("b/k.wav")).toHaveAttribute("aria-selected", "false");
     expect(callsOf("play")).toEqual([{ sample: 1, start: 0 }]);
@@ -254,7 +257,7 @@ describe("changing the listing (DESKTOP-04)", () => {
     click(await row("Drums/a.wav"), { ctrlKey: true });
     click(await row("Drums/c.wav"), { ctrlKey: true });
     dragOut(await row("Drums/a.wav"));
-    await waitFor(() => expect(callsOf("start_drag")).toEqual([{ paths: ["/lib/Drums/a.wav", "/lib/Drums/c.wav"] }]));
+    await waitFor(() => expect(drags()).toEqual([["/lib/Drums/a.wav", "/lib/Drums/c.wav"]]));
   });
 });
 
@@ -311,6 +314,41 @@ describe("dragging files that are gone (DESKTOP-07)", () => {
   });
 });
 
+describe("a drag whose files are still being checked", () => {
+  it.each([
+    ["the button is released", release],
+    ["another press begins", () => fireEvent.pointerDown(document.body, { button: 0, buttons: 1 })],
+    ["the window loses focus", () => fireEvent.blur(window)],
+  ])("is called off when %s", async (_, end) => {
+    listing = [sample(1, "a.wav")];
+    let finish = () => {};
+    answers.start_drag = () => new Promise((done) => (finish = () => done({ count: 0, skipped: [] })));
+    render(<App />);
+    dragOut(await row("a.wav"));
+    await waitFor(() => expect(drags()).toHaveLength(1));
+    expect(callsOf("cancel_drag")).toEqual([]);
+    end();
+    const { press: number } = callsOf("start_drag")[0];
+    expect(number).toBeGreaterThan(0);
+    expect(callsOf("cancel_drag")).toEqual([{ press: number }]);
+    await act(async () => finish());
+    end();
+    expect(callsOf("cancel_drag")).toHaveLength(1);
+  });
+
+  it("gives every press a higher number", async () => {
+    listing = [sample(1, "a.wav")];
+    neighbors = [sample(2, "near.wav")];
+    render(<App />);
+    dragOut(await row("a.wav"));
+    release();
+    dragOut(await within(similarPanel()).findByText("near.wav"));
+    await waitFor(() => expect(drags()).toHaveLength(2));
+    const [first, second] = callsOf("start_drag").map((c) => c.press);
+    expect(second).toBeGreaterThan(first);
+  });
+});
+
 describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
   const deferRanges = () => {
     const pending: (() => void)[] = [];
@@ -340,7 +378,9 @@ describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
     await act(async () => {});
     expect(callsOf("start_drag")).toEqual([]);
     await act(async () => pending[0]());
-    expect(callsOf("start_drag").map((c) => c.paths.length)).toEqual([1501]);
+    // The button is still down, so the same drag goes on.
+    move(70);
+    await waitFor(() => expect(drags().map((d) => d.length)).toEqual([1501]));
     expect(screen.getByText(/1,501 selected/)).toBeInTheDocument();
   });
 
@@ -351,8 +391,86 @@ describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
     scrollList(1500 * 28);
     const end = await row(name(1500));
     press(end, { shiftKey: true });
-    fireEvent.pointerMove(window, { buttons: 1, clientX: 60, clientY: 10 });
-    await waitFor(() => expect(callsOf("start_drag").map((c) => c.paths.length)).toEqual([1501]));
+    move();
+    await screen.findByText(/1,501 selected/);
+    move(70);
+    await waitFor(() => expect(drags().map((d) => d.length)).toEqual([1501]));
+  });
+
+  describe("a drag given up before the answer", () => {
+    /** Rows 0 to 1500 are being looked up; `answer` ends the lookup. */
+    const lookingUp = async () => {
+      const pending = deferRanges();
+      listing = [...many(3000), sample(8000, "Drums/z.wav")];
+      render(<App />);
+      click(await row(name(0)));
+      scrollList(1500 * 28);
+      click(await row(name(1500)), { shiftKey: true });
+      await waitFor(() => expect(pending).toHaveLength(1));
+      return () => act(async () => pending.forEach((done) => done()));
+    };
+
+    it("does not replace a newer selection", async () => {
+      const answer = await lookingUp();
+      dragOut(await row(name(1505)));
+      release();
+      click(await row(name(1510)));
+      await answer();
+      expect(selectedNames()).toEqual([name(1510)]);
+      expect(drags()).toEqual([]);
+    });
+
+    it("does not start under the next press", async () => {
+      const answer = await lookingUp();
+      dragOut(await row(name(1499)));
+      release();
+      press(await row(name(1510)));
+      await answer();
+      move();
+      move(70);
+      await act(async () => {});
+      // Row 1510 is not in the range that was selected meanwhile.
+      expect(drags()).toEqual([]);
+      release();
+      dragOut(await row(name(1510)));
+      await waitFor(() => expect(drags()).toEqual([[`/lib/${name(1510)}`]]));
+    });
+
+    it("starts once when the user simply tries again", async () => {
+      const answer = await lookingUp();
+      dragOut(await row(name(1499)));
+      release();
+      dragOut(await row(name(1499)));
+      await answer();
+      move(70);
+      move(80);
+      await waitFor(() => expect(drags().map((d) => d.length)).toEqual([1501]));
+    });
+
+    it("does not select a row of the folder left behind", async () => {
+      const answer = await lookingUp();
+      dragOut(await row(name(1505)));
+      release();
+      fireEvent.click(await screen.findByText("Drums"));
+      const z = await row("Drums/z.wav");
+      await answer();
+      click(z, { ctrlKey: true });
+      dragOut(await row("Drums/z.wav"));
+      await waitFor(() => expect(drags()).toEqual([["/lib/Drums/z.wav"]]));
+    });
+
+    it.each([
+      ["the window loses focus", () => fireEvent.blur(window)],
+      ["the pointer is cancelled", () => fireEvent.pointerCancel(window)],
+    ])("ends when %s", async (_, end) => {
+      const answer = await lookingUp();
+      dragOut(await row(name(1499)));
+      end();
+      await answer();
+      move(70);
+      await act(async () => {});
+      expect(drags()).toEqual([]);
+    });
   });
 
   it("starts no drag when the lookup fails", async () => {
@@ -361,6 +479,7 @@ describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
     await selectFar(1500);
     dragOut(await row(name(1500)));
     await act(async () => fail());
+    move(70);
     expect(screen.getByText(/database is busy/)).toBeInTheDocument();
     expect(callsOf("start_drag")).toEqual([]);
   });
@@ -476,7 +595,7 @@ describe("selecting everything", () => {
     expect(await screen.findByText(/1,400 selected/)).toBeInTheDocument();
     expect(waveformName()).toBe(name(0));
     dragOut(await row(name(5)));
-    await waitFor(() => expect(callsOf("start_drag").map((c) => c.paths.length)).toEqual([1400]));
+    await waitFor(() => expect(drags().map((d) => d.length)).toEqual([1400]));
   });
 
   it("does not let a late answer replace a newer selection", async () => {
@@ -503,7 +622,7 @@ describe("selecting everything", () => {
     await selectAll(2000);
     await screen.findByText(/2,000 selected/);
     dragOut(await row(name(5)));
-    await waitFor(() => expect(callsOf("start_drag").map((c) => c.paths.length)).toEqual([2000]));
+    await waitFor(() => expect(drags().map((d) => d.length)).toEqual([2000]));
   });
 });
 
@@ -532,14 +651,14 @@ describe("pressing a row of a multi-selection (DESKTOP-11)", () => {
     expect(selectedNames()).toEqual(["b.wav"]);
     expect(callsOf("play")).toEqual([{ sample: 2, start: 0 }]);
     dragOut(await row("b.wav"));
-    await waitFor(() => expect(callsOf("start_drag")).toEqual([{ paths: ["/lib/b.wav"] }]));
+    await waitFor(() => expect(drags()).toEqual([["/lib/b.wav"]]));
   });
 
   it("drags the whole selection when the pointer moves", async () => {
     await selectAll();
     dragOut(await row("b.wav"));
     release();
-    await waitFor(() => expect(callsOf("start_drag")).toEqual([{ paths: ["/lib/a.wav", "/lib/b.wav", "/lib/c.wav"] }]));
+    await waitFor(() => expect(drags()).toEqual([["/lib/a.wav", "/lib/b.wav", "/lib/c.wav"]]));
     expect(selectedNames()).toEqual(["a.wav", "b.wav", "c.wav"]);
   });
 });

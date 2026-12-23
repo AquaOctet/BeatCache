@@ -87,8 +87,44 @@ fn pixbuf(png: &[u8]) -> Option<gdk_pixbuf::Pixbuf> {
     loader.pixbuf()
 }
 
-/// Whether the primary button is down, as far as the display can tell.
+thread_local! {
+    /// Whether the last press on the page came from a mouse or the like.
+    static PRESSED_BY_MOUSE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Notes which kind of device each press on the page comes from, for
+/// [`button_held`]. Call once, on the main thread.
+pub fn watch_presses(window: &gtk::ApplicationWindow) {
+    let Some(page) = web_view(window.upcast_ref()) else {
+        return;
+    };
+    page.connect_event(|_, event| {
+        match event.event_type() {
+            gdk::EventType::ButtonPress => {
+                let source = event.source_device().map(|d| d.source());
+                PRESSED_BY_MOUSE.set(matches!(
+                    source,
+                    Some(
+                        gdk::InputSource::Mouse
+                            | gdk::InputSource::Touchpad
+                            | gdk::InputSource::Trackpoint
+                    )
+                ));
+            }
+            gdk::EventType::TouchBegin => PRESSED_BY_MOUSE.set(false),
+            _ => {}
+        }
+        glib::Propagation::Proceed
+    });
+}
+
+/// Whether the primary button is down. The seat's pointer only knows about
+/// mouse buttons (on Wayland a pen or finger is not on it), so the answer is
+/// yes unless the press is known to come from a mouse.
 pub fn button_held(window: &gtk::ApplicationWindow) -> bool {
+    if !PRESSED_BY_MOUSE.get() {
+        return true;
+    }
     let device = window.display().default_seat().and_then(|s| s.pointer());
     let (Some(device), Some(surface)) = (device, window.window()) else {
         return true;

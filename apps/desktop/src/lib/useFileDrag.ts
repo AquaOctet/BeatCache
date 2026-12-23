@@ -2,60 +2,97 @@
 // pointer has travelled with the button held. Starting one on the press
 // itself would turn every plain click into a drag, which on Linux then stays
 // attached to the pointer until the next click.
+//
+// A drag belongs to its press. Everything up to the request to the backend
+// happens inside pointer events of that press, so nothing is left waiting
+// when it ends; a request still being worked on is then called off.
 
 import { useCallback, useEffect, useRef } from "react";
+import { api } from "./api";
 
 /** Pointer travel, in pixels, before a press on a row becomes a drag. */
 const DRAG_THRESHOLD = 5;
 
-/** Files to drag, once they are known; `null` starts no drag. */
-export type DragPaths = string[] | null | Promise<string[] | null>;
+/** Files to drag; `null` starts no drag, and "wait" asks again on the next
+ * pointer move because the selection is still being looked up. */
+export type DragPaths = string[] | null | "wait";
+
+/** Starts the native drag of a press; settles when it started or failed. */
+export type OnDrag = (paths: string[], press: number) => Promise<void>;
 
 interface Press {
   x: number;
   y: number;
-  /** Called once if the press becomes a drag. */
+  /** The pointer has travelled, so the release is not a click. */
+  moved: boolean;
   paths: () => DragPaths;
-  /** Called if the button is released first. */
+  /** Called if the button is released without having moved. */
   onClick?: () => void;
 }
 
-/** Returns a function that arms a drag from a pointer-down. */
-export function useFileDrag(onDrag: (paths: DragPaths) => void) {
+let lastPress = 0;
+/** Always higher than before, also after the page was reloaded: the backend
+ * remembers the highest press that has ended. */
+const nextPress = () => (lastPress = Math.max(lastPress + 1, Date.now()));
+
+/** `arm` prepares a drag from a pointer-down, `disarm` drops it again. */
+export function useFileDrag(onDrag: OnDrag) {
   const pending = useRef<Press | null>(null);
+  /** The press whose drag the backend is starting. */
+  const starting = useRef<number | null>(null);
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
       const p = pending.current;
       if (!p) return;
       if ((e.buttons & 1) === 0) {
-        pending.current = null;
+        end();
         return;
       }
-      if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < DRAG_THRESHOLD) return;
+      if (!p.moved && Math.hypot(e.clientX - p.x, e.clientY - p.y) < DRAG_THRESHOLD) return;
+      p.moved = true;
+      const paths = p.paths();
+      if (paths === "wait") return;
       pending.current = null;
+      if (paths === null) return;
       // The button is still down, so the native drag session can attach.
-      onDrag(p.paths());
+      const press = nextPress();
+      starting.current = press;
+      void onDrag(paths, press).finally(() => {
+        if (starting.current === press) starting.current = null;
+      });
+    };
+    const end = () => {
+      pending.current = null;
+      if (starting.current === null) return;
+      api.cancelDrag(starting.current).catch((e) => console.warn("could not call off a drag", e));
+      starting.current = null;
     };
     const onUp = () => {
       const p = pending.current;
-      pending.current = null;
-      p?.onClick?.();
-    };
-    const cancel = () => {
-      pending.current = null;
+      end();
+      if (p && !p.moved) p.onClick?.();
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("pointercancel", end);
+    window.addEventListener("blur", end);
+    // Before the rows see the press, and also for presses outside them.
+    window.addEventListener("pointerdown", end, true);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("pointercancel", end);
+      window.removeEventListener("blur", end);
+      window.removeEventListener("pointerdown", end, true);
     };
   }, [onDrag]);
 
-  return useCallback((e: { clientX: number; clientY: number }, paths: () => DragPaths, onClick?: () => void) => {
-    pending.current = { x: e.clientX, y: e.clientY, paths, onClick };
+  const arm = useCallback((e: { clientX: number; clientY: number }, paths: () => DragPaths, onClick?: () => void) => {
+    pending.current = { x: e.clientX, y: e.clientY, moved: false, paths, onClick };
   }, []);
+  const disarm = useCallback(() => {
+    pending.current = null;
+  }, []);
+  return { arm, disarm };
 }

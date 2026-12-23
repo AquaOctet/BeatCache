@@ -15,7 +15,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::Instant,
 };
 
@@ -45,7 +48,7 @@ const MAX_FILES: usize = 2000;
 /// What [`start_drag`] tells the frontend.
 #[derive(Serialize, Debug)]
 pub struct DragStarted {
-    /// Files being dragged; 0 when the button was released before the start.
+    /// Files being dragged; 0 when the press ended before the start.
     count: usize,
     /// Requested files that are not on disk and were left out.
     skipped: Vec<String>,
@@ -73,6 +76,32 @@ fn split_existing(paths: Vec<String>) -> Result<(Vec<PathBuf>, Vec<String>), Str
         });
     }
     Ok((found.into_iter().map(PathBuf::from).collect(), skipped))
+}
+
+/// The highest press that has ended. The frontend numbers its presses upwards,
+/// so a drag request of this press or an earlier one is out of date, in
+/// whichever order the two commands arrive.
+#[derive(Default)]
+struct EndedPresses(AtomicU64);
+
+impl EndedPresses {
+    fn end(&self, press: u64) {
+        self.0.fetch_max(press, Ordering::SeqCst);
+    }
+
+    fn has_ended(&self, press: u64) -> bool {
+        press <= self.0.load(Ordering::SeqCst)
+    }
+}
+
+static ENDED: EndedPresses = EndedPresses(AtomicU64::new(0));
+
+/// Calls off the drag of a press that has ended, if it has not started yet:
+/// checking the files can take long on a sleeping drive, and the drag must not
+/// start under a later press.
+#[tauri::command]
+pub fn cancel_drag(press: u64) {
+    ENDED.end(press);
 }
 
 /// Whether the primary mouse button is down now. The user may have let go
@@ -105,6 +134,7 @@ pub async fn start_drag<R: Runtime>(
     app: AppHandle<R>,
     window: Window<R>,
     paths: Vec<String>,
+    press: u64,
 ) -> Result<DragStarted, String> {
     let (files, skipped) = split_existing(paths)?;
     let count = files.len();
@@ -122,7 +152,7 @@ pub async fn start_drag<R: Runtime>(
     let (started_tx, started_rx) = mpsc::channel::<Result<bool, String>>();
     let emitter = window.clone();
     app.run_on_main_thread(move || {
-        if !button_held(&window) {
+        if ENDED.has_ended(press) || !button_held(&window) {
             let _ = started_tx.send(Ok(false));
             return;
         }
@@ -164,7 +194,7 @@ pub async fn start_drag<R: Runtime>(
         .recv()
         .map_err(|_| "main thread dropped the drag request".to_string())??;
     if !dragging {
-        eprintln!("[drag] button released before the drag could start");
+        eprintln!("[drag] the press ended before the drag could start");
         return Ok(DragStarted {
             count: 0,
             skipped: Vec::new(),
@@ -231,6 +261,17 @@ mod watchdog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drag_ends_with_its_press_in_either_order() {
+        let ended = EndedPresses::default();
+        assert!(!ended.has_ended(7));
+        ended.end(7);
+        assert!(ended.has_ended(7) && ended.has_ended(6));
+        // The next press is not affected, also by a late end of an older one.
+        ended.end(5);
+        assert!(!ended.has_ended(8) && ended.has_ended(7));
+    }
 
     #[test]
     fn missing_files_are_left_out_and_named() {

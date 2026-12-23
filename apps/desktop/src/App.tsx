@@ -20,7 +20,7 @@ import {
   type ScopeSummary,
   type Sort,
 } from "./lib/api";
-import type { DragPaths } from "./lib/useFileDrag";
+import type { OnDrag } from "./lib/useFileDrag";
 import FolderTree from "./components/FolderTree";
 import FilterBar from "./components/FilterBar";
 import SampleList from "./components/SampleList";
@@ -100,12 +100,11 @@ export default function App() {
   const [reference, setReference] = usePicked(rows);
   /** What the waveform shows: the last sample picked or previewed. */
   const [current, setCurrent] = usePicked(rows);
-  /** The same, for code that runs after an await. */
+  /** The same, for code that runs later than the render it was made in. */
   const latestSelection = useRef(selected);
   /** The lookup whose answer becomes the selection; null once superseded. */
   const wanted = useRef<Lookup | null>(null);
-  /** Settles when no lookup is running any more; false if the last failed. */
-  const lookingUp = useRef<Promise<boolean> | null>(null);
+  const lookingUp = useRef(false);
   const [selecting, setSelecting] = useState(false);
   const [playingId, setPlayingId] = useState<number | null>(null);
   /** Where and when the current playback started, for the playhead. */
@@ -381,39 +380,30 @@ export default function App() {
   // part of it. One lookup runs at a time: holding Shift+Arrow asks for many,
   // and only the last one matters.
   const lookUp = useCallback(
-    (lookup: Lookup) => {
+    async (lookup: Lookup) => {
       wanted.current = lookup;
       setSelecting(true);
       if (lookingUp.current) return;
-      const work = async () => {
-        let ok = true;
-        while (wanted.current) {
-          const current: Lookup = wanted.current;
-          try {
-            const next = await current.run();
-            ok = next !== null || wanted.current !== current;
-            if (wanted.current !== current) continue;
-            if (next) replaceSelection(next);
-            else current.onGone?.();
-          } catch (e) {
-            ok = wanted.current !== current;
-            if (!ok) setLastError(String(e));
-          }
-          if (wanted.current === current) wanted.current = null;
-          if (!wanted.current) setSelecting(false);
+      lookingUp.current = true;
+      while (wanted.current) {
+        const current: Lookup = wanted.current;
+        try {
+          const next = await current.run();
+          if (wanted.current !== current) continue;
+          if (next) replaceSelection(next);
+          else current.onGone?.();
+        } catch (e) {
+          if (wanted.current === current) setLastError(String(e));
         }
-        lookingUp.current = null;
-        return ok;
-      };
-      lookingUp.current = work();
+        if (wanted.current === current) wanted.current = null;
+        if (!wanted.current) setSelecting(false);
+      }
+      lookingUp.current = false;
     },
     [replaceSelection],
   );
 
-  const settledSelection = useCallback(
-    async () => ((await (lookingUp.current ?? true)) ? latestSelection.current : null),
-    [],
-  );
+  const currentSelection = useCallback(() => (wanted.current ? "wait" : latestSelection.current), []);
 
   /** Keys of the rows from index `a` to `b`, if all are loaded and current. */
   const currentKeys = useCallback(
@@ -449,7 +439,7 @@ export default function App() {
         return;
       }
       const q = query.current;
-      lookUp({
+      void lookUp({
         run: async () => {
           const found = await api.listingRange(q, from, to);
           return found && add(found);
@@ -471,19 +461,17 @@ export default function App() {
       return;
     }
     const q = query.current;
-    lookUp({ run: async () => new Set(await api.listingAll(q)) });
+    void lookUp({ run: async () => new Set(await api.listingAll(q)) });
   }, [rows, currentKeys, lookUp, replaceSelection]);
 
-  const onDrag = useCallback(async (dragged: DragPaths) => {
+  const onDrag = useCallback<OnDrag>(async (paths, press) => {
     try {
-      const paths = await dragged;
-      if (paths === null) return;
       if (paths.length > MAX_DRAG_FILES) {
         const n = (count: number) => count.toLocaleString("en-US");
         setLastError(`Nothing was dragged: ${n(paths.length)} files are selected, and at most ${n(MAX_DRAG_FILES)} can be dragged at once.`);
         return;
       }
-      const { skipped } = await api.startDrag(paths);
+      const { skipped } = await api.startDrag(paths, press);
       if (skipped.length > 0) setLastError(skippedMessage(skipped));
     } catch (e) {
       setLastError(`Drag failed: ${String(e)}`);
@@ -597,7 +585,7 @@ export default function App() {
           onSelect={onSelect}
           onSelectRange={onSelectRange}
           onSelectAll={onSelectAll}
-          settledSelection={settledSelection}
+          currentSelection={currentSelection}
           onDrag={onDrag}
           onVisibleRange={onVisibleRange}
           onCorrect={onCorrect}

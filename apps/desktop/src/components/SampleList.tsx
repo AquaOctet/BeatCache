@@ -15,7 +15,7 @@ import {
   type Sort,
   type SortKey,
 } from "../lib/api";
-import { useFileDrag, type DragPaths } from "../lib/useFileDrag";
+import { useFileDrag, type OnDrag } from "../lib/useFileDrag";
 
 export interface SampleListProps {
   /**
@@ -47,8 +47,8 @@ export interface SampleListProps {
     onRestart: () => void,
   ) => void;
   onSelectAll: () => void;
-  /** The selection once no lookup is running; null if the lookup failed. */
-  settledSelection: () => Promise<Set<string> | null>;
+  /** The selection as of now, or "wait" while it is being looked up. */
+  currentSelection: () => Set<string> | "wait";
   /** First and last row index currently rendered; the app loads those rows. */
   onVisibleRange?: (start: number, end: number) => void;
   onCorrect: (sampleId: number, category: string | null) => void;
@@ -58,7 +58,7 @@ export interface SampleListProps {
   retraining?: boolean;
   onStop: () => void;
   /** Starts the native drag; the pointer is moving with the button held. */
-  onDrag: (paths: DragPaths) => void;
+  onDrag: OnDrag;
   /** Scroll viewport size before layout; used by tests under jsdom. */
   initialRect?: { width: number; height: number };
 }
@@ -99,7 +99,7 @@ export default function SampleList(props: SampleListProps) {
     onSelect,
     onSelectRange,
     onSelectAll,
-    settledSelection,
+    currentSelection,
     onVisibleRange,
     onCorrect,
     onAnalyzeNow,
@@ -111,7 +111,7 @@ export default function SampleList(props: SampleListProps) {
   } = props;
   const parentRef = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<ListingPos | null>(null);
-  const armDrag = useFileDrag(onDrag);
+  const { arm: armDrag, disarm: disarmDrag } = useFileDrag(onDrag);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -146,9 +146,12 @@ export default function SampleList(props: SampleListProps) {
   const hadRows = useRef(false);
   useEffect(() => {
     if (rows.length > 0 && !hadRows.current && parentRef.current) parentRef.current.scrollTop = 0;
-    if (rows.length === 0) anchorRef.current = null;
+    if (rows.length === 0) {
+      anchorRef.current = null;
+      disarmDrag();
+    }
     hadRows.current = rows.length > 0;
-  }, [rows.length]);
+  }, [rows.length, disarmDrag]);
 
   const selectIndex = useCallback(
     (index: number, mode: "single" | "toggle" | "range", autoPlay: boolean) => {
@@ -164,6 +167,7 @@ export default function SampleList(props: SampleListProps) {
       } else if (mode === "range" && anchorRef.current !== null) {
         onSelectRange(selected, anchorRef.current, { index, row }, autoPlay, () => {
           anchorRef.current = { index, row };
+          disarmDrag();
         });
         return;
       } else {
@@ -172,7 +176,7 @@ export default function SampleList(props: SampleListProps) {
       }
       onSelect(next, row, autoPlay);
     },
-    [rows, selected, onSelect, onSelectRange],
+    [rows, selected, onSelect, onSelectRange, disarmDrag],
   );
 
   const handlePointerDown = (index: number) => (e: PointerEvent<HTMLDivElement>) => {
@@ -193,32 +197,22 @@ export default function SampleList(props: SampleListProps) {
 
     // KTD8: the native drag needs the button held, so it is armed here and
     // started from the first pointer move past the threshold.
+    // The whole selection, but only if it turns out to contain this row.
+    const wholeSelection = () => {
+      const now = currentSelection();
+      if (now === "wait") return now;
+      return now.has(key) ? toPaths(now) : null;
+    };
     if (range) {
       selectIndex(index, "range", false);
-      // Part of the range may still be on its way.
-      armDrag(e, async () => {
-        const settled = await settledSelection();
-        return settled && toPaths(settled);
-      });
+      armDrag(e, wholeSelection);
       return;
     }
     if (selecting) {
-      if (toggle) {
-        selectIndex(index, "toggle", false);
-        return;
-      }
-      // Whether this row belongs to the selection is not known yet, so a drag
-      // waits for the answer and only a click replaces the selection.
-      armDrag(
-        e,
-        async () => {
-          const settled = await settledSelection();
-          if (settled === null || settled.has(key)) return settled && toPaths(settled);
-          selectOnly(false);
-          return toPaths([key]);
-        },
-        () => selectOnly(true),
-      );
+      // Whether this row belongs to the selection is not known yet, so only a
+      // click replaces it.
+      if (toggle) selectIndex(index, "toggle", false);
+      else armDrag(e, wholeSelection, () => selectOnly(true));
       return;
     }
 

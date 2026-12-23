@@ -60,7 +60,7 @@ export interface ListingPos {
 export const MAX_DRAG_FILES = 2000;
 
 export interface DragStarted {
-  /** Files being dragged; 0 when the button was released before the start. */
+  /** Files being dragged; 0 when the press ended before the start. */
   count: number;
   /** Requested files that are not on disk and were left out. */
   skipped: string[];
@@ -282,7 +282,9 @@ export const api = {
   analyzeNow: (sample: number) => invoke<void>("analyze_now", { sample }),
 
   /** Native drag-out (KTD8): call synchronously from a pointer-down handler. */
-  startDrag: (paths: string[]) => invoke<DragStarted>("start_drag", { paths }),
+  startDrag: (paths: string[], press: number) => invoke<DragStarted>("start_drag", { paths, press }),
+  /** The press has ended: a drag of it that has not started yet must not. */
+  cancelDrag: (press: number) => invoke<void>("cancel_drag", { press }),
 
   subscribeProgress: (onEvent: (event: ProgressEvent) => void) => {
     const channel = new Channel<ProgressEvent>();
