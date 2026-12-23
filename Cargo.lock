@@ -911,6 +911,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-drag",
  "tauri-plugin-opener",
+ "tempfile",
  "windows 0.52.0",
 ]
 

@@ -4,18 +4,22 @@
 // attached to the pointer until the next click.
 
 import { useCallback, useEffect, useRef } from "react";
-import { api } from "./api";
 
 /** Pointer travel, in pixels, before a press on a row becomes a drag. */
 const DRAG_THRESHOLD = 5;
 
-const startNativeDrag = (paths: string[]) => {
-  api.startDrag(paths).catch((err) => console.warn("drag failed", err));
-};
+interface Press {
+  x: number;
+  y: number;
+  /** Called once if the press becomes a drag. */
+  paths: () => string[];
+  /** Called if the button is released first. */
+  onClick?: () => void;
+}
 
-/** Returns a function that arms a drag of `paths` from a pointer-down. */
-export function useFileDrag(onDrag: (paths: string[]) => void = startNativeDrag) {
-  const pending = useRef<{ x: number; y: number; paths: string[] } | null>(null);
+/** Returns a function that arms a drag from a pointer-down. */
+export function useFileDrag(onDrag: (paths: string[]) => void) {
+  const pending = useRef<Press | null>(null);
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
@@ -28,22 +32,27 @@ export function useFileDrag(onDrag: (paths: string[]) => void = startNativeDrag)
       if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < DRAG_THRESHOLD) return;
       pending.current = null;
       // The button is still down, so the native drag session can attach.
-      onDrag(p.paths);
+      onDrag(p.paths());
+    };
+    const onUp = () => {
+      const p = pending.current;
+      pending.current = null;
+      p?.onClick?.();
     };
     const cancel = () => {
       pending.current = null;
     };
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", cancel);
+    window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", cancel);
     return () => {
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", cancel);
+      window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", cancel);
     };
   }, [onDrag]);
 
-  return useCallback((e: { clientX: number; clientY: number }, paths: string[]) => {
-    pending.current = { x: e.clientX, y: e.clientY, paths };
+  return useCallback((e: { clientX: number; clientY: number }, paths: () => string[], onClick?: () => void) => {
+    pending.current = { x: e.clientX, y: e.clientY, paths, onClick };
   }, []);
 }

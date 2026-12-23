@@ -44,6 +44,19 @@ export interface Page {
   total: number;
 }
 
+/** A row and where it stands in the listing. */
+export interface ListingPos {
+  index: number;
+  row: SampleRow;
+}
+
+export interface DragStarted {
+  /** Files being dragged. */
+  count: number;
+  /** Requested files that are not on disk and were left out. */
+  skipped: string[];
+}
+
 export interface ScopeSummary {
   total: number;
   analyzed: number;
@@ -220,6 +233,19 @@ export const api = {
   search: (scope: Scope, filter: FilterState, sort: Sort, offset: number, limit: number) =>
     invoke<Page>("search", { scope, filter: toEngineFilter(filter), sort, offset, limit }),
 
+  /** Keys (see `rowKey`) of every row from `from` to `to`, loaded or not. */
+  listingRange: async (scope: Scope, filter: FilterState, sort: Sort, from: ListingPos, to: ListingPos) => {
+    const pos = ({ index, row }: ListingPos) => ({ index, root: row.rootId, relPath: row.relPath });
+    const paths = await invoke<[number, string][]>("listing_range", {
+      scope,
+      filter: toEngineFilter(filter),
+      sort,
+      from: pos(from),
+      to: pos(to),
+    });
+    return paths.map(([rootId, relPath]) => rowKey({ rootId, relPath }));
+  },
+
   scopeSummary: (scope: Scope) => invoke<ScopeSummary>("scope_summary", { scope }),
 
   similar: (reference: number, scope: Scope, k: number) =>
@@ -241,7 +267,7 @@ export const api = {
   analyzeNow: (sample: number) => invoke<void>("analyze_now", { sample }),
 
   /** Native drag-out (KTD8): call synchronously from a pointer-down handler. */
-  startDrag: (paths: string[]) => invoke<number>("start_drag", { paths }),
+  startDrag: (paths: string[]) => invoke<DragStarted>("start_drag", { paths }),
 
   subscribeProgress: (onEvent: (event: ProgressEvent) => void) => {
     const channel = new Channel<ProgressEvent>();
@@ -250,8 +276,20 @@ export const api = {
   },
 };
 
+/** What identifies a row: its file path. Identical files in two folders are
+ * two rows that share one `sampleId`. */
+export function rowKey(row: Pick<SampleRow, "rootId" | "relPath">): string {
+  return `${row.rootId}/${row.relPath}`;
+}
+
+/** Absolute path of the row with this key; null when its root is gone. */
+export function keyPath(roots: Map<number, Root>, key: string): string | null {
+  const slash = key.indexOf("/");
+  return absolutePath(roots, { rootId: Number(key.slice(0, slash)), relPath: key.slice(slash + 1) });
+}
+
 /** Absolute path of a row, for drag-out; roots store forward slashes. */
-export function absolutePath(roots: Map<number, Root>, row: SampleRow): string | null {
+export function absolutePath(roots: Map<number, Root>, row: Pick<SampleRow, "rootId" | "relPath">): string | null {
   const root = roots.get(row.rootId);
   if (!root) return null;
   const base = root.path.endsWith("/") ? root.path.slice(0, -1) : root.path;

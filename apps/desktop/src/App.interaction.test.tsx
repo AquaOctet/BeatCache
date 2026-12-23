@@ -1,0 +1,338 @@
+// The whole app against a fake engine at the IPC boundary, so the real list,
+// panels, drag hook, and dialog plugin code run.
+
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "./App";
+import type { ProgressEvent, SampleRow } from "./lib/api";
+
+type Args = Record<string, any>;
+
+const sample = (sampleId: number, relPath: string, rootId = 1): SampleRow => ({
+  sampleId,
+  rootId,
+  relPath,
+  name: relPath.split("/").pop() as string,
+  state: "analyzed",
+  category: null,
+  duration: 1,
+  bpm: null,
+  key: null,
+  loudnessLufs: null,
+  brightness: null,
+  isLoop: false,
+});
+
+let listing: SampleRow[];
+let neighbors: SampleRow[];
+let calls: [string, Args][];
+let answers: Record<string, (args: Args) => unknown>;
+let emit: (ev: ProgressEvent) => void;
+
+const callsOf = (cmd: string) => calls.filter((c) => c[0] === cmd).map((c) => c[1]);
+const inScope = (scope: Args) =>
+  listing.filter(
+    (r) => (scope.root === null || r.rootId === scope.root) && (!scope.folder || r.relPath.startsWith(`${scope.folder}/`)),
+  );
+
+beforeEach(() => {
+  listing = [];
+  neighbors = [];
+  calls = [];
+  answers = {
+    list_roots: () => [{ id: 1, path: "/lib", state: "available" }],
+    folder_tree: ({ prefix }) =>
+      prefix ? [] : ["Drums", "Synths"].map((name) => ({ name, path: name, sampleCount: 1, waiting: 0, analyzed: 1, failed: 0, missing: 0 })),
+    categories: () => [],
+    search: ({ scope, offset, limit }) => {
+      const all = inScope(scope);
+      return { rows: all.slice(offset, offset + limit), total: all.length };
+    },
+    listing_range: ({ scope, from, to }) => {
+      const [a, b] = [from.index, to.index].sort((x: number, y: number) => x - y);
+      return inScope(scope)
+        .slice(a, b + 1)
+        .map((r) => [r.rootId, r.relPath]);
+    },
+    scope_summary: () => ({ total: 0, analyzed: 0 }),
+    sample_detail: () => ({ hasVector: true, state: "analyzed" }),
+    similar: () => ({ neighbors: neighbors.map((row, i) => ({ row, distance: i / 10 })), excludedWithoutVector: 0 }),
+    peaks: () => [],
+    player_state: () => ({ playing: "x" }),
+    start_drag: ({ paths }) => ({ count: paths.length, skipped: [] }),
+    subscribe_progress: ({ channel }) => {
+      emit = (ev) => act(() => channel.onmessage(ev));
+    },
+  };
+  mockIPC((cmd, args) => {
+    calls.push([cmd, args as Args]);
+    return answers[cmd]?.(args as Args);
+  });
+  // jsdom has no layout: give the list a height and make it scrollable.
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(900);
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(600);
+  vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: Element) {
+    return parseInt((this.firstElementChild as HTMLElement | null)?.style.height || "600");
+  });
+  Element.prototype.scrollTo = function (this: Element, options?: ScrollToOptions | number) {
+    if (typeof options === "object" && options.top !== undefined) scrollList(options.top, this);
+  } as typeof Element.prototype.scrollTo;
+});
+afterEach(() => vi.restoreAllMocks());
+
+const list = () => screen.getByTestId("sample-list-body");
+function scrollList(top: number, el: Element = list()) {
+  el.scrollTop = top;
+  fireEvent.scroll(el);
+}
+/** The list row showing this path. */
+const row = async (relPath: string) =>
+  (await waitFor(() => within(list()).getByTitle(relPath))).closest("[role=row]") as HTMLElement;
+const selectedNames = () =>
+  within(list())
+    .getAllByRole("row")
+    .filter((r) => r.getAttribute("aria-selected") === "true")
+    .map((r) => r.querySelector(".col-name")?.textContent);
+const press = (el: HTMLElement, init = {}) =>
+  fireEvent.pointerDown(el, { button: 0, buttons: 1, clientX: 10, clientY: 10, ...init });
+const release = () => fireEvent.pointerUp(window, { button: 0, buttons: 0, clientX: 10, clientY: 10 });
+const click = (el: HTMLElement, init = {}) => {
+  press(el, init);
+  release();
+};
+const dragOut = (el: HTMLElement) => {
+  press(el);
+  fireEvent.pointerMove(window, { buttons: 1, clientX: 60, clientY: 10 });
+};
+const similarPanel = () => screen.getByRole("complementary", { name: "Similar sounds" });
+const waveformName = () => document.querySelector(".waveform-name")?.textContent;
+
+describe("identical files in two folders (DESKTOP-02)", () => {
+  beforeEach(() => {
+    listing = [sample(1, "a/k.wav"), sample(2, "a/m.wav"), sample(1, "b/k.wav"), sample(3, "b/z.wav")];
+  });
+
+  it("steps through every row with the arrow keys", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<App />);
+    await row("a/k.wav");
+    const seen = listing.map(() => {
+      fireEvent.keyDown(list(), { key: "ArrowDown" });
+      return list().querySelector(".sample-row.focused .col-name")?.getAttribute("title");
+    });
+    expect(seen).toEqual(["a/k.wav", "a/m.wav", "b/k.wav", "b/z.wav"]);
+    expect(errors.mock.calls.filter(([text]) => String(text).includes("same key"))).toEqual([]);
+  });
+
+  it("selects and drags the copy that was pressed", async () => {
+    render(<App />);
+    const first = await row("a/k.wav");
+    dragOut(first);
+    expect(callsOf("start_drag")).toEqual([{ paths: ["/lib/a/k.wav"] }]);
+    expect(first).toHaveAttribute("aria-selected", "true");
+    expect(await row("b/k.wav")).toHaveAttribute("aria-selected", "false");
+    expect(callsOf("play")).toEqual([{ sample: 1, start: 0 }]);
+  });
+});
+
+describe("similar sounds (DESKTOP-03)", () => {
+  beforeEach(() => {
+    listing = [sample(1, "a.wav"), sample(2, "b.wav")];
+    neighbors = [sample(11, "near1.wav"), sample(12, "near2.wav")];
+  });
+
+  it("previews one candidate after another against the same reference", async () => {
+    render(<App />);
+    click(await row("a.wav"));
+    const panel = within(similarPanel());
+    click(await panel.findByText("near1.wav"));
+    expect(waveformName()).toBe("near1.wav");
+    expect(callsOf("play").at(-1)).toEqual({ sample: 11, start: 0 });
+    expect(panel.getByText("near1.wav").closest("li")).toHaveAttribute("aria-current", "true");
+    click(panel.getByText("near2.wav"));
+    expect(waveformName()).toBe("near2.wav");
+    expect(panel.getByText(/Reference/)).toHaveTextContent("Reference: a.wav");
+    expect(selectedNames()).toEqual(["a.wav"]);
+    // Longer than the panel waits before it ranks again.
+    await act(() => new Promise((r) => setTimeout(r, 300)));
+    expect(callsOf("similar").map((c) => c.reference)).toEqual([1]);
+  });
+
+  it("changes the reference from the list or the explicit button", async () => {
+    render(<App />);
+    click(await row("a.wav"));
+    const panel = within(similarPanel());
+    fireEvent.click(await panel.findByRole("button", { name: "Use near2.wav as the reference" }));
+    expect(panel.getByText(/Reference/)).toHaveTextContent("Reference: near2.wav");
+    await waitFor(() => expect(callsOf("similar").at(-1)?.reference).toBe(12));
+    click(await row("b.wav"));
+    expect(panel.getByText(/Reference/)).toHaveTextContent("Reference: b.wav");
+  });
+});
+
+describe("changing the listing (DESKTOP-04)", () => {
+  it("keeps the picked sample in the waveform and the Similar panel", async () => {
+    listing = [sample(1, "Drums/a.wav"), sample(2, "Synths/b.wav")];
+    render(<App />);
+    click(await row("Synths/b.wav"));
+    fireEvent.click(await screen.findByText("Drums"));
+    await waitFor(() => expect(within(list()).queryByTitle("Synths/b.wav")).toBeNull());
+    await row("Drums/a.wav");
+    expect(waveformName()).toBe("b.wav");
+    expect(within(similarPanel()).getByText(/Reference/)).toHaveTextContent("Reference: b.wav");
+    // Seeking still works on it.
+    const track = screen.getByTestId("waveform-track");
+    track.getBoundingClientRect = () => ({ left: 0, width: 100 }) as DOMRect;
+    fireEvent.pointerDown(track, { button: 0, clientX: 50 });
+    expect(callsOf("play").at(-1)).toEqual({ sample: 2, start: 0.5 });
+  });
+
+  it("does not drag files selected in another folder", async () => {
+    listing = [sample(1, "Drums/a.wav"), sample(2, "Drums/c.wav"), sample(3, "Synths/b.wav")];
+    render(<App />);
+    click(await row("Synths/b.wav"));
+    fireEvent.click(await screen.findByText("Drums"));
+    await waitFor(() => expect(within(list()).queryByTitle("Synths/b.wav")).toBeNull());
+    click(await row("Drums/a.wav"), { ctrlKey: true });
+    click(await row("Drums/c.wav"), { ctrlKey: true });
+    dragOut(await row("Drums/a.wav"));
+    expect(callsOf("start_drag")).toEqual([{ paths: ["/lib/Drums/a.wav", "/lib/Drums/c.wav"] }]);
+  });
+});
+
+const many = (n: number) => Array.from({ length: n }, (_, i) => sample(i + 1, `s-${String(i).padStart(5, "0")}.wav`));
+const name = (i: number) => `s-${String(i).padStart(5, "0")}.wav`;
+
+describe("scrolling (DESKTOP-05)", () => {
+  it("stays put when a scan moves the focused row", async () => {
+    listing = many(2000);
+    render(<App />);
+    click(await row(name(3)));
+    scrollList(250 * 28);
+    await row(name(250));
+    listing = [sample(9999, "new.wav"), ...listing];
+    emit({ kind: "scan", events: [{ type: "changed", roots: [1], files: 1 }] });
+    // Row 252 now shows what row 251 showed.
+    await waitFor(
+      () => expect(list().querySelector("[data-index='252'] .col-name")?.textContent).toBe(name(251)),
+      { timeout: 4000 },
+    );
+    expect(list().scrollTop).toBe(250 * 28);
+  });
+
+  it("follows the arrow keys", async () => {
+    listing = many(100);
+    render(<App />);
+    await row(name(0));
+    for (let i = 0; i < 40; i++) fireEvent.keyDown(list(), { key: "ArrowDown" });
+    expect(list().scrollTop).toBeGreaterThan(0);
+    expect(await row(name(39))).toHaveClass("focused");
+  });
+});
+
+describe("dragging files that are gone (DESKTOP-07)", () => {
+  it("names the files that were left out, until dismissed", async () => {
+    listing = [sample(1, "a.wav")];
+    answers.start_drag = () => ({ count: 1, skipped: ["/lib/gone.wav"] });
+    render(<App />);
+    dragOut(await row("a.wav"));
+    expect(await screen.findByText(/not found: \/lib\/gone\.wav/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss message" }));
+    expect(screen.queryByText(/gone\.wav/)).toBeNull();
+  });
+
+  it("says why a drag failed, from the list and the Similar panel", async () => {
+    listing = [sample(1, "a.wav")];
+    neighbors = [sample(2, "near.wav")];
+    answers.start_drag = ({ paths }) => Promise.reject(`no file at ${paths[0]}`);
+    render(<App />);
+    dragOut(await row("a.wav"));
+    expect(await screen.findByText(/Drag failed: no file at \/lib\/a\.wav/)).toBeInTheDocument();
+    dragOut(await within(similarPanel()).findByText("near.wav"));
+    expect(await screen.findByText(/Drag failed: no file at \/lib\/near\.wav/)).toBeInTheDocument();
+  });
+});
+
+describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
+  /** Focuses row 0, jumps to row 20,000 and Shift-clicks it. */
+  const selectFar = async () => {
+    listing = many(30_000);
+    render(<App />);
+    click(await row(name(0)));
+    scrollList(20_000 * 28);
+    click(await row(name(20_000)), { shiftKey: true });
+  };
+
+  it("selects and drags every row in the range", async () => {
+    await selectFar();
+    expect(await screen.findByText(/20,001 selected/)).toBeInTheDocument();
+    dragOut(await row(name(19_999)));
+    const { paths } = callsOf("start_drag")[0];
+    expect(paths).toHaveLength(20_001);
+    expect(paths[10_000]).toBe(`/lib/${name(10_000)}`);
+  });
+
+  it("does not let a late answer replace a newer selection", async () => {
+    const pending: (() => void)[] = [];
+    const answer = answers.listing_range;
+    answers.listing_range = (args) => new Promise((done) => pending.push(() => done(answer(args))));
+    await selectFar();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    expect(screen.getByText(/selecting…/)).toBeInTheDocument();
+    click(await row(name(20_002)));
+    await act(async () => pending[0]());
+    expect(selectedNames()).toEqual([name(20_002)]);
+    expect(screen.queryByText(/selecting…/)).toBeNull();
+  });
+
+  it("looks up one range at a time and ends on the last one asked for", async () => {
+    const pending: (() => void)[] = [];
+    const answer = answers.listing_range;
+    answers.listing_range = (args) => new Promise((done) => pending.push(() => done(answer(args))));
+    await selectFar();
+    for (let i = 0; i < 5; i++) fireEvent.keyDown(list(), { key: "ArrowDown", shiftKey: true });
+    expect(pending).toHaveLength(1);
+    await act(async () => pending[0]());
+    expect(pending).toHaveLength(2);
+    await act(async () => pending[1]());
+    expect(pending).toHaveLength(2);
+    expect(await screen.findByText(/20,006 selected/)).toBeInTheDocument();
+  });
+
+  it("reports a failed lookup and keeps the selection", async () => {
+    answers.listing_range = () => Promise.reject("database is busy");
+    await selectFar();
+    expect(await screen.findByText(/database is busy/)).toBeInTheDocument();
+    expect(screen.queryByText(/selecting…| selected/)).toBeNull();
+  });
+});
+
+describe("pressing a row of a multi-selection (DESKTOP-11)", () => {
+  const selectAll = async () => {
+    listing = [sample(1, "a.wav"), sample(2, "b.wav"), sample(3, "c.wav")];
+    render(<App />);
+    click(await row("a.wav"));
+    click(await row("c.wav"), { shiftKey: true });
+    expect(selectedNames()).toEqual(["a.wav", "b.wav", "c.wav"]);
+    calls = [];
+  };
+
+  it("reduces the selection to it on a plain click, and previews it once", async () => {
+    await selectAll();
+    click(await row("b.wav"));
+    expect(selectedNames()).toEqual(["b.wav"]);
+    expect(callsOf("play")).toEqual([{ sample: 2, start: 0 }]);
+    dragOut(await row("b.wav"));
+    expect(callsOf("start_drag")).toEqual([{ paths: ["/lib/b.wav"] }]);
+  });
+
+  it("drags the whole selection when the pointer moves", async () => {
+    await selectAll();
+    dragOut(await row("b.wav"));
+    release();
+    expect(callsOf("start_drag")).toEqual([{ paths: ["/lib/a.wav", "/lib/b.wav", "/lib/c.wav"] }]);
+    expect(selectedNames()).toEqual(["a.wav", "b.wav", "c.wav"]);
+  });
+});

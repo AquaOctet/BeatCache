@@ -436,6 +436,79 @@ pub async fn search(
     .await
 }
 
+/// A row and the index the frontend shows it at.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ListingPosDto {
+    pub index: usize,
+    pub root: i64,
+    pub rel_path: String,
+}
+
+/// Root and relative path of every row between two rows of a listing, both
+/// included, for a Shift selection over rows the frontend has not loaded.
+#[tauri::command]
+pub async fn listing_range(
+    state: AppStateRef<'_>,
+    scope: ScopeDto,
+    filter: FilterDto,
+    sort: SortDto,
+    from: ListingPosDto,
+    to: ListingPosDto,
+) -> Result<Vec<(i64, String)>, String> {
+    blocking(&state, move |s| {
+        range_paths(
+            &s.library,
+            &scope.to_scope(),
+            &filter.to_filter(),
+            sort.to_sort(),
+            &from,
+            &to,
+        )
+    })
+    .await
+}
+
+fn range_paths(
+    lib: &Library,
+    scope: &Scope,
+    filter: &Filter,
+    sort: Sort,
+    from: &ListingPosDto,
+    to: &ListingPosDto,
+) -> Result<Vec<(i64, String)>, String> {
+    let paths = |offset: usize, limit: usize| -> Result<Vec<(i64, String)>, String> {
+        let page = lib
+            .search(scope, filter, sort, offset, limit)
+            .map_err(err)?;
+        Ok(page
+            .rows
+            .into_iter()
+            .map(|r| (r.root_id.0, r.rel_path))
+            .collect())
+    };
+    let is = |row: Option<&(i64, String)>, pos: &ListingPosDto| {
+        row.is_some_and(|(root, path)| *root == pos.root && *path == pos.rel_path)
+    };
+    let (first, last) = if from.index <= to.index {
+        (from, to)
+    } else {
+        (to, from)
+    };
+    let rows = paths(first.index, last.index - first.index + 1)?;
+    if is(rows.first(), first) && is(rows.last(), last) {
+        return Ok(rows);
+    }
+    // A scan moved the rows since they were shown: find both ends again.
+    let mut all = paths(0, i64::MAX as usize)?;
+    let find = |pos| all.iter().position(|row| is(Some(row), pos));
+    let (Some(a), Some(b)) = (find(first), find(last)) else {
+        return Err("The list changed while selecting. Please select the range again.".into());
+    };
+    all.truncate(a.max(b) + 1);
+    Ok(all.split_off(a.min(b)))
+}
+
 /// "N of M analyzed in this scope" (missing samples excluded).
 #[tauri::command]
 pub async fn scope_summary(
@@ -711,6 +784,56 @@ mod tests {
         assert_eq!(filter.text, None);
         let f: FilterDto = serde_json::from_str(r#"{"showMissing":true}"#).unwrap();
         assert!(f.to_filter().includes_missing());
+    }
+
+    fn pos(index: usize, rel_path: &str) -> ListingPosDto {
+        ListingPosDto {
+            index,
+            root: 1,
+            rel_path: rel_path.into(),
+        }
+    }
+
+    #[test]
+    fn listing_range_returns_every_row_between_two_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let root = lib.add_root(dir.path()).unwrap();
+        let add = |name: &str| {
+            lib.observe(&engine::db::Observation {
+                root,
+                rel_path: name,
+                hash: engine::hash::content_hash_bytes(name.as_bytes()),
+                mtime: 0,
+            })
+            .unwrap();
+        };
+        let names: Vec<String> = (0..500).map(|i| format!("s-{i:03}.wav")).collect();
+        names.iter().for_each(|n| add(n));
+        let range = |sort, from: &ListingPosDto, to: &ListingPosDto| {
+            range_paths(&lib, &Scope::Library, &Filter::default(), sort, from, to)
+        };
+        let path = Sort::default();
+        let expected: Vec<(i64, String)> = names[10..=450]
+            .iter()
+            .map(|n| (root.0, n.clone()))
+            .collect();
+        assert_eq!(root.0, 1);
+
+        let (a, b) = (pos(10, "s-010.wav"), pos(450, "s-450.wav"));
+        assert_eq!(range(path, &a, &b).unwrap(), expected);
+        assert_eq!(range(path, &b, &a).unwrap(), expected);
+
+        // Rows were added ahead after the frontend loaded the listing.
+        add("a.wav");
+        assert_eq!(range(path, &a, &b).unwrap(), expected);
+        // The same rows under another order.
+        let down = Sort::new(SortKey::Path, true);
+        let mut reversed = expected.clone();
+        reversed.reverse();
+        assert_eq!(range(down, &b, &a).unwrap(), reversed);
+
+        assert!(range(path, &a, &pos(450, "gone.wav")).is_err());
     }
 
     #[test]

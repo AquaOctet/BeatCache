@@ -498,7 +498,8 @@ select {
 }
 .similar-row {
   display: grid;
-  grid-template-columns: 1fr auto auto auto;
+  grid-template-columns: 1fr auto auto auto auto;
+  align-items: center;
   gap: 6px;
   padding: 3px 8px;
   cursor: grab;
@@ -508,6 +509,12 @@ select {
 }
 .similar-row:hover {
   background: var(--row-hover);
+}
+.similar-row.current {
+  background: var(--accent-soft);
+}
+.similar-row .mini {
+  line-height: 14px;
 }
 .similar-name {
   overflow: hidden;
@@ -547,6 +554,11 @@ select {
   display: inline-flex;
   gap: 12px;
   color: var(--muted);
+}
+/* Messages can name several files; show all of it. */
+.progress-summary .error-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .failed-list {
   list-style: none;

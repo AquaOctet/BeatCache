@@ -6,8 +6,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   emptyFilter,
+  rowKey,
   type Category,
   type FilterState,
+  type ListingPos,
   type ProgressEvent,
   type Root,
   type RootProgress,
@@ -44,6 +46,37 @@ function useDebounced<T>(value: T, ms: number): T {
   return v;
 }
 
+interface ListingQuery {
+  scope: Scope;
+  filter: FilterState;
+  sort: Sort;
+}
+
+/**
+ * A sample the user picked. It stays picked when the listing no longer has it;
+ * the listing only refreshes its fields.
+ */
+function usePicked(rows: (SampleRow | undefined)[]) {
+  const [picked, setPicked] = useState<SampleRow | null>(null);
+  const root = picked?.rootId;
+  const path = picked?.relPath;
+  const listed = useMemo(
+    () => (path === undefined ? undefined : rows.find((r) => r?.relPath === path && r.rootId === root)),
+    [rows, root, path],
+  );
+  useEffect(() => {
+    if (listed) setPicked(listed);
+  }, [listed]);
+  return [listed ?? picked, setPicked] as const;
+}
+
+/** Names the files a drag left out, without filling the window. */
+function skippedMessage(paths: string[]): string {
+  const shown = paths.slice(0, 5).join(", ");
+  const more = paths.length > 5 ? ` and ${(paths.length - 5).toLocaleString("en-US")} more` : "";
+  return `Not dragged because the file was not found: ${shown}${more}`;
+}
+
 export default function App() {
   const [roots, setRoots] = useState<Root[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -55,10 +88,18 @@ export default function App() {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [summary, setSummary] = useState<ScopeSummary | null>(null);
-  const [selected, setSelected] = useState<Set<number>>(new Set());
-  const [focusedId, setFocusedId] = useState<number | null>(null);
-  /** The focused row when it came from outside the list (similar panel). */
-  const [focusedFallback, setFocusedFallback] = useState<SampleRow | null>(null);
+  /** Keys of the selected rows (`rowKey`). */
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  /** The row the list's keyboard navigation starts from. */
+  const [focused, setFocused] = usePicked(rows);
+  /** What the Similar panel ranks against; previewing a neighbor keeps it. */
+  const [reference, setReference] = usePicked(rows);
+  /** What the waveform shows: the last sample picked or previewed. */
+  const [current, setCurrent] = usePicked(rows);
+  /** The range selection still being resolved; null once it is superseded. */
+  const wantedRange = useRef<{ base: Set<string>; from: ListingPos; to: ListingPos; query: ListingQuery } | null>(null);
+  const resolvingRange = useRef(false);
+  const [selecting, setSelecting] = useState(false);
   const [playingId, setPlayingId] = useState<number | null>(null);
   /** Where and when the current playback started, for the playhead. */
   const [playback, setPlayback] = useState<{ sampleId: number; start: number; at: number } | null>(null);
@@ -74,7 +115,7 @@ export default function App() {
   const queryFilter = useDebounced(filter, TEXT_DEBOUNCE_MS);
   /** Bumped whenever scope, filter, or sort change; stale pages are dropped. */
   const generation = useRef(0);
-  const query = useRef({ scope, filter: queryFilter, sort });
+  const query = useRef<ListingQuery>({ scope, filter: queryFilter, sort });
   query.current = { scope, filter: queryFilter, sort };
   /** Pages whose rows are current, and pages being fetched. */
   const freshPages = useRef(new Set<number>());
@@ -230,6 +271,14 @@ export default function App() {
     });
   }, [scope, queryFilter, sort, fetchPage]);
 
+  // Rows selected in another folder or under another filter may not be in the
+  // new listing, and a drag must not carry files the user cannot see.
+  useEffect(() => {
+    wantedRange.current = null;
+    setSelecting(false);
+    setSelected(new Set());
+  }, [scope, queryFilter]);
+
   // Engine events: refresh the rows on screen in place. Pages off screen are
   // only marked stale and reload when scrolled back to.
   useEffect(() => {
@@ -283,14 +332,66 @@ export default function App() {
     api.stop().catch(() => {});
   }, []);
 
-  const onSelect = useCallback(
-    (next: Set<number>, focused: number | null, autoPlay: boolean) => {
-      setSelected(next);
-      setFocusedId(focused);
-      if (autoPlay && focused !== null) play(focused);
+  const pick = useCallback(
+    (row: SampleRow, autoPlay: boolean) => {
+      setFocused(row);
+      setReference(row);
+      setCurrent(row);
+      if (autoPlay) play(row.sampleId);
     },
-    [play],
+    [play, setFocused, setReference, setCurrent],
   );
+
+  const onSelect = useCallback(
+    (next: Set<string>, row: SampleRow | null, autoPlay: boolean) => {
+      wantedRange.current = null;
+      setSelecting(false);
+      setSelected(next);
+      if (row) pick(row, autoPlay);
+    },
+    [pick],
+  );
+
+  // A range with rows that are not loaded is looked up by the engine. The old
+  // selection stays until the whole range is known, so a drag never carries
+  // part of it. One lookup runs at a time: holding Shift+Arrow asks for many,
+  // and only the last one matters.
+  const onSelectRange = useCallback(
+    async (base: Set<string>, from: ListingPos, to: ListingPos, autoPlay: boolean) => {
+      wantedRange.current = { base, from, to, query: query.current };
+      setSelecting(true);
+      pick(to.row, autoPlay);
+      if (resolvingRange.current) return;
+      resolvingRange.current = true;
+      while (wantedRange.current) {
+        const wanted: NonNullable<typeof wantedRange.current> = wantedRange.current;
+        const q = wanted.query;
+        try {
+          const keys = await api.listingRange(q.scope, q.filter, q.sort, wanted.from, wanted.to);
+          if (wantedRange.current !== wanted) continue;
+          const next = new Set(wanted.base);
+          for (const key of keys) next.add(key);
+          setSelected(next);
+        } catch (e) {
+          if (wantedRange.current !== wanted) continue;
+          setLastError(String(e));
+        }
+        wantedRange.current = null;
+        setSelecting(false);
+      }
+      resolvingRange.current = false;
+    },
+    [pick],
+  );
+
+  const onDrag = useCallback((paths: string[]) => {
+    api
+      .startDrag(paths)
+      .then(({ skipped }) => {
+        if (skipped.length > 0) setLastError(skippedMessage(skipped));
+      })
+      .catch((e) => setLastError(`Drag failed: ${String(e)}`));
+  }, []);
 
   const onSelectScope = useCallback((next: Scope) => {
     setScope(next);
@@ -337,6 +438,11 @@ export default function App() {
     async (root: number) => {
       try {
         await api.removeRoot(root);
+        const keep = (row: SampleRow | null) => (row?.rootId === root ? null : row);
+        setFocused(keep);
+        setReference(keep);
+        setCurrent(keep);
+        setSelected((prev) => new Set([...prev].filter((key) => !key.startsWith(`${root}/`))));
       } catch (e) {
         setLastError(String(e));
       }
@@ -344,7 +450,7 @@ export default function App() {
       setScope((s) => (s.root === root ? { root: null, folder: null } : s));
       setListTick((t) => t + 1);
     },
-    [loadRoots],
+    [loadRoots, setFocused, setReference, setCurrent],
   );
 
   const onRescanRoot = useCallback(async (root: number) => {
@@ -355,12 +461,7 @@ export default function App() {
     }
   }, []);
 
-  const focused = useMemo(() => {
-    if (focusedId === null) return null;
-    const inList = rows.find((r) => r?.sampleId === focusedId);
-    if (inList) return inList;
-    return focusedFallback && focusedFallback.sampleId === focusedId ? focusedFallback : null;
-  }, [rows, focusedId, focusedFallback]);
+  const currentId = current?.sampleId ?? null;
 
   return (
     <div className="app">
@@ -389,11 +490,14 @@ export default function App() {
           categories={categories}
           roots={rootsMap}
           selected={selected}
-          focusedId={focusedId}
+          focusedKey={focused && rowKey(focused)}
+          selecting={selecting}
           sort={sort}
           loading={loading}
           onSortChange={setSort}
           onSelect={onSelect}
+          onSelectRange={onSelectRange}
+          onDrag={onDrag}
           onVisibleRange={onVisibleRange}
           onCorrect={onCorrect}
           onAnalyzeNow={onAnalyzeNow}
@@ -402,27 +506,28 @@ export default function App() {
           onStop={stop}
         />
         <Waveform
-          sample={focused}
-          playing={playingId !== null && playingId === focusedId}
-          playback={playback !== null && playback.sampleId === focusedId ? playback : null}
+          sample={current}
+          playing={playingId !== null && playingId === currentId}
+          playback={playback !== null && playback.sampleId === currentId ? playback : null}
           onPlay={play}
           onStop={stop}
         />
       </main>
       <SimilarPanel
-        reference={focused}
+        reference={reference}
+        currentId={currentId}
         scope={scope}
         roots={rootsMap}
         refreshTick={listTick}
         onPreview={(row) => {
-          setFocusedFallback(row);
-          setFocusedId(row.sampleId);
-          setSelected(new Set([row.sampleId]));
+          setCurrent(row);
           play(row.sampleId);
         }}
+        onUseAsReference={setReference}
+        onDrag={onDrag}
         onAnalyzeNow={onAnalyzeNow}
       />
-      <ProgressBar progress={progress} roots={rootsMap} lastError={lastError} />
+      <ProgressBar progress={progress} roots={rootsMap} lastError={lastError} onDismissError={() => setLastError(null)} />
     </div>
   );
 }

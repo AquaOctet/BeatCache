@@ -13,7 +13,11 @@
 //! (drag-rs issue #94 describes the wedge this guards against). Linux uses
 //! its own GTK drag, see [`crate::drag_linux`].
 
-use std::{path::PathBuf, sync::mpsc, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Instant,
+};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Runtime, Window};
@@ -33,7 +37,35 @@ struct DragResult {
     elapsed_ms: u128,
 }
 
-/// Starts a native file drag for `paths` (one or many). Must be invoked
+/// What [`start_drag`] tells the frontend.
+#[derive(Serialize, Debug)]
+pub struct DragStarted {
+    /// Files being dragged.
+    count: usize,
+    /// Requested files that are not on disk and were left out.
+    skipped: Vec<String>,
+}
+
+/// Splits `paths` into the files that can be dragged and the ones that are
+/// gone (deleted since they were listed, or on an unplugged drive). An error
+/// when nothing is left to drag.
+fn split_existing(paths: Vec<String>) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+    let (found, skipped): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| {
+        let p = Path::new(p);
+        p.is_absolute() && p.is_file()
+    });
+    if found.is_empty() {
+        return Err(match skipped.as_slice() {
+            [] => "no files to drag".into(),
+            [one] => format!("file not found: {one}"),
+            [first, ..] => format!("none of the {} files was found: {first}, …", skipped.len()),
+        });
+    }
+    Ok((found.into_iter().map(PathBuf::from).collect(), skipped))
+}
+
+/// Starts a native file drag for `paths` (one or many), without the files
+/// that are not on disk. Must be invoked
 /// while the mouse button is held (from a pointer-down or pointer-move
 /// handler); macOS needs the live mouse session to attach the dragging
 /// session to.
@@ -42,16 +74,8 @@ pub async fn start_drag<R: Runtime>(
     app: AppHandle<R>,
     window: Window<R>,
     paths: Vec<String>,
-) -> Result<usize, String> {
-    if paths.is_empty() {
-        return Err("no paths given".into());
-    }
-    let files: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    for f in &files {
-        if !f.is_absolute() || !f.is_file() {
-            return Err(format!("not an absolute existing file: {}", f.display()));
-        }
-    }
+) -> Result<DragStarted, String> {
+    let (files, skipped) = split_existing(paths)?;
     let count = files.len();
     let started = Instant::now();
     eprintln!("[drag] starting drag of {count} file(s)");
@@ -104,7 +128,7 @@ pub async fn start_drag<R: Runtime>(
     started_rx
         .recv()
         .map_err(|_| "main thread dropped the drag request".to_string())??;
-    Ok(count)
+    Ok(DragStarted { count, skipped })
 }
 
 /// Windows-only watchdog for the modal `DoDragDrop` loop (drag-rs #94): if the
@@ -159,5 +183,35 @@ mod watchdog {
                 inputs.len()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_files_are_left_out_and_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        // Names that need care elsewhere in the drag must pass unchanged.
+        let (a, b, gone) = (path("a kick.wav"), path("bass C#.wav"), path("gone.wav"));
+        std::fs::write(&a, b"").unwrap();
+        std::fs::write(&b, b"").unwrap();
+
+        let (files, skipped) = split_existing(vec![
+            a.clone(),
+            gone.clone(),
+            b.clone(),
+            "a kick.wav".into(),
+        ])
+        .unwrap();
+        assert_eq!(files, [PathBuf::from(a), PathBuf::from(b)]);
+        assert_eq!(skipped, [gone.clone(), "a kick.wav".into()]);
+
+        assert!(split_existing(vec![gone.clone()])
+            .unwrap_err()
+            .contains(&gone));
+        assert!(split_existing(Vec::new()).is_err());
     }
 }
