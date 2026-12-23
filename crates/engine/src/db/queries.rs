@@ -1353,3 +1353,38 @@ pub fn retry_read_failures(
         params![root.0, sample.map(|s| s.0)],
     )?)
 }
+
+/// Analyzed samples in `root` too short for the loudness measurement of
+/// v0.1.0 (400 ms) that have none, each with one of its present paths.
+/// Silent files, which rightly have none, also have no true peak.
+pub fn short_clips_without_loudness(
+    conn: &Connection,
+    root: RootId,
+) -> Result<Vec<(SampleId, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, MIN(p.rel_path) FROM samples s JOIN paths p ON p.sample_id = s.id \
+         WHERE s.analysis_state IN ('described', 'embedded', 'categorized') \
+           AND s.loudness_lufs IS NULL AND s.true_peak IS NOT NULL \
+           AND s.duration > 0 AND s.duration < 0.401 \
+           AND p.root_id = ?1 AND p.present = 1 \
+         GROUP BY s.id ORDER BY s.id",
+    )?;
+    let rows = stmt.query_map([root.0], |r| Ok((SampleId(r.get(0)?), r.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Stores loudness for samples that still have none, in one transaction.
+pub fn fill_loudness(conn: &mut Connection, measured: &[(SampleId, f64)]) -> Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE samples SET loudness_lufs = ?2, updated_at = unixepoch() \
+             WHERE id = ?1 AND loudness_lufs IS NULL",
+        )?;
+        for (id, lufs) in measured {
+            stmt.execute(params![id.0, lufs])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}

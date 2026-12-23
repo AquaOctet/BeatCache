@@ -46,7 +46,8 @@ pub struct Descriptors {
     /// Key in musical notation as produced by `stratum-dsp` (e.g. `"C"`, `"Am"`, `"F#"`).
     pub key: Option<String>,
     pub key_confidence: Option<f64>,
-    /// Integrated loudness in LUFS (`None` for silence).
+    /// Integrated loudness in LUFS (`None` for silence). A clip shorter than
+    /// one 400 ms block is measured as if silence followed it.
     pub loudness_lufs: Option<f64>,
     /// True peak in dBTP.
     pub true_peak_dbtp: Option<f64>,
@@ -83,17 +84,14 @@ impl From<&Descriptors> for db::Descriptors {
 pub fn analyze_descriptors(path: &Path) -> Result<Descriptors> {
     let mut dec = MonoDecoder::open(path)?;
     let sample_rate = dec.sample_rate();
-    let mut meter = EbuR128::new(1, sample_rate, Mode::I | Mode::TRUE_PEAK)
-        .map_err(|e| AnalyzeError::Analysis(format!("loudness meter: {e}")))?;
+    let mut meter = loudness_meter(sample_rate, Mode::I | Mode::TRUE_PEAK)?;
 
     let window_cap = (ANALYSIS_WINDOW_SECS * sample_rate as f64) as usize;
     let mut window: Vec<f32> = Vec::new();
     let mut frames: u64 = 0;
     while let Some(chunk) = dec.next_chunk()? {
         check_samples(chunk)?;
-        meter
-            .add_frames_f32(chunk)
-            .map_err(|e| AnalyzeError::Analysis(format!("loudness meter: {e}")))?;
+        meter.add_frames_f32(chunk).map_err(meter_error)?;
         frames += chunk.len() as u64;
         if window.len() < window_cap {
             let take = chunk.len().min(window_cap - window.len());
@@ -102,12 +100,12 @@ pub fn analyze_descriptors(path: &Path) -> Result<Descriptors> {
     }
 
     let duration_secs = frames as f64 / sample_rate as f64;
-    let loudness_lufs = meter.loudness_global().ok().filter(|l| l.is_finite());
     let true_peak_dbtp = meter
         .true_peak(0)
         .ok()
         .filter(|p| *p > 0.0)
         .map(|p| 20.0 * p.log10());
+    let loudness_lufs = integrated_loudness(meter, frames)?;
 
     let mut out = Descriptors {
         duration_secs,
@@ -154,6 +152,41 @@ pub fn analyze_descriptors(path: &Path) -> Result<Descriptors> {
         }
     }
     Ok(out)
+}
+
+fn meter_error(e: ebur128::Error) -> AnalyzeError {
+    AnalyzeError::Analysis(format!("loudness meter: {e}"))
+}
+
+fn loudness_meter(sample_rate: u32, mode: Mode) -> Result<EbuR128> {
+    EbuR128::new(1, sample_rate, mode).map_err(meter_error)
+}
+
+/// Integrated loudness after `frames` frames went into `meter`.
+///
+/// BS.1770 measures in blocks of 400 ms and has no value for less, which is
+/// most drum hits. Such a clip is padded with silence to one block, so it
+/// reads the same whether or not its file was trimmed, and a very short click
+/// reads quieter than a sustained tone of the same level, as it sounds.
+fn integrated_loudness(mut meter: EbuR128, frames: u64) -> Result<Option<f64>> {
+    // The meter's own block length: four times its rounded 100 ms.
+    let block = u64::from((meter.rate() + 5) / 10 * 4);
+    if frames > 0 && frames < block {
+        let silence = vec![0.0; (block - frames) as usize];
+        meter.add_frames_f32(&silence).map_err(meter_error)?;
+    }
+    Ok(meter.loudness_global().ok().filter(|l| l.is_finite()))
+}
+
+/// Just the loudness of `path`, as [`analyze_descriptors`] reports it.
+pub(super) fn measure_loudness(path: &Path) -> Result<Option<f64>> {
+    let mut dec = MonoDecoder::open(path)?;
+    let mut meter = loudness_meter(dec.sample_rate(), Mode::I)?;
+    while let Some(chunk) = dec.next_chunk()? {
+        check_samples(chunk)?;
+        meter.add_frames_f32(chunk).map_err(meter_error)?;
+    }
+    integrated_loudness(meter, dec.frames_decoded())
 }
 
 struct SpectralFeatures {

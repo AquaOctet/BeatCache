@@ -147,6 +147,33 @@ fn minus_14_lufs_tone_measures_within_half_lu() {
 }
 
 #[test]
+fn a_clip_shorter_than_one_loudness_block_measures_as_if_silence_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let analyze = |samples: &[f32]| {
+        let path = dir.path().join("clip.wav");
+        fixtures::write_wav(&path, fixtures::RATE, samples);
+        analyze_descriptors(&path).unwrap()
+    };
+    let tone = |ms: u32| fixtures::sine(997.0, 0.6, f64::from(ms) / 1000.0, fixtures::RATE);
+    let block = analyze(&tone(400)).loudness_lufs.expect("one full block");
+    for ms in [5, 50, 100, 399] {
+        let short = analyze(&tone(ms));
+        let lufs = short
+            .loudness_lufs
+            .unwrap_or_else(|| panic!("{ms} ms: none"));
+        // The energy of the clip spread over the 400 ms block.
+        let expected = block + 10.0 * (f64::from(ms) / 400.0).log10();
+        assert!((lufs - expected).abs() < 0.3, "{ms} ms: {lufs}, {expected}");
+
+        let mut padded = tone(ms);
+        padded.resize(fixtures::RATE as usize * 4 / 10, 0.0);
+        assert_eq!(Some(lufs), analyze(&padded).loudness_lufs, "{ms} ms");
+        assert!((short.duration_secs - f64::from(ms) / 1000.0).abs() < 1e-3);
+    }
+    assert_eq!(analyze(&vec![0.0; 4410]).loudness_lufs, None, "silence");
+}
+
+#[test]
 fn white_noise_is_brighter_than_200hz_sine() {
     let noise = analyze("noise.wav");
     let sine = analyze("sine200.wav");

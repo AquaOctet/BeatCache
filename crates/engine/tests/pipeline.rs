@@ -1112,6 +1112,69 @@ fn a_copy_in_an_available_root_is_analyzed_while_the_other_root_is_offline() {
 }
 
 // ---------------------------------------------------------------------------
+// Loudness of short clips in libraries from v0.1.0
+// ---------------------------------------------------------------------------
+
+#[test]
+fn missing_loudness_of_short_clips_is_filled_in_without_analyzing_again() {
+    let fx = fixture();
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let rel = format!("Misc/{i}.wav");
+        fs::create_dir_all(fx.root_dir.join("Misc")).unwrap();
+        // The last one is silent and must stay without a loudness.
+        let amp = if i == 4 { 0.0 } else { 0.5 };
+        let samples = sine(300.0 + f64::from(i), amp, 0.1, RATE);
+        write_wav(&fx.root_dir.join(&rel), RATE, &samples);
+        reconcile_root(&fx.lib, fx.root).unwrap();
+        ids.push(sample_at(&fx.lib, fx.root, &rel));
+    }
+    let mut sentinel = vec![0.0f32; VECTOR_DIM];
+    sentinel[0] = 1.0;
+    let mut expected = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let d = analyze_descriptors(&fx.root_dir.join(format!("Misc/{i}.wav"))).unwrap();
+        expected.push(d.loudness_lufs);
+        let mut old = d.to_db();
+        old.loudness_lufs = None;
+        old.bpm = Some(999.0);
+        fx.lib
+            .set_descriptors(*id, Some(d.duration_secs), &old)
+            .unwrap();
+        fx.lib.store_vector(*id, &sentinel).unwrap();
+        fx.lib.set_prediction(*id, Some("kick"), 0.9).unwrap();
+    }
+    assert_eq!(expected.iter().flatten().count(), 4);
+    let stored = |lib: &Library| -> Vec<Option<f64>> {
+        ids.iter()
+            .map(|id| lib.get_sample(*id).unwrap().unwrap())
+            .map(|s| s.descriptors.loudness_lufs)
+            .collect()
+    };
+
+    let drive = Drive::new(fx);
+    drive.unplug();
+    drive.rescan();
+    drive.replug();
+    drive.rescan();
+    assert!(
+        wait_for(Duration::from_secs(20), || stored(&drive.fx.lib)
+            == expected),
+        "{:?}, expected {expected:?}",
+        stored(&drive.fx.lib)
+    );
+    for id in &ids {
+        let s = drive.fx.lib.get_sample(*id).unwrap().unwrap();
+        assert_eq!(s.analysis_state, AnalysisState::Categorized);
+        assert_eq!(s.category.as_deref(), Some("kick"));
+        assert_eq!(s.descriptors.bpm, Some(999.0), "descriptors recomputed");
+        let vector = drive.fx.lib.get_vector(*id).unwrap().unwrap();
+        assert_eq!(vector, sentinel, "embedding recomputed");
+    }
+    drive.stop();
+}
+
+// ---------------------------------------------------------------------------
 // Priority (AE10)
 // ---------------------------------------------------------------------------
 

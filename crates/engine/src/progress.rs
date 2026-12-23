@@ -35,8 +35,9 @@ pub struct Totals {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Progress {
     pub roots: Vec<RootProgress>,
-    /// Bumped each time a new category head has been applied to the library,
-    /// which changes categories without changing any count above.
+    /// Bumped each time a new category head has been applied to the library or
+    /// missing loudness was filled in, which changes what samples show
+    /// without changing any count above.
     pub predictions: u64,
     /// When the snapshot was taken.
     pub at: Instant,

@@ -686,4 +686,15 @@ impl Library {
     pub fn discard_vectors(&self, ids: &[SampleId]) -> Result<()> {
         self.with(|c| queries::discard_vectors(c, ids))
     }
+
+    /// Analyzed clips of `root` under 400 ms without a loudness, each with
+    /// its relative path; v0.1.0 did not measure them.
+    pub fn short_clips_without_loudness(&self, root: RootId) -> Result<Vec<(SampleId, String)>> {
+        self.read(|c| queries::short_clips_without_loudness(c, root))
+    }
+
+    /// Stores loudness for samples that have none, leaving the rest alone.
+    pub fn fill_loudness(&self, measured: &[(SampleId, f64)]) -> Result<()> {
+        self.with(|c| queries::fill_loudness(c, measured))
+    }
 }

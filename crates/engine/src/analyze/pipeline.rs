@@ -19,6 +19,9 @@
 //!   leave the queue, the root goes offline, and they are queued again when
 //!   the scanner finds the root back. Samples that failed because their file
 //!   could not be read are retried at that point too.
+//! - Libraries from v0.1.0 have no loudness for clips under 400 ms. A
+//!   backfill thread measures those of each root the scanner reports
+//!   available; nothing else about them is analyzed again.
 //! - [`Pipeline::prioritize`] pushes one sample to the front of every lane
 //!   it still has to pass through ("analyze now", AE10).
 //! - Progress is emitted per root at most once per
@@ -38,13 +41,13 @@ use std::time::{Duration, Instant};
 
 use super::category::{assemble_features, recategorize, CategoryHead, TrainingSet};
 use super::decode::{decode_mono, Mono};
-use super::descriptors::analyze_descriptors;
+use super::descriptors::{analyze_descriptors, measure_loudness};
 use super::embedding::{default_model_path, Embedder, Embedding, MAX_BATCH, WINDOW_SECS};
 use super::queue::{Queue, Stage, Work};
 use super::taxonomy::Category;
 use super::train::TrainConfig;
 use super::AnalyzeError;
-use crate::db::{self, AnalysisState, Library, ObserveOutcome, RootState, SampleId};
+use crate::db::{self, AnalysisState, Library, ObserveOutcome, RootId, RootState, SampleId};
 use crate::progress::{Progress, DEFAULT_PROGRESS_INTERVAL};
 use crate::scan::ScanEvent;
 
@@ -126,6 +129,8 @@ struct Shared {
     /// Wakes the trainer thread; sent when a sample reaches `Embedded`
     /// while no head exists, and on shutdown.
     trainer_wake: Sender<()>,
+    /// Asks the backfill thread to go over a root; `None` wakes it to stop.
+    backfill: Sender<Option<RootId>>,
     /// Samples that reached `Embedded` since the last seeding attempt.
     embedded_since_attempt: AtomicUsize,
     /// Set whenever a sample changed state; the reporter clears it.
@@ -226,6 +231,7 @@ impl PipelineHandle {
             ScanEvent::RootReconciled { root, report } => {
                 if report.state == RootState::Available {
                     let _ = sh.lib.retry_read_failures(*root, None);
+                    let _ = sh.backfill.send(Some(*root));
                 }
                 let _ = self.enqueue_pending();
                 // Samples of offline roots do not count as waiting.
@@ -243,6 +249,7 @@ pub struct Pipeline {
     workers: Vec<JoinHandle<()>>,
     embedder: Option<JoinHandle<()>>,
     trainer: Option<JoinHandle<()>>,
+    backfill: Option<JoinHandle<()>>,
     reporter: Option<JoinHandle<()>>,
     reporter_stop: Sender<()>,
 }
@@ -273,12 +280,14 @@ impl Pipeline {
     ) -> Result<(Self, Receiver<Progress>)> {
         let head = CategoryHead::load(&lib)?.map(Arc::new);
         let (trainer_wake, trainer_rx) = mpsc::channel();
+        let (backfill, backfill_rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             lib,
             queue: Queue::new(),
             head: RwLock::new(head),
             training: Mutex::new(()),
             trainer_wake,
+            backfill,
             embedded_since_attempt: AtomicUsize::new(0),
             dirty: AtomicBool::new(false),
             predictions: AtomicU64::new(0),
@@ -304,6 +313,12 @@ impl Pipeline {
                 .name("analyze-trainer".into())
                 .spawn(move || trainer_loop(&sh, trainer_rx))?
         };
+        let backfill = {
+            let sh = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("analyze-backfill".into())
+                .spawn(move || backfill_loop(&sh, backfill_rx))?
+        };
         let (progress_tx, progress_rx) = mpsc::channel();
         let (reporter_stop, stop_rx) = mpsc::channel();
         let reporter = {
@@ -319,6 +334,7 @@ impl Pipeline {
                 workers,
                 embedder: Some(embed_thread),
                 trainer: Some(trainer),
+                backfill: Some(backfill),
                 reporter: Some(reporter),
                 reporter_stop,
             },
@@ -401,6 +417,10 @@ impl Pipeline {
         if let Some(t) = self.trainer.take() {
             let _ = t.join();
         }
+        let _ = self.handle.0.backfill.send(None);
+        if let Some(b) = self.backfill.take() {
+            let _ = b.join();
+        }
         let _ = self.reporter_stop.send(());
         if let Some(r) = self.reporter.take() {
             let _ = r.join();
@@ -412,6 +432,7 @@ impl Drop for Pipeline {
     fn drop(&mut self) {
         self.handle.0.queue.cancel();
         let _ = self.handle.0.trainer_wake.send(());
+        let _ = self.handle.0.backfill.send(None);
         let _ = self.reporter_stop.send(());
     }
 }
@@ -559,6 +580,53 @@ fn trainer_loop(sh: &Shared, wake: Receiver<()>) {
         // While indexing runs keep checking, so the final idle check happens.
         pending = !idle;
     }
+}
+
+/// Measurements written per transaction by [`backfill_loudness`].
+const LOUDNESS_BATCH: usize = 200;
+
+fn backfill_loop(sh: &Shared, roots: Receiver<Option<RootId>>) {
+    while let Ok(Some(root)) = roots.recv() {
+        match backfill_loudness(sh, root) {
+            Ok(0) => {}
+            // Lists refresh when the prediction counter moves.
+            Ok(_) => {
+                sh.predictions.fetch_add(1, Ordering::AcqRel);
+                sh.dirty.store(true, Ordering::Release);
+            }
+            Err(e) => eprintln!("[engine] loudness backfill failed: {e}"),
+        }
+        if sh.queue.is_cancelled() {
+            break;
+        }
+    }
+}
+
+/// Measures the short clips of `root` that have no loudness and returns how
+/// many now do. Files that cannot be read or are too quiet to measure stay
+/// as they are.
+fn backfill_loudness(sh: &Shared, root: RootId) -> db::Result<usize> {
+    let mut filled = 0;
+    for clips in sh
+        .lib
+        .short_clips_without_loudness(root)?
+        .chunks(LOUDNESS_BATCH)
+    {
+        let mut measured = Vec::with_capacity(clips.len());
+        for (id, rel_path) in clips {
+            if sh.queue.is_cancelled() {
+                break;
+            }
+            let path = sh.lib.full_path(root, rel_path)?;
+            let loudness = catch_unwind(AssertUnwindSafe(|| measure_loudness(&path)));
+            if let Ok(Ok(Some(lufs))) = loudness {
+                measured.push((*id, lufs));
+            }
+        }
+        sh.lib.fill_loudness(&measured)?;
+        filled += measured.len();
+    }
+    Ok(filled)
 }
 
 fn reporter_loop(sh: &Shared, interval: Duration, tx: Sender<Progress>, stop: Receiver<()>) {
