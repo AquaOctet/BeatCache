@@ -73,15 +73,21 @@ The bundles need Ubuntu 24.04, Debian 13, or something as recent.
 
 ### Releases
 
-A release is built and tested on this Mac, and published by a small GitLab
+A release is checked and built on this Mac, and published by a small GitLab
 pipeline that starts when its version tag is pushed. Raise the version in
 `Cargo.toml` and `tauri.conf.json`, write `docs/releases/v<version>.md`, merge
 to `main`, and then:
 
 ```sh
-scripts/release.sh build           # check, build and test every installer
+scripts/release.sh build           # run the checks, build every installer
 scripts/release.sh publish         # upload them and push the tag
 ```
+
+`build` smoke-tests only the Linux `.deb` files, by installing and starting them.
+The macOS app is checked for a valid signature but not started, and neither are
+the AppImages, so try those by hand. Leave the checkout alone while it runs: it
+refuses to finish if the commit or the files changed. `scripts/test-release.sh`
+tests the release script itself, with stand-ins for the build tools.
 
 ## Verification
 

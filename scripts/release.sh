@@ -3,8 +3,9 @@
 # runner minutes cost money; the pushed tag only starts one small GitLab job
 # that turns the uploaded files into a release page.
 #
-#   scripts/release.sh build     checks, builds and smoke-tests all installers
-#                                into dist-release/
+#   scripts/release.sh build     runs the checks and builds all installers into
+#                                dist-release/; of these, only the Linux .deb
+#                                files are smoke-tested (installed and started)
 #   scripts/release.sh publish   uploads them and pushes the tag v<version>
 #
 # The version comes from Cargo.toml. Before a release: raise it there and in
@@ -49,6 +50,8 @@ macos() {
 }
 
 linux() { # Docker's name, then the AppImage's name for the processor
+  # An earlier build of this version must not stand in for this one.
+  rm -f dist-linux/*_"$version"_"$1".deb dist-linux/*_"$version"_"$2".AppImage
   ARCH=$1 JOBS=3 scripts/linux.sh build
   ARCH=$1 scripts/linux.sh smoke
   cp dist-linux/*_"$version"_"$1".deb "$out/${name}_linux_$1.deb"
@@ -56,23 +59,41 @@ linux() { # Docker's name, then the AppImage's name for the processor
 }
 
 step() { # name, command...
-  local log=$out/$1.log
+  local log=$out/$1.log status
   shift
-  if ("$@") >"$log" 2>&1; then echo "ok: $log"; else
+  # Not "if (...)": bash ignores set -e in everything run as a condition, so a
+  # function would go on after a failed command.
+  set +e
+  (
+    set -e
+    "$@"
+  ) >"$log" 2>&1
+  status=$?
+  set -e
+  if [ "$status" != 0 ]; then
     tail -30 "$log" >&2
     die "failed, see $log"
   fi
+  echo "ok: $log"
 }
 
 build() {
   preflight
-  rm -rf "$out" && mkdir "$out"
+  local commit changes
+  commit=$(git rev-parse HEAD)
+  rm -rf "$out"
+  mkdir "$out"
   step macos macos
   step linux-check env ARCH=arm64 scripts/linux.sh check
   step linux-arm64 linux arm64 aarch64
   step linux-amd64 linux amd64 amd64
   (cd "$out" && shasum -a 256 "$name"_* >SHA256SUMS && cat SHA256SUMS)
-  git rev-parse HEAD >"$out/commit"
+  # Every step reads the checkout as it is then. publish only accepts a build
+  # that has a recorded commit, so record it only if the checkout held still.
+  changes=$(git status --porcelain)
+  [ "$(git rev-parse HEAD)" = "$commit" ] && [ -z "$changes" ] ||
+    die "the checkout changed during the build; run: scripts/release.sh build"
+  echo "$commit" >"$out/commit"
 }
 
 publish() {
@@ -98,7 +119,7 @@ case "${1:-}" in
 build) build ;;
 publish) publish ;;
 *)
-  sed -n '2,13p' "$0"
+  sed -n '2,14p' "$0"
   exit 2
   ;;
 esac
