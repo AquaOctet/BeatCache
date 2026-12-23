@@ -24,9 +24,15 @@ tauri-plugin-dialog = "2"
 # `drag` crate is the same engine the plugin wraps, called directly from
 # `drag.rs` so the Windows watchdog can observe the drag lifecycle.
 tauri-plugin-drag = "2"
-drag = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+drag = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Same version as Tauri links; see src/drag_linux.rs.
+gtk = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 # Same major as the `drag` crate pins, so only one `windows` build is linked.
