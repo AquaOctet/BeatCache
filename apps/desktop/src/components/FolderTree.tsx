@@ -205,8 +205,9 @@ export default function FolderTree({
       {error && <div className="banner error">{error}</div>}
       {offline.length > 0 && (
         <div className="banner offline" role="status">
-          {offline.length === 1 ? "1 root is offline" : `${offline.length} roots are offline`}: samples stay indexed
-          and reappear when the drive returns.
+          {offline.length === 1
+            ? "1 folder is offline. Its samples are hidden until it is back; nothing was deleted. If you emptied it on purpose, you can remove it."
+            : `${offline.length} folders are offline. Their samples are hidden until they are back; nothing was deleted. If you emptied one on purpose, you can remove it.`}
         </div>
       )}
       {roots.length === 0 && <div className="empty">Add a root folder to start indexing.</div>}

@@ -635,6 +635,163 @@ describe("scan failures (DESKTOP-10)", () => {
   });
 });
 
+describe("several messages", () => {
+  const error = (message: string) => ({ type: "error" as const, root: 1, message });
+
+  it("loses none of them and shows none twice", async () => {
+    render(<App />);
+    await screen.findByText("Drums");
+    emit({ kind: "scan", events: [error("cannot read /lib/a"), error("cannot read /lib/b")] });
+    emit({ kind: "scan", events: [error("cannot read /lib/b")] });
+    expect(screen.getByText(/cannot read/)).toHaveTextContent("/lib/b");
+    fireEvent.click(screen.getByRole("button", { name: "1 more" }));
+    expect(screen.getByText(/cannot read/)).toHaveTextContent("/lib/a");
+    expect(screen.queryByRole("button", { name: /more$/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss message" }));
+    expect(screen.queryByText(/cannot read/)).toBeNull();
+  });
+});
+
+describe("retraining that cannot proceed", () => {
+  it("says why next to the button, until it works", async () => {
+    answers.retrain = () => Promise.reject("retraining needs examples from at least two categories: set one");
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Retrain now" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Retraining needs examples from at least two categories: set one");
+    expect(alert.closest("main")).not.toBeNull();
+    answers.retrain = () => null;
+    fireEvent.click(screen.getByRole("button", { name: "Retrain now" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+});
+
+describe("progress with offline folders", () => {
+  const counts = (root: number, c = {}) => ({ root, waiting: 0, done: 0, failed: 0, offlineWaiting: 0, offlineTotal: 0, ...c });
+
+  it.each([
+    [[counts(1)], "Nothing indexed yet"],
+    [[counts(1, { done: 5 })], "Analysis complete: 5 done"],
+    [[counts(1, { offlineWaiting: 120, offlineTotal: 300 })], "120 samples waiting for an offline folder"],
+    [[counts(1, { offlineWaiting: 1, offlineTotal: 1 })], "1 sample waiting for an offline folder"],
+    [[counts(1, { offlineTotal: 1 })], "1 sample in an offline folder"],
+    [
+      [counts(1, { offlineWaiting: 1000, offlineTotal: 1000 }), counts(2, { offlineWaiting: 200, offlineTotal: 200 }), counts(3, { done: 5 })],
+      "5 done · 1,200 samples waiting for offline folders",
+    ],
+    [
+      [counts(1, { waiting: 3, done: 5 }), counts(2, { offlineWaiting: 2, offlineTotal: 9 })],
+      "Analyzing: 3 waiting, 5 done · 2 samples waiting for an offline folder",
+    ],
+  ])("shows them: case %#", async (roots, text) => {
+    render(<App />);
+    await screen.findByText("Drums");
+    emit({ kind: "progress", roots, predictions: 0 });
+    expect(document.querySelector(".progress-summary .meter + span")).toHaveTextContent(new RegExp(`^${text}$`));
+  });
+
+  it("notices when only the offline counts change", async () => {
+    render(<App />);
+    await screen.findByText("Drums");
+    emit({ kind: "progress", roots: [counts(1)], predictions: 0 });
+    emit({ kind: "progress", roots: [counts(1, { offlineWaiting: 2, offlineTotal: 2 })], predictions: 0 });
+    expect(screen.getByText(/2 samples waiting/)).toBeInTheDocument();
+  });
+
+  it("forgets the counts of a removed folder", async () => {
+    answers["plugin:dialog|message"] = () => "Remove folder";
+    render(<App />);
+    await screen.findByText("Drums");
+    emit({ kind: "progress", roots: [counts(1, { done: 5 })], predictions: 0 });
+    expect(screen.getByText(/5 done/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "remove" }));
+    await waitFor(() => expect(screen.queryByText(/5 done/)).toBeNull());
+  });
+});
+
+describe("a folder that goes offline and returns", () => {
+  /** Two folders with one sample each; `set` changes the state of the second. */
+  const start = async () => {
+    const rows = [sample(1, "a.wav"), sample(2, "b.wav", 2)];
+    let state: "available" | "offline" = "available";
+    const reachable = () => rows.filter((r) => r.rootId === 1 || state === "available");
+    listing = reachable();
+    answers.list_roots = () => [
+      { id: 1, path: "/lib", state: "available" },
+      { id: 2, path: "/drive", state },
+    ];
+    answers.folder_tree = ({ root, prefix }) =>
+      prefix ? [] : [{ name: `in ${root}`, path: "x", sampleCount: 1, waiting: 0, analyzed: 1, failed: 0, missing: 0 }];
+    answers.similar = ({ reference }) => ({
+      neighbors: reachable().filter((r) => r.sampleId !== reference).map((row) => ({ row, distance: 0 })),
+      excludedWithoutVector: 0,
+    });
+    answers.peaks = ({ sample: id }) =>
+      id === 2 && state === "offline" ? Promise.reject("the folder /drive is offline") : [];
+    render(<App />);
+    await screen.findByText("in 2");
+    return (next: typeof state) => {
+      state = next;
+      listing = reachable();
+      emit({ kind: "scan", events: [{ type: "rootState", root: 2, state }] });
+    };
+  };
+  const later = { timeout: 3000 };
+
+  it("refreshes the tree, the list and the Similar panel both times", async () => {
+    const set = await start();
+    click(await row("a.wav"));
+    await within(similarPanel()).findByText("b.wav");
+
+    set("offline");
+    expect(await screen.findByText(/1 folder is offline/)).toHaveTextContent(/hidden until it is back.*nothing was deleted.*on purpose.*remove/i);
+    expect(screen.queryByText("in 2")).toBeNull();
+    await waitFor(() => expect(within(similarPanel()).queryByText("b.wav")).toBeNull(), later);
+    await waitFor(() => expect(within(list()).queryByTitle("b.wav")).toBeNull(), later);
+
+    set("available");
+    await screen.findByText("in 2");
+    expect(screen.queryByText(/is offline/)).toBeNull();
+    await within(similarPanel()).findByText("b.wav", {}, later);
+    await waitFor(() => expect(within(list()).getByTitle("b.wav")).toBeInTheDocument(), later);
+  });
+
+  it("keeps the hidden sample picked but out of the selection", async () => {
+    const set = await start();
+    click(await row("a.wav"));
+    click(await row("b.wav"), { ctrlKey: true });
+    await waitFor(() => expect(callsOf("peaks").map((c) => c.sample)).toEqual([2]));
+
+    set("offline");
+    await waitFor(() => expect(within(list()).queryByTitle("b.wav")).toBeNull(), later);
+    expect(waveformName()).toBe("b.wav");
+    expect(await screen.findByText("the folder /drive is offline")).toBeInTheDocument();
+    dragOut(await row("a.wav"));
+    await waitFor(() => expect(drags()).toEqual([["/lib/a.wav"]]));
+    release();
+
+    set("available");
+    await waitFor(() => expect(within(list()).getByTitle("b.wav")).toBeInTheDocument(), later);
+    await waitFor(() => expect(screen.queryByText("the folder /drive is offline")).toBeNull());
+    expect(selectedNames()).toEqual(["a.wav"]);
+    expect(document.querySelector(".error-text")).toBeNull();
+  });
+
+  it("drops a removed folder from the Similar panel", async () => {
+    const set = await start();
+    click(await row("a.wav"));
+    await within(similarPanel()).findByText("b.wav");
+    answers["plugin:dialog|message"] = () => "Remove folder";
+    answers.remove_root = () => {
+      answers.list_roots = () => [{ id: 1, path: "/lib", state: "available" }];
+      set("offline");
+    };
+    fireEvent.click(screen.getAllByRole("button", { name: "remove" })[1]);
+    await waitFor(() => expect(callsOf("remove_root")).toEqual([{ root: 2 }]));
+    await waitFor(() => expect(within(similarPanel()).queryByText("b.wav")).toBeNull(), later);
+  });
+});
+
 describe("pressing a row of a multi-selection (DESKTOP-11)", () => {
   const selectAll = async () => {
     listing = [sample(1, "a.wav"), sample(2, "b.wav"), sample(3, "c.wav")];

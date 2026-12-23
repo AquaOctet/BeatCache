@@ -109,6 +109,11 @@ export interface RootProgress {
   waiting: number;
   done: number;
   failed: number;
+  /** Samples waiting for this offline root to return; the counts above are
+   * zero meanwhile. */
+  offlineWaiting: number;
+  /** All samples in this offline root, analyzed ones included. */
+  offlineTotal: number;
 }
 
 export type ScanEvent =

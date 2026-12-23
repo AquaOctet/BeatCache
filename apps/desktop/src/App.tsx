@@ -2,7 +2,7 @@
 // bottom waveform, right similar panel, footer progress. Filters live here so
 // they persist across folder and root changes (R13, AE3).
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   api,
   emptyFilter,
@@ -81,6 +81,16 @@ function skippedMessage(paths: string[]): string {
   return `Not dragged because the file was not found: ${shown}${more}`;
 }
 
+/** Messages kept at most; a scan can report every folder it cannot read. */
+const MAX_MESSAGES = 100;
+
+/** Adds a message, the newest last and none twice, or drops the shown one or
+ * all of them. */
+function messagesReducer(messages: string[], action: string | { drop: "shown" | "all" }): string[] {
+  if (typeof action === "string") return [...messages.filter((m) => m !== action), action].slice(-MAX_MESSAGES);
+  return action.drop === "all" ? [] : messages.slice(0, -1);
+}
+
 export default function App() {
   const [roots, setRoots] = useState<Root[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -110,9 +120,10 @@ export default function App() {
   /** Where and when the current playback started, for the playhead. */
   const [playback, setPlayback] = useState<{ sampleId: number; start: number; at: number } | null>(null);
   const [progress, setProgress] = useState<RootProgress[]>([]);
-  const [lastError, setLastError] = useState<string | null>(null);
+  const [messages, setLastError] = useReducer(messagesReducer, []);
   const [retrainSuggested, setRetrainSuggested] = useState(false);
   const [retraining, setRetraining] = useState(false);
+  const [retrainError, setRetrainError] = useState<string | null>(null);
   const lastPredictions = useRef<number | null>(null);
   const [listTick, setListTick] = useState(0);
   const [treeTick, setTreeTick] = useState(0);
@@ -191,7 +202,14 @@ export default function App() {
             prev.length !== ev.roots.length ||
             prev.some((p, i) => {
               const n = ev.roots[i];
-              return !n || p.root !== n.root || p.waiting !== n.waiting || p.done !== n.done || p.failed !== n.failed;
+              return (
+                p.root !== n.root ||
+                p.waiting !== n.waiting ||
+                p.done !== n.done ||
+                p.failed !== n.failed ||
+                p.offlineWaiting !== n.offlineWaiting ||
+                p.offlineTotal !== n.offlineTotal
+              );
             });
           if (changed) scheduleRefresh();
           return changed ? ev.roots : prev;
@@ -303,6 +321,17 @@ export default function App() {
   useEffect(() => {
     replaceSelection(new Set());
   }, [scope, queryFilter, replaceSelection]);
+
+  // The same goes for a folder that went offline. A lookup still running goes
+  // on, and its answer is checked here in turn.
+  useEffect(() => {
+    const offline = roots.filter((r) => r.state === "offline").map((r) => `${r.id}/`);
+    if (offline.length === 0) return;
+    const kept = [...selected].filter((key) => !offline.some((prefix) => key.startsWith(prefix)));
+    if (kept.length === selected.size) return;
+    latestSelection.current = new Set(kept);
+    setSelected(latestSelection.current);
+  }, [roots, selected]);
 
   // Engine events: refresh the rows on screen in place. Pages off screen are
   // only marked stale and reload when scrolled back to.
@@ -497,12 +526,14 @@ export default function App() {
 
   const onRetrain = useCallback(async () => {
     setRetraining(true);
+    setRetrainError(null);
     try {
       await api.retrain();
       setRetrainSuggested(false);
       setListTick((t) => t + 1);
     } catch (e) {
-      setLastError(String(e));
+      const message = String(e);
+      setRetrainError(message.charAt(0).toUpperCase() + message.slice(1));
     } finally {
       setRetraining(false);
     }
@@ -530,6 +561,8 @@ export default function App() {
         setReference(keep);
         setCurrent(keep);
         replaceSelection(new Set([...latestSelection.current].filter((key) => !key.startsWith(`${root}/`))));
+        // The engine sends no new counts for this.
+        setProgress((prev) => prev.filter((p) => p.root !== root));
       } catch (e) {
         setLastError(String(e));
       }
@@ -571,6 +604,14 @@ export default function App() {
             </button>
           </div>
         )}
+        {retrainError && (
+          <div className="banner error" role="alert">
+            {retrainError}{" "}
+            <button type="button" className="mini" onClick={() => setRetrainError(null)} aria-label="Dismiss retraining message">
+              ✕
+            </button>
+          </div>
+        )}
         <SampleList
           rows={rows}
           total={total}
@@ -596,6 +637,7 @@ export default function App() {
         />
         <Waveform
           sample={current}
+          reachable={current === null || rootsMap.get(current.rootId)?.state !== "offline"}
           playing={playingId !== null && playingId === currentId}
           playback={playback !== null && playback.sampleId === currentId ? playback : null}
           onPlay={play}
@@ -616,7 +658,13 @@ export default function App() {
         onDrag={onDrag}
         onAnalyzeNow={onAnalyzeNow}
       />
-      <ProgressBar progress={progress} roots={rootsMap} lastError={lastError} onDismissError={() => setLastError(null)} />
+      <ProgressBar
+        progress={progress}
+        roots={rootsMap}
+        messages={messages}
+        onNextMessage={() => setLastError({ drop: "shown" })}
+        onDismissMessages={() => setLastError({ drop: "all" })}
+      />
     </div>
   );
 }
