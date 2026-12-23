@@ -58,18 +58,19 @@ rust-clippy:
     - cargo clippy --workspace --locked -- -D warnings
 
 # KTD9: licence policy. Only cargo-deny is needed here; no Tauri prerequisites.
-# cargo-deny is pinned: newer releases need a newer Rust than this image has.
 licence-check:
   image: rust:1.88-trixie
   stage: test
   before_script:
     - export PATH="$CARGO_HOME/bin:$PATH"
+    # Pinned: cargo-deny 0.21+ needs a newer rustc than this image's 1.88 (0.22.x needs 1.95),
+    # so an unpinned install fails whenever the cache is empty. 0.20.2 is the last for 1.88.
     - command -v cargo-deny || cargo install cargo-deny --locked --version 0.20.2
   script:
     - export PATH="$CARGO_HOME/bin:$PATH"
     - cargo deny check licenses
   cache:
-    key: cargo-deny
+    key: cargo-deny-0.20.2
     paths:
       - .cargo/bin
 
