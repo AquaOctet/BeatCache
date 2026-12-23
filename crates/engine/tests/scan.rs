@@ -808,3 +808,79 @@ fn of_two_names_that_differ_in_case_the_listed_one_stays() {
     reconcile_path(&f.lib, root, &RelPath::new("kick.wav"), &mut |_| {}).unwrap();
     assert_eq!(rel_paths(&f.lib, root), ["Kick.wav"]);
 }
+
+/// Every ext4 drive has a `lost+found` that only root can read.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_subfolder_is_mentioned_once_and_the_rest_stays_live() {
+    let f = fixture();
+    for rel in [
+        "lost+found/x.wav",
+        "Packs/Private/p.wav",
+        "Packs/Open/o.wav",
+    ] {
+        write_file(&f.root_dir, rel, rel.as_bytes());
+    }
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    let (Some(_lost), Some(_private)) = (
+        Locked::new(f.root_dir.join("lost+found")),
+        Locked::new(f.root_dir.join("Packs/Private")),
+    ) else {
+        return;
+    };
+    let (watcher, events) = Watcher::start(Arc::clone(&f.lib)).unwrap();
+    for _ in 0..3 {
+        watcher.reconcile_now(root).unwrap();
+    }
+    let errors: Vec<String> = events
+        .try_iter()
+        .filter_map(|e| match e {
+            ScanEvent::Error { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("Private") && !errors[0].contains("lost+found"));
+    assert_eq!(watcher.watched(), [root]);
+
+    write_file(&f.root_dir, "top.wav", b"top");
+    write_file(&f.root_dir, "Packs/Open/deep.wav", b"deep");
+    write_file(&f.root_dir, "Packs/New/first.wav", b"first");
+    let expected = [
+        "Packs/New/first.wav",
+        "Packs/Open/deep.wav",
+        "Packs/Open/o.wav",
+        "top.wav",
+    ];
+    assert!(
+        wait_for(Duration::from_secs(5), || rel_paths(&f.lib, root)
+            == expected),
+        "{:?}",
+        rel_paths(&f.lib, root)
+    );
+    watcher.stop();
+}
+
+/// Linux names are bytes: the stored form has to follow the disk. macOS opens
+/// both forms and always stores the composed one.
+#[test]
+fn a_rename_that_only_changes_the_unicode_form_keeps_the_file_open() {
+    let f = fixture();
+    let (decomposed, composed) = ("Cafe\u{0301}.wav", "Caf\u{00e9}.wav");
+    write_file(&f.root_dir, decomposed, b"coffee");
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    let (watcher, _events) = Watcher::start(Arc::clone(&f.lib)).unwrap();
+    watcher.reconcile_now(root).unwrap();
+
+    fs::rename(f.root_dir.join(decomposed), f.root_dir.join(composed)).unwrap();
+    let opens = || {
+        let listed = rel_paths(&f.lib, root);
+        listed.len() == 1 && listed[0] == composed && f.root_dir.join(&listed[0]).is_file()
+    };
+    assert!(
+        wait_for(Duration::from_secs(5), opens),
+        "{:?}",
+        rel_paths(&f.lib, root)
+    );
+    watcher.stop();
+}

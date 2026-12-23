@@ -168,6 +168,13 @@ pub fn walk_under(root: &Path, dir: &Path) -> io::Result<Walk> {
 }
 
 impl Walk {
+    /// The result for a folder or file that could not even be opened.
+    pub(crate) fn failed(path: PathBuf, rel: &RelPath, error: io::Error) -> Self {
+        let mut walk = Self::default();
+        walk.skip(path, rel.as_str(), error);
+        walk
+    }
+
     /// Notes something that could not be read. What has disappeared since its
     /// folder was listed is simply not there.
     fn skip(&mut self, path: PathBuf, rel: &str, error: io::Error) {

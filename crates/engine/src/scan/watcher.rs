@@ -31,7 +31,7 @@ use crate::scan::reconcile::{
     go_offline, is_offline, reconcile_path_with_metadata, reconcile_root_with, stat,
     ReconcileReport,
 };
-use crate::scan::walker::is_skipped_segment;
+use crate::scan::walker::{is_absent, is_skipped_segment, looks_empty};
 use crate::scan::{Error, Result, ScanEvent};
 
 /// Debounce window: bursts of events within it collapse into one batch.
@@ -46,9 +46,48 @@ struct WatchedRoot {
     /// The canonical path, which is what backends report (e.g. `/private/var`
     /// for `/var` on macOS).
     canonical: PathBuf,
+    /// The folder itself when its watch was started.
+    folder: Option<FolderId>,
+}
+
+/// Device and inode of a folder: another drive mounted at the same path, or
+/// the bare mount point after unmounting, differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FolderId {
+    device: u64,
+    inode: u64,
+}
+
+impl FolderId {
+    #[cfg(unix)]
+    fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::metadata(path).ok()?;
+        Some(Self {
+            device: md.dev(),
+            inode: md.ino(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn of(_: &Path) -> Option<Self> {
+        None
+    }
 }
 
 impl WatchedRoot {
+    /// Whether the root is still the folder that is being watched. Some
+    /// network disks renumber their inodes, so another inode alone only counts
+    /// when there is nothing in the folder either.
+    fn is_same_folder(&self) -> bool {
+        match (self.folder, FolderId::of(&self.stored)) {
+            (Some(then), Some(now)) => {
+                then.device == now.device && (then.inode == now.inode || !looks_empty(&self.stored))
+            }
+            _ => true,
+        }
+    }
+
     fn relative(&self, path: &Path) -> Option<RelPath> {
         RelPath::relative_to(&self.canonical, path)
             .or_else(|| RelPath::relative_to(&self.stored, path))
@@ -93,9 +132,48 @@ impl OsWatch {
             debouncer,
             path: path.to_path_buf(),
         };
-        watch.debouncer.watch(path, RecursiveMode::Recursive)?;
+        watch_readable(path, &mut |folder| {
+            watch.debouncer.watch(folder, RecursiveMode::Recursive)
+        })?;
         Ok(Box::new(watch))
     }
+}
+
+/// Watches a folder tree with `watch`, which is recursive, leaving out folders
+/// that cannot be read. On Linux `notify` gives up at the first of those, by
+/// then watching the folder it was asked for and some of the ones below, so
+/// the subfolders are watched one by one. Any other error, such as the limit
+/// on watches, is returned.
+fn watch_readable(
+    folder: &Path,
+    watch: &mut dyn FnMut(&Path) -> notify::Result<()>,
+) -> notify::Result<()> {
+    let Err(error) = watch(folder) else {
+        return Ok(());
+    };
+    let skippable = match &error.kind {
+        notify::ErrorKind::PathNotFound => true,
+        notify::ErrorKind::Io(e) => {
+            e.kind() == std::io::ErrorKind::PermissionDenied || is_absent(e)
+        }
+        _ => false,
+    };
+    if !skippable {
+        return Err(error);
+    }
+    let entries = std::fs::read_dir(folder).map_err(|_| error)?;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let subfolder = entry.path();
+        match watch_readable(&subfolder, watch) {
+            // It cannot be read itself, or is gone by now.
+            Err(_) if std::fs::read_dir(&subfolder).is_err() => {}
+            result => result?,
+        }
+    }
+    Ok(())
 }
 
 impl Drop for OsWatch {
@@ -111,15 +189,19 @@ impl Drop for OsWatch {
 struct Work {
     /// Everything: `targets` do not matter.
     rescan: bool,
+    /// With `rescan`: also replace the watch, see [`Shared::scan`].
+    renew: bool,
     /// Paths in their exact spelling, in the order they were reported.
     targets: Vec<RelPath>,
     seen: HashSet<String>,
 }
 
 impl Work {
+    /// A full rescan that also renews the watch.
     fn rescan() -> Self {
         Self {
             rescan: true,
+            renew: true,
             ..Default::default()
         }
     }
@@ -132,6 +214,7 @@ impl Work {
 
     fn merge(&mut self, other: Work) {
         self.rescan |= other.rescan;
+        self.renew |= other.renew;
         for rel in other.targets {
             self.add(rel);
         }
@@ -148,6 +231,9 @@ struct Shared {
     /// Roots a thread is working on.
     busy: Mutex<HashSet<RootId>>,
     released: Condvar,
+    /// What the last scan of a root could not read, and events since: told
+    /// once, not at every scan.
+    told: Mutex<HashMap<RootId, HashSet<String>>>,
     commands: Sender<Command>,
     events: Sender<ScanEvent>,
 }
@@ -205,6 +291,7 @@ impl Watcher {
             watches: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashSet::new()),
             released: Condvar::new(),
+            told: Mutex::new(HashMap::new()),
             commands,
             events: events.clone(),
         });
@@ -276,6 +363,7 @@ impl Watcher {
     pub fn remove_root(&self, root: RootId) -> Result<()> {
         self.shared.lib.mark_root_removed(root)?;
         self.shared.release(root);
+        lock(&self.shared.told).remove(&root);
         let _ = self.cleanup.send(());
         Ok(())
     }
@@ -361,14 +449,22 @@ impl Shared {
         lock(&self.watches).contains_key(&root)
     }
 
+    /// See [`WatchedRoot::is_same_folder`]; true for a root without a watch.
+    fn is_same_folder(&self, root: RootId) -> bool {
+        let watched = lock(&self.watches).get(&root).map(|(w, _)| w.clone());
+        watched.is_none_or(|w| w.is_same_folder())
+    }
+
     /// Starts the operating system's watch on a root that has none.
     fn install(&self, root: RootId, path: &Path) -> Result<()> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let folder = FolderId::of(path);
         let watch = (self.backend)(path, self.commands.clone())?;
         let location = WatchedRoot {
             id: root,
             stored: path.to_path_buf(),
             canonical,
+            folder,
         };
         lock(&self.watches).insert(root, (location, watch));
         // Removed from the library meanwhile, by a thread that found no watch.
@@ -404,6 +500,18 @@ impl Shared {
         result
     }
 
+    /// Reports trouble with a file or folder in a root, unless it has been
+    /// already.
+    fn tell(&self, root: RootId, message: String) {
+        let mut told = lock(&self.told);
+        if told.entry(root).or_default().insert(message.clone()) {
+            self.emit(ScanEvent::Error {
+                root: Some(root),
+                message,
+            });
+        }
+    }
+
     fn watch_and_reconcile(&self, root: RootId, renew: bool) -> Result<ReconcileReport> {
         let path = self
             .lib
@@ -418,10 +526,23 @@ impl Shared {
         } else {
             self.install(root, &path)
         };
-        let report = reconcile_root_with(&self.lib, root, &mut |e| self.emit(e))?;
+        let before = lock(&self.told).get(&root).cloned().unwrap_or_default();
+        let mut told = HashSet::new();
+        let report = reconcile_root_with(&self.lib, root, &mut |event| {
+            if let ScanEvent::Error { message, .. } = &event {
+                told.insert(message.clone());
+                if before.contains(message) {
+                    return;
+                }
+            }
+            self.emit(event);
+        })?;
         if report.state == RootState::Offline {
             self.release(root);
-        } else if let Err(e) = watching {
+            return Ok(report);
+        }
+        lock(&self.told).insert(root, told);
+        if let Err(e) = watching {
             self.emit(ScanEvent::Error {
                 root: Some(root),
                 message: not_watched_message(&path, &e),
@@ -474,14 +595,14 @@ fn worker_loop(shared: &Shared, commands: Receiver<Command>) {
         match command {
             Command::Stop => break,
             Command::Rescan(root) => {
-                apply(shared, [(root, Work::rescan())].into(), true, &mut deferred);
+                apply(shared, [(root, Work::rescan())].into(), &mut deferred);
             }
             Command::RescanAll => {
-                apply(shared, rescan_everything(shared), true, &mut deferred);
+                apply(shared, rescan_everything(shared), &mut deferred);
             }
             Command::Released(root) => {
                 if let Some(work) = deferred.remove(&root) {
-                    apply(shared, [(root, work)].into(), false, &mut deferred);
+                    apply(shared, [(root, work)].into(), &mut deferred);
                 }
             }
             Command::Fs(result) => {
@@ -492,7 +613,7 @@ fn worker_loop(shared: &Shared, commands: Receiver<Command>) {
                 // A lost event may be a new folder, which inotify then does
                 // not watch, so everything is watched afresh.
                 match collect_work(&roots, result) {
-                    Ok(work) => apply(shared, work, false, &mut deferred),
+                    Ok(work) => apply(shared, work, &mut deferred),
                     Err(errors) => {
                         for message in errors {
                             shared.emit(ScanEvent::Error {
@@ -500,7 +621,7 @@ fn worker_loop(shared: &Shared, commands: Receiver<Command>) {
                                 message,
                             });
                         }
-                        apply(shared, rescan_everything(shared), true, &mut deferred);
+                        apply(shared, rescan_everything(shared), &mut deferred);
                     }
                 }
             }
@@ -561,15 +682,9 @@ fn collect_work(
 }
 
 /// Does the work of a batch, except on roots another thread has claimed:
-/// that is put aside in `deferred`. Full rescans come first (see
-/// [`Shared::scan`] for `renew`), then paths that are gone in any root before
+/// that is put aside in `deferred`. Full rescans come first, then paths that are gone in any root before
 /// paths that exist, so a rename lands as `Moved`.
-fn apply(
-    shared: &Shared,
-    work: BTreeMap<RootId, Work>,
-    renew: bool,
-    deferred: &mut BTreeMap<RootId, Work>,
-) {
+fn apply(shared: &Shared, work: BTreeMap<RootId, Work>, deferred: &mut BTreeMap<RootId, Work>) {
     let mut claims = Vec::new();
     let (mut gone, mut present) = (Vec::new(), Vec::new());
     for (root, work) in work {
@@ -579,7 +694,7 @@ fn apply(
         };
         if work.rescan {
             // Reports its own outcome.
-            let _ = shared.scan(root, renew);
+            let _ = shared.scan(root, work.renew);
             continue;
         }
         claims.push(claim);
@@ -599,10 +714,7 @@ fn apply(
                 .map(|(rel, meta)| (root, rel, Some(meta))),
         );
         for e in split.errors {
-            shared.emit(ScanEvent::Error {
-                root: Some(root),
-                message: e.to_string(),
-            });
+            shared.tell(root, e.to_string());
         }
     }
 
@@ -611,12 +723,16 @@ fn apply(
         if offline.contains(&root) {
             continue;
         }
-        let mut emit = |e| shared.emit(e);
-        match reconcile_path_with_metadata(&shared.lib, root, &rel, meta, &mut emit) {
+        let mut emit = |event| match event {
+            ScanEvent::Error { message, .. } => shared.tell(root, message),
+            event => shared.emit(event),
+        };
+        let same_folder = || shared.is_same_folder(root);
+        match reconcile_path_with_metadata(&shared.lib, root, &rel, meta, &same_folder, &mut emit) {
             Ok(_) => {}
             Err(Error::RootOffline(_)) => {
                 offline.insert(root);
-                let _ = shared.scan(root, false);
+                let _ = shared.scan(root, true);
             }
             Err(_) if matches!(shared.lib.get_root(root), Ok(None)) => {
                 offline.insert(root); // removed
@@ -699,9 +815,38 @@ mod tests {
             Watcher::start_with(Arc::clone(&self.lib), backend).unwrap()
         }
 
+        /// With a log of when watches start and end.
+        fn start_logged(&self) -> (Watcher, Receiver<ScanEvent>, Log) {
+            let log = Log::default();
+            let backend_log = Arc::clone(&log);
+            let (watcher, events) = self.start(move |_| {
+                lock(&backend_log).push("start");
+                Ok(Box::new(Logged(Arc::clone(&backend_log))))
+            });
+            (watcher, events, log)
+        }
+
         fn listed(&self, root: RootId) -> Vec<String> {
             let samples = self.lib.list_samples(root, None).unwrap();
             samples.into_iter().map(|s| s.rel_path).collect()
+        }
+    }
+
+    type Log = Arc<Mutex<Vec<&'static str>>>;
+
+    struct Logged(Log);
+
+    impl Drop for Logged {
+        fn drop(&mut self) {
+            lock(&self.0).push("end");
+        }
+    }
+
+    fn next_reconciled(events: &Receiver<ScanEvent>) -> ReconcileReport {
+        loop {
+            if let ScanEvent::RootReconciled { report, .. } = events.recv_timeout(LONG).unwrap() {
+                return report;
+            }
         }
     }
 
@@ -788,22 +933,9 @@ mod tests {
 
     #[test]
     fn a_rescan_replaces_a_watch_that_may_have_died_with_its_mount() {
-        struct Logged(Arc<Mutex<Vec<&'static str>>>);
-        impl Drop for Logged {
-            fn drop(&mut self) {
-                lock(&self.0).push("end");
-            }
-        }
         let f = Fixture::new();
         let (root, _dir) = f.root("A");
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let (watcher, events) = {
-            let log = Arc::clone(&log);
-            f.start(move |_| {
-                lock(&log).push("start");
-                Ok(Box::new(Logged(Arc::clone(&log))))
-            })
-        };
+        let (watcher, events, log) = f.start_logged();
         watcher.reconcile_now(root).unwrap();
         watcher.reconcile_now(root).unwrap();
         // One at a time: the watches of both could exceed the limit.
@@ -811,10 +943,7 @@ mod tests {
 
         let _ = events.try_iter().count();
         watcher.rescan_all().unwrap();
-        while !matches!(
-            events.recv_timeout(LONG).unwrap(),
-            ScanEvent::RootReconciled { .. }
-        ) {}
+        next_reconciled(&events);
         assert_eq!(lock(&log).len(), 5, "also when the worker rescans");
         watcher.stop();
     }
@@ -838,5 +967,114 @@ mod tests {
         );
         assert_eq!(targets.gone, [RelPath::new("deleted.wav")]);
         assert_eq!(targets.present.len(), 2);
+    }
+
+    #[test]
+    fn a_root_that_goes_offline_is_no_longer_watched() {
+        let f = Fixture::new();
+        let (root, dir) = f.root("A");
+        let (watcher, _events, log) = f.start_logged();
+        watcher.reconcile_now(root).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        // This backend, unlike a real one, also accepts a folder that is gone.
+        let report = watcher.reconcile_now(root).unwrap();
+        assert_eq!(report.state, RootState::Offline);
+        assert!(watcher.watched().is_empty());
+        assert_eq!(*lock(&log), ["start", "end", "start", "end"]);
+        watcher.stop();
+    }
+
+    #[test]
+    fn an_overflow_during_a_scan_still_renews_the_watch_afterwards() {
+        let f = Fixture::new();
+        let (root, _dir) = f.root("A");
+        let (other, other_dir) = f.root("B");
+        let (watcher, events, log) = f.start_logged();
+        watcher.reconcile_now(root).unwrap();
+        watcher.reconcile_now(other).unwrap();
+        let scan = watcher.shared.claim(root);
+        let _ = events.try_iter().count();
+
+        let overflow = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        watcher.inject(Ok(vec![DebouncedEvent::new(
+            overflow,
+            std::time::Instant::now(),
+        )]));
+        next_reconciled(&events); // of the other root
+        fs::write(other_dir.join("b.wav"), b"b").unwrap();
+        watcher.inject(created(other_dir.join("b.wav")));
+        next_observed(&events); // so the overflow has been dealt with
+        lock(&log).clear();
+        drop(scan);
+        next_reconciled(&events);
+        assert_eq!(*lock(&log), ["end", "start"]);
+        watcher.stop();
+    }
+
+    #[test]
+    fn an_event_that_is_handled_after_its_drive_went_away_marks_nothing_missing() {
+        let f = Fixture::new();
+        let (root, dir) = f.root("A");
+        fs::create_dir(dir.join("Pack")).unwrap();
+        for i in 0..5 {
+            fs::write(dir.join(format!("Pack/{i}.wav")), [i]).unwrap();
+        }
+        let (watcher, events, _log) = f.start_logged();
+        watcher.reconcile_now(root).unwrap();
+        let _ = events.try_iter().count();
+
+        // The mount point stays behind.
+        fs::rename(&dir, f.tmp.path().join("unplugged")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        watcher.inject(created(dir.join("Pack")));
+        assert_eq!(next_reconciled(&events).state, RootState::Offline);
+        assert_eq!(f.listed(root).len(), 5);
+        assert!(watcher.watched().is_empty());
+        watcher.stop();
+    }
+
+    /// Behaves like `notify` on Linux: watches the folder and those below it
+    /// until one cannot be read.
+    #[cfg(unix)]
+    #[test]
+    fn folders_that_cannot_be_read_are_left_out_of_the_watch() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["a/deep", "b/locked", "b/open/deep", "locked", "z"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let lock_all = |mode| {
+            for dir in ["b/locked", "locked"] {
+                fs::set_permissions(root.join(dir), fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        fn like_notify(dir: &Path, watched: &mut HashSet<PathBuf>) -> notify::Result<()> {
+            let entries = fs::read_dir(dir).map_err(notify::Error::io)?;
+            watched.insert(dir.to_path_buf());
+            for entry in entries.flatten() {
+                like_notify(&entry.path(), watched)?;
+            }
+            Ok(())
+        }
+        lock_all(0o000);
+        if fs::read_dir(root.join("locked")).is_ok() {
+            return; // running as root
+        }
+        let mut watched = HashSet::new();
+        let result = watch_readable(root, &mut |dir| like_notify(dir, &mut watched));
+        let limit = watch_readable(root, &mut |dir| match dir == root {
+            true => Err(notify::Error::io(
+                std::io::ErrorKind::PermissionDenied.into(),
+            )),
+            false => Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)),
+        });
+        lock_all(0o755);
+
+        result.unwrap();
+        let expected = ["", "a", "a/deep", "b", "b/open", "b/open/deep", "z"];
+        assert_eq!(watched, expected.map(|d| root.join(d)).into());
+        let limit = limit.unwrap_err();
+        assert!(matches!(limit.kind, notify::ErrorKind::MaxFilesWatch));
     }
 }

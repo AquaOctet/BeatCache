@@ -138,7 +138,7 @@ pub fn reconcile_path(
         .path
         .join(rel.as_str());
     let meta = stat(&full)?;
-    reconcile_path_with_metadata(lib, root, rel, meta, emit)
+    reconcile_path_with_metadata(lib, root, rel, meta, &|| true, emit)
 }
 
 /// The metadata of `path` itself (links are not followed), `None` when it
@@ -156,12 +156,15 @@ pub(crate) fn stat(path: &Path) -> Result<Option<Metadata>> {
 
 /// [`reconcile_path`] for a caller that has already stat'd the path:
 /// `meta` is `symlink_metadata` of the path inside the root as stored in the
-/// library, `None` when it does not exist.
-pub fn reconcile_path_with_metadata(
+/// library, `None` when it does not exist. `same_folder` is asked once the
+/// disk has been read whether the root is still the folder it was; if not,
+/// nothing that was read counts and the root is taken to be offline.
+pub(crate) fn reconcile_path_with_metadata(
     lib: &Library,
     root: RootId,
     rel: &RelPath,
     meta: Option<Metadata>,
+    same_folder: &dyn Fn() -> bool,
     emit: &mut dyn FnMut(ScanEvent),
 ) -> Result<ReconcileReport> {
     let info = lib
@@ -175,8 +178,9 @@ pub fn reconcile_path_with_metadata(
     }
     let full = info.path.join(rel.as_str());
     let on_disk = match meta {
-        Some(md) if md.is_dir() => walker::walk_under(&info.path, &full)
-            .map_err(|source| Error::Unreadable { path: full, source })?,
+        Some(md) if md.is_dir() => {
+            walker::walk_under(&info.path, &full).unwrap_or_else(|e| Walk::failed(full, rel, e))
+        }
         Some(md) if md.is_file() && is_listable_rel_path(rel) => Walk {
             files: vec![WalkedFile {
                 path: full,
@@ -189,6 +193,9 @@ pub fn reconcile_path_with_metadata(
         // A symlink, an ignored file, or nothing at all: nothing to list.
         _ => Walk::default(),
     };
+    if !same_folder() {
+        return Err(Error::RootOffline(root.0));
+    }
     reconcile_scope(lib, &info, rel.as_str(), on_disk, emit)
 }
 
@@ -361,17 +368,28 @@ fn is_at_or_under(key: &str, keys: &HashSet<String>) -> bool {
 }
 
 /// One message for everything a walk could not read: a failing disk can have
-/// thousands of such folders.
+/// thousands of such folders. The `lost+found` at the top of a Linux drive is
+/// always private and never holds samples, so it is not worth a mention.
 fn unreadable_message(unreadable: &[Unreadable]) -> Option<String> {
+    let denied = |u: &Unreadable| u.error.kind() == std::io::ErrorKind::PermissionDenied;
+    let mut unreadable: Vec<&Unreadable> = unreadable
+        .iter()
+        .filter(|u| !(denied(u) && u.rel_path.as_str() == "lost+found"))
+        .collect();
+    // The same folders give the same message, whatever order they came in.
+    unreadable.sort_by(|a, b| a.path.cmp(&b.path));
     let first = unreadable.first()?;
+    let reason = match denied(first) {
+        true => "no permission to read it".to_string(),
+        false => first.error.to_string(),
+    };
     let more = match unreadable.len() - 1 {
         0 => String::new(),
         n => format!(" (and {n} more)"),
     };
     Some(format!(
-        "cannot read {}: {}{more}; files known to be there are kept",
+        "skipped {}: {reason}{more}. Files already listed there are kept",
         first.path.display(),
-        first.error
     ))
 }
 
