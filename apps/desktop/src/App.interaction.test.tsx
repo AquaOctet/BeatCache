@@ -393,3 +393,17 @@ describe("pressing a row of a multi-selection (DESKTOP-11)", () => {
     expect(selectedNames()).toEqual(["a.wav", "b.wav", "c.wav"]);
   });
 });
+
+describe("key filter (DESKTOP-24)", () => {
+  it("filters by major and minor keys together", async () => {
+    render(<App />);
+    await screen.findByText("Drums");
+    const keys = within(screen.getByRole("group", { name: "Keys" }));
+    fireEvent.click(keys.getByRole("button", { name: "C" }));
+    fireEvent.click(keys.getByRole("button", { name: "minor" }));
+    fireEvent.click(keys.getByRole("button", { name: "F#m" }));
+    await waitFor(() => expect(callsOf("search").at(-1)?.filter.keys).toEqual(["C", "F#m"]));
+    // The major selection is still visible from the minor keys.
+    expect(keys.getByRole("button", { name: "major" })).toHaveAttribute("title", "Show major keys (filtering by C)");
+  });
+});

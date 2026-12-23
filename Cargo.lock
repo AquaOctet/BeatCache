@@ -906,6 +906,7 @@ dependencies = [
  "gtk",
  "serde",
  "serde_json",
+ "stratum-dsp",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

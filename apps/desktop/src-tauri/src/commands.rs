@@ -932,6 +932,17 @@ mod tests {
         assert_eq!(watcher.watched(), vec![id]);
     }
 
+    /// The names the filter bar offers are the ones the engine stores.
+    #[test]
+    fn key_filter_names_match_the_engine() {
+        use stratum_dsp::analysis::result::Key;
+        let offered: HashMap<String, Vec<String>> =
+            serde_json::from_str(include_str!("../../src/lib/keys.json")).unwrap();
+        let stored = |key: fn(u32) -> Key| (0..12).map(|i| key(i).name()).collect::<Vec<_>>();
+        assert_eq!(offered["major"], stored(Key::Major));
+        assert_eq!(offered["minor"], stored(Key::Minor));
+    }
+
     #[test]
     fn ui_state_collapses_internal_stages() {
         assert_eq!(ui_state(AnalysisState::Listed), "waiting");

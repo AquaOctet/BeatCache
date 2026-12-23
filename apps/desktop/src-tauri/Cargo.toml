@@ -40,3 +40,5 @@ windows = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_Input_Ke
 
 [dev-dependencies]
 tempfile = "3.15"
+# The engine's key names, which the key filter must match.
+stratum-dsp = { version = "1.0", default-features = false }
