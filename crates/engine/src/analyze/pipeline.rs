@@ -5,7 +5,7 @@
 //!
 //! - Workers run the descriptors stage and, once a vector exists, the
 //!   category stage. Each stage is one transactional commit
-//!   ([`Library::commit_descriptors`], [`Library::set_prediction`]), so a
+//!   ([`Library::commit_descriptors`], [`Library::set_predictions`]), so a
 //!   crash resumes from the last committed stage and nothing already
 //!   committed is recomputed (AE1).
 //! - The embedding thread owns the ONNX Runtime session (one intra-op
@@ -763,14 +763,7 @@ fn route_by_state(sh: &Shared, id: SampleId) -> Option<Stage> {
 /// Marks a sample failed with a reason unless it already left the
 /// non-terminal states (a concurrent scan may have made it missing).
 fn fail(sh: &Shared, id: SampleId, reason: &str) {
-    let Ok(Some(s)) = sh.lib.get_sample(id) else {
-        return;
-    };
-    if stage_for(s.analysis_state).is_some() {
-        let _ = sh
-            .lib
-            .set_analysis_state(id, AnalysisState::Failed, Some(reason));
-    }
+    let _ = sh.lib.fail_pending(id, reason);
 }
 
 /// Fails a sample whose file in `root` could not be analyzed, unless the root
@@ -912,10 +905,11 @@ fn categorize(sh: &Shared, id: SampleId) -> Option<Stage> {
         Ok(Some(v)) => v,
         Ok(None) => {
             // Embedded without a vector: redo the embedding stage.
-            let _ = sh
-                .lib
-                .set_analysis_state(id, AnalysisState::Described, None);
-            return Some(Stage::Embedding);
+            if let Err(e) = sh.lib.redo_embedding(id) {
+                fail(sh, id, &format!("cannot redo the embedding: {e}"));
+                return None;
+            }
+            return route_by_state(sh, id);
         }
         Err(e) => {
             fail(sh, id, &format!("cannot read vector: {e}"));
@@ -923,11 +917,9 @@ fn categorize(sh: &Shared, id: SampleId) -> Option<Stage> {
         }
     };
     let p = head.predict(&assemble_features(&vector, s.duration, &s.descriptors));
-    if let Err(e) = sh.lib.set_prediction(
-        id,
-        p.category.map(Category::as_str),
-        f64::from(p.confidence),
-    ) {
+    let category = p.category.map(Category::as_str);
+    let prediction = [(id, category, f64::from(p.confidence))];
+    if let Err(e) = sh.lib.set_predictions(&prediction) {
         fail(sh, id, &format!("cannot store category: {e}"));
     }
     None
@@ -1040,6 +1032,7 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 mod tests {
     use super::*;
     use crate::analyze::embedding::EMBED_DIM;
+    use crate::analyze::train::train;
 
     const POISON_RATE: u32 = 8_000;
 
@@ -1059,6 +1052,88 @@ mod tests {
                 })
                 .collect())
         }
+    }
+
+    /// Runs `write` for a sample in `state` while a scan that finds its file
+    /// gone is under way: the scan has not committed when `write` looks at the
+    /// sample, and has by the time it stores something. Returns the state left.
+    fn state_after_late_write(
+        state: AnalysisState,
+        vector: Option<&[f32]>,
+        write: impl FnOnce(&Shared, SampleId) + Send,
+    ) -> AnalysisState {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Samples");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.wav"), b"a").unwrap();
+        let lib = Arc::new(Library::open(&tmp.path().join("library.db")).unwrap());
+        let root = lib.add_root(&dir).unwrap();
+        crate::scan::reconcile_root(&lib, root).unwrap();
+        let id = lib.sample_id_by_path(root, "a.wav").unwrap().unwrap();
+        if let Some(vector) = vector {
+            lib.store_vector(id, vector).unwrap();
+        }
+        lib.set_analysis_state(id, state, None).unwrap();
+        let (pipeline, _rx) =
+            Pipeline::start_with(Arc::clone(&lib), PipelineConfig::default(), PanickyModel)
+                .unwrap();
+        let sh = &pipeline.handle.0;
+        *super::write(&sh.head) = Some(Arc::new(CategoryHead::from_weights(train(
+            &[],
+            Category::COUNT,
+            &TrainConfig::default(),
+        ))));
+
+        let mut scan = rusqlite::Connection::open(lib.path()).unwrap();
+        let tx = scan
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(
+            "UPDATE paths SET present = 0; \
+             UPDATE samples SET state_before_missing = analysis_state, \
+             analysis_state = 'missing';",
+        )
+        .unwrap();
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| write(sh, id));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !lib.is_writing() && !writer.is_finished() {
+                assert!(Instant::now() < deadline, "nothing was written");
+                std::thread::yield_now();
+            }
+            tx.commit().unwrap();
+        });
+        pipeline.stop();
+        lib.get_sample(id).unwrap().unwrap().analysis_state
+    }
+
+    #[test]
+    fn a_late_failure_does_not_overwrite_missing() {
+        let left = state_after_late_write(AnalysisState::Listed, None, |sh, id| {
+            fail(
+                sh,
+                id,
+                "cannot read a.wav: No such file or directory (os error 2)",
+            );
+        });
+        assert_eq!(left, AnalysisState::Missing);
+    }
+
+    #[test]
+    fn a_late_category_does_not_overwrite_missing() {
+        let vector = [0.0; EMBED_DIM];
+        let left = state_after_late_write(AnalysisState::Embedded, Some(&vector), |sh, id| {
+            categorize(sh, id);
+        });
+        assert_eq!(left, AnalysisState::Missing);
+    }
+
+    #[test]
+    fn a_late_return_to_the_embedding_stage_does_not_overwrite_missing() {
+        let left = state_after_late_write(AnalysisState::Embedded, None, |sh, id| {
+            assert_eq!(categorize(sh, id), None, "nothing to embed");
+        });
+        assert_eq!(left, AnalysisState::Missing);
     }
 
     #[test]

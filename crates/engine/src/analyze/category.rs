@@ -354,11 +354,8 @@ pub fn categorize_embedded(lib: &Library, head: &CategoryHead) -> db::Result<usi
             continue;
         };
         let p = head.predict(&assemble_features(&vector, s.duration, &s.descriptors));
-        lib.set_prediction(
-            s.id,
-            p.category.map(Category::as_str),
-            f64::from(p.confidence),
-        )?;
+        let category = p.category.map(Category::as_str);
+        lib.set_predictions(&[(s.id, category, f64::from(p.confidence))])?;
         n += 1;
     }
     Ok(n)

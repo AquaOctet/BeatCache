@@ -339,6 +339,12 @@ impl Library {
         f(&mut guard)
     }
 
+    /// Whether some thread is using the write connection right now.
+    #[cfg(test)]
+    pub(crate) fn is_writing(&self) -> bool {
+        self.conn.try_lock().is_err()
+    }
+
     /// Runs a read-only `f` on the first idle read connection, waiting on
     /// the first one when all are busy. Every statement sees the latest
     /// committed state, so a read issued after a write returns observes it.
@@ -432,6 +438,12 @@ impl Library {
     /// when none of its paths is present.
     pub fn mark_path_missing(&self, root: RootId, rel_path: &str) -> Result<()> {
         self.with(|c| queries::mark_path_missing(c, root, rel_path))
+    }
+
+    /// Makes samples of a root `Missing` that have no present path but some
+    /// other state.
+    pub fn demote_unreachable(&self, root: RootId) -> Result<()> {
+        self.with(|c| queries::demote_unreachable(c, root))
     }
 
     /// Deletes samples that have no path rows at all (with their vectors and
@@ -684,7 +696,8 @@ impl Library {
         self.with(|c| queries::mark_head_applied(c, vectors))
     }
 
-    /// Commits many category predictions in one transaction.
+    /// Commits the category stage of any number of samples in one transaction.
+    /// Those no longer `Embedded` or `Categorized` are skipped.
     pub fn set_predictions(&self, predictions: &[(SampleId, Option<&str>, f64)]) -> Result<()> {
         self.with(|c| queries::set_predictions(c, predictions))
     }
@@ -694,8 +707,9 @@ impl Library {
         self.read(|c| queries::present_paths(c))
     }
 
-    /// Commits the category stage: prediction (`None` = uncertain), its
-    /// confidence, and the `Categorized` state.
+    /// Stores a prediction (`None` = uncertain), its confidence, and the
+    /// `Categorized` state unless the sample is missing. The analysis uses
+    /// [`set_predictions`](Self::set_predictions), which is stricter.
     pub fn set_prediction(
         &self,
         id: SampleId,
@@ -780,5 +794,16 @@ impl Library {
     /// Stores loudness for samples that have none, leaving the rest alone.
     pub fn fill_loudness(&self, measured: &[(SampleId, f64)]) -> Result<()> {
         self.with(|c| queries::fill_loudness(c, measured))
+    }
+
+    /// Marks a sample failed unless it left the states with analysis ahead,
+    /// because a scan found its file gone, say.
+    pub fn fail_pending(&self, id: SampleId, reason: &str) -> Result<()> {
+        self.with(|c| queries::fail_pending(c, id, reason))
+    }
+
+    /// Sends an `Embedded` sample without a vector back to `Described`.
+    pub fn redo_embedding(&self, id: SampleId) -> Result<()> {
+        self.with(|c| queries::redo_embedding(c, id))
     }
 }

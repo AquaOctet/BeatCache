@@ -347,6 +347,21 @@ pub fn mark_path_missing(conn: &mut Connection, root: RootId, rel_path: &str) ->
     Ok(())
 }
 
+/// Demotes the samples with a path in `root` that have no present path left
+/// and yet are not `Missing`. Up to v0.1.0 the result of an analysis could be
+/// stored after the scan had found the file gone, and stayed.
+pub fn demote_unreachable(conn: &Connection, root: RootId) -> Result<()> {
+    conn.execute(
+        "UPDATE samples SET state_before_missing = analysis_state, analysis_state = 'missing', \
+         updated_at = unixepoch() \
+         WHERE id IN (SELECT sample_id FROM paths WHERE root_id = ?1 AND present = 0) \
+           AND analysis_state != 'missing' \
+           AND NOT EXISTS (SELECT 1 FROM paths WHERE sample_id = samples.id AND present = 1)",
+        [root.0],
+    )?;
+    Ok(())
+}
+
 /// Samples with no path rows at all.
 pub fn orphans(conn: &Connection) -> Result<Vec<SampleId>> {
     let mut stmt = conn.prepare(
@@ -1279,15 +1294,12 @@ pub fn set_prediction(
     category: Option<&str>,
     confidence: f64,
 ) -> Result<()> {
-    let n = conn.execute(
+    conn.execute(
         "UPDATE samples SET category = ?2, category_confidence = ?3, \
          analysis_state = 'categorized', failure_reason = NULL, updated_at = unixepoch() \
-         WHERE id = ?1",
+         WHERE id = ?1 AND analysis_state != 'missing'",
         params![id.0, category, confidence],
     )?;
-    if n == 0 {
-        return Err(Error::UnknownSample(id.0));
-    }
     Ok(())
 }
 
@@ -1611,5 +1623,28 @@ pub fn withdraw_head(conn: &mut Connection) -> Result<()> {
         [],
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Fails a sample that still has analysis ahead of it. In one statement: a
+/// scan may find its file gone at any moment, and `Missing` has to stay.
+pub fn fail_pending(conn: &Connection, id: SampleId, reason: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE samples SET analysis_state = 'failed', failure_reason = ?2, \
+         updated_at = unixepoch() \
+         WHERE id = ?1 AND analysis_state IN ('listed', 'described', 'embedded')",
+        params![id.0, reason],
+    )?;
+    Ok(())
+}
+
+/// Sends an `Embedded` sample without a vector back to the embedding stage.
+pub fn redo_embedding(conn: &Connection, id: SampleId) -> Result<()> {
+    conn.execute(
+        "UPDATE samples SET analysis_state = 'described', updated_at = unixepoch() \
+         WHERE id = ?1 AND analysis_state = 'embedded' \
+           AND NOT EXISTS (SELECT 1 FROM vec_samples WHERE rowid = ?1)",
+        [id.0],
+    )?;
     Ok(())
 }
