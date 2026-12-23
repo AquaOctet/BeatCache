@@ -1,6 +1,7 @@
 # Rust
 /target
 /dist-linux/
+/dist-release/
 
 # Node
 node_modules/
