@@ -50,6 +50,9 @@ pub enum AnalyzeError {
     /// The container declared more frames than the file actually holds.
     #[error("file is truncated: {decoded} of {declared} frames decodable")]
     Truncated { declared: u64, decoded: u64 },
+    /// The file decodes to values no analysis stage can work with.
+    #[error("the file contains invalid audio samples (not a number, infinite, or absurdly large)")]
+    InvalidSamples,
     /// A downstream analysis stage failed.
     #[error("analysis error: {0}")]
     Analysis(String),

@@ -692,6 +692,80 @@ fn failed_file_is_not_retried_until_its_mtime_changes() {
     pipeline.stop();
 }
 
+/// A 44.1 kHz float WAV of a decaying tone with one sample replaced.
+fn write_float_wav_with(path: &Path, bad: f32) {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for (i, x) in pluck(sine(110.0, 0.5, 0.5, RATE)).into_iter().enumerate() {
+        w.write_sample(if i == 5000 { bad } else { x }).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+#[test]
+fn a_file_with_unusable_samples_fails_alone_and_spares_the_library() {
+    const GOOD: usize = 40;
+    let fx = fixture();
+    let rels = write_seeded_clips(&fx.root_dir, GOOD);
+    let bad = [
+        ("Kicks/kick_nan.wav", f32::NAN),
+        ("Kicks/kick_inf.wav", f32::INFINITY),
+        ("Kicks/kick_1e20.wav", 1e20),
+        ("Kicks/kick_max.wav", -3e38),
+    ];
+    for (rel, value) in bad {
+        write_float_wav_with(&fx.root_dir.join(rel), value);
+    }
+    // Loud but legitimate: integer sample values stored as floats.
+    write_float_wav_with(
+        &fx.root_dir.join("Bass/bass_int_scale.wav"),
+        2_147_483_648.0,
+    );
+    reconcile_root(&fx.lib, fx.root).unwrap();
+
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    let done = wait_for(Duration::from_secs(60), || {
+        pipeline.is_idle() && fx.lib.vectors_at_training().unwrap() == GOOD as u64 + 1
+    });
+    assert!(done, "never finished: {:?}", state_counts(&fx.lib));
+    pipeline.stop();
+
+    for (rel, _) in bad {
+        let s = fx.lib.get_sample(sample_at(&fx.lib, fx.root, rel));
+        let s = s.unwrap().unwrap();
+        assert_eq!(s.analysis_state, AnalysisState::Failed, "{rel}");
+        let reason = s.failure_reason.unwrap();
+        assert!(reason.contains("invalid audio samples"), "{rel}: {reason}");
+    }
+    assert_eq!(count(&fx.lib, AnalysisState::Categorized), GOOD + 1);
+    let right = right_categories(&fx.lib, fx.root, &rels);
+    assert!(right >= 36, "{right}/{GOOD} categories right");
+}
+
+/// `catch_unwind` around a file's analysis does nothing in a binary built
+/// with `panic = "abort"`, and Cargo ignores that setting for tests, so no
+/// other test can notice it.
+#[test]
+fn the_release_profile_unwinds() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let text = fs::read_to_string(manifest).unwrap();
+    let release = text.split("[profile.release]").nth(1).expect("a profile");
+    let release = release.split("\n[").next().unwrap();
+    let setting = release
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim() == "panic")
+        .map(|(_, v)| v.trim().trim_matches('"'));
+    assert_eq!(setting, Some("unwind"));
+}
+
 // ---------------------------------------------------------------------------
 // Priority (AE10)
 // ---------------------------------------------------------------------------

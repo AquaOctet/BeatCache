@@ -417,8 +417,26 @@ fn map_symphonia(e: SymphoniaError) -> AnalyzeError {
     }
 }
 
+/// Largest sample magnitude the analysis accepts. Full scale is 1.0, but some
+/// float files hold unscaled integers (up to 2^31), which analyze fine; from
+/// somewhere above 1e18 the model's own arithmetic overflows to NaN.
+pub const MAX_SAMPLE_MAGNITUDE: f32 = 1e10;
+
+/// Rejects samples that are NaN, infinite, or beyond [`MAX_SAMPLE_MAGNITUDE`]:
+/// the resampler panics on the first two and the model turns the last into a
+/// NaN vector.
+pub(super) fn check_samples(samples: &[f32]) -> Result<()> {
+    // Written so that a NaN, which compares false, is rejected too.
+    if samples.iter().all(|s| s.abs() <= MAX_SAMPLE_MAGNITUDE) {
+        Ok(())
+    } else {
+        Err(AnalyzeError::InvalidSamples)
+    }
+}
+
 /// Decodes `path` to mono at its native sample rate, keeping at most
-/// `max_seconds` of audio (all of it when `None`).
+/// `max_seconds` of audio (all of it when `None`). Unusable sample values are
+/// [`AnalyzeError::InvalidSamples`].
 pub fn decode_mono(path: &Path, max_seconds: Option<f64>) -> Result<Mono> {
     let mut dec = MonoDecoder::open(path)?;
     let sample_rate = dec.sample_rate();
@@ -433,6 +451,7 @@ pub fn decode_mono(path: &Path, max_seconds: Option<f64>) -> Result<Mono> {
             _ => samples.extend_from_slice(chunk),
         }
     }
+    check_samples(&samples)?;
     Ok(Mono {
         sample_rate,
         duration_secs: samples.len() as f64 / sample_rate as f64,
@@ -440,11 +459,13 @@ pub fn decode_mono(path: &Path, max_seconds: Option<f64>) -> Result<Mono> {
     })
 }
 
-/// Resamples mono `samples` from `from` Hz to `to` Hz with `rubato`'s FFT resampler.
+/// Resamples mono `samples` from `from` Hz to `to` Hz with `rubato`'s FFT
+/// resampler, which panics on a non-finite sample, so those are rejected.
 pub fn resample(samples: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
     if from == to || samples.is_empty() {
         return Ok(samples.to_vec());
     }
+    check_samples(samples)?;
     let chunk = 1024;
     let mut rs = FftFixedIn::<f32>::new(from as usize, to as usize, chunk, 2, 1)
         .map_err(|e| AnalyzeError::Analysis(format!("resampler: {e}")))?;

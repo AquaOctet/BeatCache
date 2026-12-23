@@ -33,9 +33,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::category::{assemble_features, recategorize, CategoryHead, TrainingSet};
-use super::decode::decode_mono;
+use super::decode::{decode_mono, Mono};
 use super::descriptors::analyze_descriptors;
-use super::embedding::{default_model_path, Embedder, MAX_BATCH, WINDOW_SECS};
+use super::embedding::{default_model_path, Embedder, Embedding, MAX_BATCH, WINDOW_SECS};
 use super::queue::{Queue, Stage, Work};
 use super::taxonomy::Category;
 use super::train::TrainConfig;
@@ -253,6 +253,14 @@ impl Pipeline {
     /// [`notify`](Self::notify) is called.
     pub fn start(lib: Arc<Library>, cfg: PipelineConfig) -> Result<(Self, Receiver<Progress>)> {
         let embedder = Embedder::load(&cfg.model_path)?;
+        Self::start_with(lib, cfg, embedder)
+    }
+
+    fn start_with(
+        lib: Arc<Library>,
+        cfg: PipelineConfig,
+        model: impl EmbedModel,
+    ) -> Result<(Self, Receiver<Progress>)> {
         let head = CategoryHead::load(&lib)?.map(Arc::new);
         let (trainer_wake, trainer_rx) = mpsc::channel();
         let shared = Arc::new(Shared {
@@ -278,7 +286,7 @@ impl Pipeline {
             let sh = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("analyze-embed".into())
-                .spawn(move || embed_loop(&sh, embedder))?
+                .spawn(move || embed_loop(&sh, model))?
         };
         let trainer = {
             let sh = Arc::clone(&shared);
@@ -402,70 +410,97 @@ impl Drop for Pipeline {
 // Threads
 // ---------------------------------------------------------------------------
 
+/// Runs one stage of one sample. A panic (a decoder bug, say) marks that
+/// sample failed instead of ending the thread; the release profile has to
+/// unwind for this to work.
+fn contained(
+    sh: &Shared,
+    id: SampleId,
+    stage: Stage,
+    run: impl FnOnce() -> Option<Stage>,
+) -> Option<Stage> {
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        let stage = stage_name(stage);
+        fail(
+            sh,
+            id,
+            &format!("internal error: the {stage} stage crashed on this file"),
+        );
+        None
+    })
+}
+
 fn worker_loop(sh: &Shared) {
     while let Some(Work { stage, id }) = sh.queue.pop_worker() {
-        let next = catch_unwind(AssertUnwindSafe(|| match stage {
+        let next = contained(sh, id, stage, || match stage {
             Stage::Descriptors => describe(sh, id),
             Stage::Category => categorize(sh, id),
             Stage::Embedding => route_by_state(sh, id),
-        }))
-        .unwrap_or_else(|_| {
-            fail(sh, id, &format!("{} stage panicked", stage_name(stage)));
-            None
         });
         sh.queue.finish(id, next);
         sh.dirty.store(true, Ordering::Release);
     }
 }
 
-fn embed_loop(sh: &Shared, mut embedder: Embedder) {
+/// What the embedding thread runs clips through: the [`Embedder`], or a
+/// stand-in in tests.
+trait EmbedModel: Send + 'static {
+    fn embed_batch(&mut self, clips: &[Mono]) -> super::Result<Vec<Embedding>>;
+}
+
+impl EmbedModel for Embedder {
+    fn embed_batch(&mut self, clips: &[Mono]) -> super::Result<Vec<Embedding>> {
+        Embedder::embed_batch(self, clips)
+    }
+}
+
+fn embed_loop(sh: &Shared, mut model: impl EmbedModel) {
     while let Some(batch) = sh.queue.pop_embed_batch(MAX_BATCH) {
         let mut results: Vec<(SampleId, Option<Stage>)> = Vec::with_capacity(batch.len());
         let mut ids = Vec::new();
         let mut clips = Vec::new();
         for id in batch {
-            match present_path(sh, id) {
-                None => results.push((id, route_by_state(sh, id))),
-                Some(path) => match decode_mono(&path, Some(WINDOW_SECS)) {
-                    Ok(clip) => {
-                        ids.push(id);
-                        clips.push(clip);
+            let mut clip = None;
+            let next = contained(sh, id, Stage::Embedding, || {
+                let Some(path) = present_path(sh, id) else {
+                    return route_by_state(sh, id);
+                };
+                match decode_mono(&path, Some(WINDOW_SECS)) {
+                    Ok(c) => clip = Some(c),
+                    Err(e) => fail(sh, id, &e.to_string()),
+                }
+                None
+            });
+            match clip {
+                Some(clip) => {
+                    ids.push(id);
+                    clips.push(clip);
+                }
+                None => results.push((id, next)),
+            }
+        }
+        // When the batch as a whole fails or panics, retry one at a time so
+        // one bad clip does not take its neighbours down with it.
+        let embeddings = catch_unwind(AssertUnwindSafe(|| model.embed_batch(&clips)))
+            .ok()
+            .and_then(|r| r.ok())
+            .filter(|e| e.len() == clips.len());
+        for (i, id) in ids.into_iter().enumerate() {
+            let next = contained(sh, id, Stage::Embedding, || match &embeddings {
+                Some(e) => commit_embedding(sh, id, &e[i].features),
+                None => match model.embed_batch(&clips[i..=i]) {
+                    Ok(e) if !e.is_empty() => commit_embedding(sh, id, &e[0].features),
+                    Ok(_) => {
+                        fail(sh, id, "embedding model returned no output");
+                        None
                     }
                     Err(e) => {
                         fail(sh, id, &e.to_string());
-                        results.push((id, None));
+                        None
                     }
                 },
-            }
-        }
-        if !clips.is_empty() {
-            match embedder.embed_batch(&clips) {
-                Ok(embeddings) => {
-                    for (id, e) in ids.iter().zip(&embeddings) {
-                        results.push((*id, commit_embedding(sh, *id, &e.features)));
-                    }
-                }
-                // The batch as a whole failed: retry one at a time so one bad
-                // clip does not take its neighbours down with it.
-                Err(_) => {
-                    for (id, clip) in ids.iter().zip(&clips) {
-                        let next = match embedder.embed_batch(std::slice::from_ref(clip)) {
-                            Ok(mut e) if !e.is_empty() => {
-                                commit_embedding(sh, *id, &e.remove(0).features)
-                            }
-                            Ok(_) => {
-                                fail(sh, *id, "embedding model returned no output");
-                                None
-                            }
-                            Err(e) => {
-                                fail(sh, *id, &e.to_string());
-                                None
-                            }
-                        };
-                        results.push((*id, next));
-                    }
-                }
-            }
+            });
+            results.push((id, next));
         }
         for (id, next) in results {
             sh.queue.finish(id, next);
@@ -503,7 +538,10 @@ fn trainer_loop(sh: &Shared, wake: Receiver<()>) {
             continue;
         }
         last_attempt = Some(Instant::now());
-        refresh_head(sh, idle);
+        // A panic must not end the thread: later samples still need a head.
+        if catch_unwind(AssertUnwindSafe(|| refresh_head(sh, idle))).is_err() {
+            eprintln!("[engine] category head refresh panicked");
+        }
         // While indexing runs keep checking, so the final idle check happens.
         pending = !idle;
     }
@@ -757,6 +795,74 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyze::embedding::EMBED_DIM;
+
+    const POISON_RATE: u32 = 8_000;
+
+    /// Panics on any batch holding a [`POISON_RATE`] clip.
+    struct PanickyModel;
+
+    impl EmbedModel for PanickyModel {
+        fn embed_batch(&mut self, clips: &[Mono]) -> crate::analyze::Result<Vec<Embedding>> {
+            assert!(clips.iter().all(|c| c.sample_rate != POISON_RATE));
+            let mut features = [0.0; EMBED_DIM];
+            features[0] = 1.0;
+            Ok(clips
+                .iter()
+                .map(|_| Embedding {
+                    features,
+                    top_labels: Vec::new(),
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn a_panic_while_embedding_a_batch_fails_only_the_sample_that_caused_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Samples");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..20 {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: if i == 7 { POISON_RATE } else { 44_100 },
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::create(dir.join(format!("{i:02}.wav")), spec).unwrap();
+            for n in 0..2000 {
+                w.write_sample((n * (i + 1)) as i16).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let lib = Arc::new(Library::open(&tmp.path().join("library.db")).unwrap());
+        let root = lib.add_root(&dir).unwrap();
+        crate::scan::reconcile_root(&lib, root).unwrap();
+        // Already described, so the first batch is a full one.
+        for s in lib.samples_in_states(&[AnalysisState::Listed]).unwrap() {
+            assert!(lib
+                .commit_descriptors(s.id, Some(0.05), &Default::default())
+                .unwrap());
+        }
+        let bad = lib.sample_id_by_path(root, "07.wav").unwrap().unwrap();
+
+        let (pipeline, _rx) =
+            Pipeline::start_with(Arc::clone(&lib), PipelineConfig::default(), PanickyModel)
+                .unwrap();
+        assert_eq!(pipeline.enqueue_pending().unwrap(), 20);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !pipeline.is_idle() {
+            assert!(Instant::now() < deadline, "the embedding thread is gone");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pipeline.stop();
+
+        let failed = lib.samples_in_states(&[AnalysisState::Failed]).unwrap();
+        assert_eq!(failed.iter().map(|s| s.id).collect::<Vec<_>>(), [bad]);
+        let reason = failed[0].failure_reason.as_deref().unwrap();
+        assert!(reason.contains("embedding stage crashed"), "{reason}");
+        assert_eq!(lib.embedded_count().unwrap(), 19);
+    }
 
     #[test]
     fn a_head_is_outgrown_by_doubling_or_by_a_fifth_when_idle() {

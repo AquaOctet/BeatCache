@@ -11,7 +11,7 @@ use std::path::Path;
 use ebur128::{EbuR128, Mode};
 use rustfft::{num_complex::Complex, FftPlanner};
 
-use super::decode::{resample, MonoDecoder};
+use super::decode::{check_samples, resample, MonoDecoder};
 use super::loopness::{self, LoopFeatures};
 use super::{AnalyzeError, Result};
 use crate::db;
@@ -90,6 +90,7 @@ pub fn analyze_descriptors(path: &Path) -> Result<Descriptors> {
     let mut window: Vec<f32> = Vec::new();
     let mut frames: u64 = 0;
     while let Some(chunk) = dec.next_chunk()? {
+        check_samples(chunk)?;
         meter
             .add_frames_f32(chunk)
             .map_err(|e| AnalyzeError::Analysis(format!("loudness meter: {e}")))?;
