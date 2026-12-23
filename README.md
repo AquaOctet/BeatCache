@@ -17,6 +17,7 @@ apps/desktop/src-tauri/    Tauri 2 shell (depends on `engine`)
 docs/plans/                implementation plan
 .gitlab-ci.yml             test, clippy, licence check, frontend build; started by hand only
 scripts/linux.sh           Linux checks and bundles in local Docker
+scripts/release.sh         builds and publishes a release
 ```
 
 Embedding models under `crates/engine/models/*.onnx` are stored in git LFS.
@@ -69,6 +70,18 @@ ARCH=amd64 scripts/linux.sh build  # for x86-64 PCs; slower, it is emulated
 ```
 
 The bundles need Ubuntu 24.04, Debian 13, or something as recent.
+
+### Releases
+
+A release is built and tested on this Mac, and published by a small GitLab
+pipeline that starts when its version tag is pushed. Raise the version in
+`Cargo.toml` and `tauri.conf.json`, write `docs/releases/v<version>.md`, merge
+to `main`, and then:
+
+```sh
+scripts/release.sh build           # check, build and test every installer
+scripts/release.sh publish         # upload them and push the tag
+```
 
 ## Verification
 
