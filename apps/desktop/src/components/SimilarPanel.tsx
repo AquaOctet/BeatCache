@@ -6,6 +6,7 @@
 import { useEffect, useState } from "react";
 import { api, type Root, type SampleDetail, type SampleRow, type Scope, type SimilarResult } from "../lib/api";
 import { absolutePath } from "../lib/api";
+import { useFileDrag } from "../lib/useFileDrag";
 import { formatDuration } from "./SampleList";
 
 export interface SimilarPanelProps {
@@ -24,6 +25,7 @@ const K = 50;
 const SETTLE_MS = 200;
 
 export default function SimilarPanel({ reference, scope, roots, refreshTick, onPreview, onAnalyzeNow }: SimilarPanelProps) {
+  const armDrag = useFileDrag();
   const [wholeLibrary, setWholeLibrary] = useState(false);
   const [detail, setDetail] = useState<SampleDetail | null>(null);
   const [result, setResult] = useState<SimilarResult | null>(null);
@@ -136,7 +138,7 @@ export default function SimilarPanel({ reference, scope, roots, refreshTick, onP
                     if (e.button !== 0) return;
                     onPreview(row);
                     const p = absolutePath(roots, row);
-                    if (p) api.startDrag([p]).catch((err) => console.warn("drag failed", err));
+                    if (p) armDrag(e, [p]);
                   }}
                   title={row.relPath}
                 >

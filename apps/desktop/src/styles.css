@@ -461,6 +461,10 @@ select {
   display: flex;
   flex-direction: column;
 }
+/* The list is taller than the panel; let the panel scroll, not squash. */
+.similar-panel > * {
+  flex-shrink: 0;
+}
 .panel-header {
   padding: 8px;
   border-bottom: 1px solid var(--border);
