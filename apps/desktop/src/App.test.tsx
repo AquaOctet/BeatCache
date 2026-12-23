@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -109,5 +109,28 @@ describe("App list loading", () => {
     expect(offsets).toContain(0);
     expect(Math.max(...offsets)).toBeLessThan(1000);
     expect(searchCalls().length).toBeLessThan(6);
+  });
+});
+
+describe("App category refresh", () => {
+  it("reloads the list when predictions were recomputed, and only then", async () => {
+    stubBackend();
+    invoke.mockClear();
+    render(<App />);
+    await screen.findByText("Drums");
+    const call = (invoke.mock.calls as Call[]).find((c) => c[0] === "subscribe_progress") as Call;
+    const channel = call[1]?.channel as { onmessage: (ev: unknown) => void };
+    const progress = (predictions: number) =>
+      act(() => channel.onmessage({ kind: "progress", roots: [], predictions }));
+
+    progress(0);
+    await new Promise((r) => setTimeout(r, 1500));
+    const settled = searchCalls().length;
+    progress(0);
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(searchCalls().length).toBe(settled);
+
+    progress(1);
+    await waitFor(() => expect(searchCalls().length).toBeGreaterThan(settled), { timeout: 3000 });
   });
 });
