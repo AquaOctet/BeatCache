@@ -12,7 +12,9 @@
 //! The scans here are the only place that decides whether a root is offline.
 //! Whoever cannot reach its files asks for one ([`Watcher::root_checker`]).
 //! While a root is offline its folder is looked at every [`OFFLINE_POLL`],
-//! because a drive that is mounted again sends no event.
+//! because a drive that is mounted again sends no event. Access to a network
+//! share whose server is gone can hang, so before the worker scans a root it
+//! has a thread of its own try whether the folder answers ([`Probes`]).
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -109,6 +111,8 @@ enum Command {
     RescanAll,
     /// Files of a root could not be reached.
     Check(RootId),
+    /// The folder of a root answered; see [`Probes`].
+    Probed(PathBuf, Reach),
     /// Another thread finished working on a root.
     Released(RootId),
     Stop,
@@ -120,6 +124,31 @@ type LiveWatch = Box<dyn Any + Send>;
 /// Watches one folder tree for as long as the returned value lives, sending
 /// what happens in it as [`Command::Fs`].
 type Backend = Box<dyn Fn(&Path, Sender<Command>) -> notify::Result<LiveWatch> + Send + Sync>;
+
+/// What a first look at the folder of a root shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// It is not there or cannot be read.
+    Gone,
+    /// It holds nothing visible, like the mount point of an unmounted drive.
+    Empty,
+    Readable,
+}
+
+impl Reach {
+    fn of(folder: &Path) -> Self {
+        if std::fs::read_dir(folder).is_err() {
+            Reach::Gone
+        } else if looks_empty(folder) {
+            Reach::Empty
+        } else {
+            Reach::Readable
+        }
+    }
+}
+
+/// [`Reach::of`]; may take any time, or never return.
+type Probe = Arc<dyn Fn(&Path) -> Reach + Send + Sync>;
 
 /// The operating system's watch on one root. Each root has its own, so that
 /// setting one up neither interrupts nor depends on the others.
@@ -238,6 +267,7 @@ type Watches = HashMap<RootId, (WatchedRoot, LiveWatch)>;
 struct Shared {
     lib: Arc<Library>,
     backend: Backend,
+    probe: Probe,
     watches: Mutex<Watches>,
     /// Roots a thread is working on.
     busy: Mutex<HashSet<RootId>>,
@@ -289,16 +319,21 @@ impl Watcher {
     /// those of an earlier session. Nothing is watched or scanned until
     /// [`startup`](Self::startup) or [`watch`](Self::watch).
     pub fn start(lib: Arc<Library>) -> Result<(Self, Receiver<ScanEvent>)> {
-        Self::start_with(lib, Box::new(OsWatch::start))
+        Self::start_with(lib, Box::new(OsWatch::start), Arc::new(Reach::of))
     }
 
-    fn start_with(lib: Arc<Library>, backend: Backend) -> Result<(Self, Receiver<ScanEvent>)> {
+    fn start_with(
+        lib: Arc<Library>,
+        backend: Backend,
+        probe: Probe,
+    ) -> Result<(Self, Receiver<ScanEvent>)> {
         let (commands, command_rx) = mpsc::channel::<Command>();
         let (events, event_rx) = mpsc::channel::<ScanEvent>();
         let (cleanup, cleanup_rx) = mpsc::channel::<()>();
         let shared = Arc::new(Shared {
             lib: Arc::clone(&lib),
             backend,
+            probe,
             watches: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashSet::new()),
             released: Condvar::new(),
@@ -612,6 +647,7 @@ fn cleanup_loop(
 fn worker_loop(shared: &Shared, commands: Receiver<Command>) {
     // Work on roots that another thread has claimed.
     let mut deferred: BTreeMap<RootId, Work> = BTreeMap::new();
+    let mut probes = Probes::default();
     // When to look for offline roots again, while there are any.
     let mut poll_at: Option<Instant> = None;
     loop {
@@ -624,22 +660,35 @@ fn worker_loop(shared: &Shared, commands: Receiver<Command>) {
             Ok(command) => command,
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
-                apply(shared, returned_roots(shared), &mut deferred);
+                for root in offline_roots(shared) {
+                    probes.start(shared, &root, false);
+                }
                 poll_at = next_poll(shared, None);
                 continue;
             }
         };
         match command {
             Command::Stop => break,
-            Command::Rescan(root) => {
-                apply(shared, [(root, Work::rescan())].into(), &mut deferred);
+            Command::Rescan(id) => {
+                for root in all_roots(shared).iter().filter(|r| r.id == id) {
+                    probes.start(shared, root, true);
+                }
             }
             Command::RescanAll => {
-                apply(shared, rescan_everything(shared), &mut deferred);
+                for root in all_roots(shared) {
+                    probes.start(shared, &root, true);
+                }
             }
-            Command::Check(root) => {
+            Command::Check(id) => {
                 // One that is offline already is polled.
-                if !offline_roots(shared).iter().any(|r| r.id == root) {
+                for root in all_roots(shared) {
+                    if root.id == id && root.state != RootState::Offline {
+                        probes.start(shared, &root, true);
+                    }
+                }
+            }
+            Command::Probed(folder, reach) => {
+                if let Some(root) = probes.finish(shared, &folder, reach) {
                     apply(shared, [(root, Work::rescan())].into(), &mut deferred);
                 }
             }
@@ -664,7 +713,9 @@ fn worker_loop(shared: &Shared, commands: Receiver<Command>) {
                                 message,
                             });
                         }
-                        apply(shared, rescan_everything(shared), &mut deferred);
+                        for root in all_roots(shared) {
+                            probes.start(shared, &root, true);
+                        }
                     }
                 }
             }
@@ -679,7 +730,7 @@ fn offline_roots(shared: &Shared) -> Vec<Root> {
     roots
 }
 
-/// When to call [`returned_roots`], keeping a time already `planned`.
+/// When to probe the offline roots, keeping a time already `planned`.
 fn next_poll(shared: &Shared, planned: Option<Instant>) -> Option<Instant> {
     if offline_roots(shared).is_empty() {
         return None;
@@ -687,28 +738,71 @@ fn next_poll(shared: &Shared, planned: Option<Instant>) -> Option<Instant> {
     planned.or_else(|| Some(Instant::now() + OFFLINE_POLL))
 }
 
-/// Rescans for the offline roots that can be read again, except those that
-/// are being scanned already.
-fn returned_roots(shared: &Shared) -> BTreeMap<RootId, Work> {
-    let mut roots = offline_roots(shared);
-    roots.retain(|r| {
-        !lock(&shared.busy).contains(&r.id)
-            && matches!(is_offline(&shared.lib, r), Ok(false))
-            && std::fs::read_dir(&r.path).is_ok()
-    });
-    roots.iter().map(|r| (r.id, Work::rescan())).collect()
+/// Every root; a failure to list them is reported.
+fn all_roots(shared: &Shared) -> Vec<Root> {
+    shared.lib.list_roots().unwrap_or_else(|e| {
+        shared.emit(ScanEvent::Error {
+            root: None,
+            message: e.to_string(),
+        });
+        Vec::new()
+    })
 }
 
-fn rescan_everything(shared: &Shared) -> BTreeMap<RootId, Work> {
-    match shared.lib.list_roots() {
-        Ok(roots) => roots.iter().map(|r| (r.id, Work::rescan())).collect(),
-        Err(e) => {
-            shared.emit(ScanEvent::Error {
-                root: None,
-                message: e.to_string(),
-            });
-            BTreeMap::new()
+/// The folders being tried, each by a thread of its own that hangs in the
+/// worker's place if the access does. There is at most one per folder, and
+/// nothing waits for them: they hold no more than a path and a channel, so
+/// they neither delay the end of the watcher nor keep the library open. The
+/// value tells whether to rescan the root whatever the outcome.
+#[derive(Default)]
+struct Probes(HashMap<PathBuf, bool>);
+
+impl Probes {
+    /// Tries the folder of `root`, to be followed by a rescan if the root is
+    /// offline and back, or in any case with `rescan`.
+    fn start(&mut self, shared: &Shared, root: &Root, rescan: bool) {
+        if let Some(wanted) = self.0.get_mut(&root.path) {
+            *wanted |= rescan;
+            return;
         }
+        let (folder, probe) = (root.path.clone(), Arc::clone(&shared.probe));
+        let commands = shared.commands.clone();
+        let thread = std::thread::Builder::new()
+            .name("scan-probe".into())
+            .spawn(move || {
+                let reach = probe(&folder);
+                let _ = commands.send(Command::Probed(folder, reach));
+            });
+        match thread {
+            Ok(_) => {
+                self.0.insert(root.path.clone(), rescan);
+            }
+            // An offline root is tried again soon.
+            Err(_) if !rescan => {}
+            Err(e) => shared.emit(ScanEvent::Error {
+                root: Some(root.id),
+                message: format!("cannot rescan: {e}"),
+            }),
+        }
+    }
+
+    /// Takes the answer of a folder and returns its root if it is to be
+    /// scanned now.
+    fn finish(&mut self, shared: &Shared, folder: &Path, reach: Reach) -> Option<RootId> {
+        let rescan = self.0.remove(folder).unwrap_or(false);
+        // Removed from the library meanwhile, perhaps.
+        let root = all_roots(shared).into_iter().find(|r| r.path == folder)?;
+        // As in `is_offline`; a scan under way finds out by itself.
+        let is_back = || {
+            root.state == RootState::Offline
+                && !lock(&shared.busy).contains(&root.id)
+                && match reach {
+                    Reach::Gone => false,
+                    Reach::Empty => matches!(shared.lib.has_present_paths(root.id), Ok(false)),
+                    Reach::Readable => true,
+                }
+        };
+        (rescan || is_back()).then_some(root.id)
     }
 }
 
@@ -882,7 +976,7 @@ mod tests {
             backend: impl Fn(&Path) -> notify::Result<LiveWatch> + Send + Sync + 'static,
         ) -> (Watcher, Receiver<ScanEvent>) {
             let backend: Backend = Box::new(move |path, _| backend(path));
-            Watcher::start_with(Arc::clone(&self.lib), backend).unwrap()
+            Watcher::start_with(Arc::clone(&self.lib), backend, Arc::new(Reach::of)).unwrap()
         }
 
         /// With a log of when watches start and end.
@@ -1016,6 +1110,71 @@ mod tests {
         next_reconciled(&events);
         assert_eq!(lock(&log).len(), 5, "also when the worker rescans");
         watcher.stop();
+    }
+
+    /// A network share whose server is gone: every access hangs.
+    #[test]
+    fn an_offline_root_that_hangs_delays_nothing_else() {
+        let f = Fixture::new();
+        let (share, share_dir) = f.root("Share");
+        let (disk, disk_dir) = f.root("Disk");
+        let (extra, _) = f.root("Extra");
+        let away = f.tmp.path().join("away");
+        fs::rename(&share_dir, &away).unwrap();
+
+        // Each look at the share is announced and hangs until it is let go.
+        let (looks, looked) = mpsc::channel();
+        let (let_go, gate) = mpsc::channel::<()>();
+        let (hanging, gate) = (share_dir.clone(), Mutex::new(gate));
+        let probe: Probe = Arc::new(move |folder| {
+            if folder == hanging {
+                looks.send(()).unwrap();
+                let _ = lock(&gate).recv();
+            }
+            Reach::of(folder)
+        });
+        let backend: Backend = Box::new(|_, _| Ok(Box::new(())));
+        let (watcher, events) = Watcher::start_with(Arc::clone(&f.lib), backend, probe).unwrap();
+        watcher.startup().unwrap();
+        let state = || f.lib.get_root(share).unwrap().unwrap().state;
+        assert_eq!(state(), RootState::Offline);
+        looked.recv_timeout(LONG).expect("the poll looks at it");
+        let _ = events.try_iter().count();
+
+        // Live updates, a rescan of everything, and removing a root.
+        fs::write(disk_dir.join("a.wav"), b"a").unwrap();
+        watcher.inject(created(disk_dir.join("a.wav")));
+        assert_eq!(next_observed(&events), "a.wav");
+        fs::write(disk_dir.join("b.wav"), b"b").unwrap();
+        for _ in 0..5 {
+            watcher.rescan(share).unwrap();
+            watcher.rescan_all().unwrap();
+        }
+        assert_eq!(next_observed(&events), "b.wav");
+        watcher.remove_root(extra).unwrap();
+        assert_eq!(watcher.watched(), [disk]);
+        // Past the time of the next poll there is still only one look.
+        assert_eq!(
+            looked.recv_timeout(OFFLINE_POLL * 2),
+            Err(RecvTimeoutError::Timeout)
+        );
+
+        // The server answers again; the rescans asked for become one.
+        let _ = events.try_iter().count();
+        fs::rename(&away, &share_dir).unwrap();
+        let_go.send(()).unwrap();
+        assert_eq!(next_reconciled(&events).state, RootState::Available);
+        assert_eq!(state(), RootState::Available);
+
+        // It hangs once more while the app is closed.
+        watcher.rescan(share).unwrap();
+        looked.recv_timeout(LONG).unwrap();
+        let (stopped, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            watcher.stop();
+            stopped.send(()).unwrap();
+        });
+        done.recv_timeout(LONG).expect("stops while a look hangs");
     }
 
     #[test]
