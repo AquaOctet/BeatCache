@@ -20,8 +20,9 @@ use engine::analyze::embedding::default_model_path;
 use engine::analyze::pipeline::{Pipeline, PipelineConfig};
 use engine::analyze::taxonomy::Category;
 use engine::db::{AnalysisState, Library, RootId, RootState, Sample, SampleId, VECTOR_DIM};
+use engine::path::RelPath;
 use engine::progress::Progress;
-use engine::scan::{reconcile_root, ScanEvent, Watcher};
+use engine::scan::{reconcile_path, reconcile_root, ScanEvent, Watcher};
 use engine::search::Scope;
 use fixtures::{drum_loop, kick, sine, white_noise, write_wav, RATE};
 use tempfile::TempDir;
@@ -1092,6 +1093,39 @@ fn a_file_that_cannot_be_read_in_an_available_root_fails_until_it_is_back() {
     drive.rescan();
     drive.await_categorized(12);
     drive.stop();
+}
+
+#[test]
+fn a_file_moved_before_its_analysis_is_analyzed_at_its_new_place() {
+    let fx = fixture();
+    let rels = write_seeded_clips(&fx.root_dir, 12);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let id = sample_at(&fx.lib, fx.root, &rels[3]);
+    let moved = RelPath::new("Leads/lead_moved.wav");
+    fs::rename(fx.root_dir.join(&rels[3]), fx.root_dir.join(moved.as_str())).unwrap();
+
+    let (tx, scan_rx) = std::sync::mpsc::channel();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    let _events = pipeline.attach_scanner(scan_rx);
+    pipeline.enqueue_pending().unwrap();
+    assert!(wait_for(Duration::from_secs(60), || {
+        count(&fx.lib, AnalysisState::Failed) == 1
+    }));
+
+    // The watcher reconciles just the two paths, the old one first.
+    let mut emit = |event| tx.send(event).unwrap();
+    for rel in [&RelPath::new(&rels[3]), &moved] {
+        reconcile_path(&fx.lib, fx.root, rel, &mut emit).unwrap();
+    }
+    assert!(
+        wait_for(Duration::from_secs(60), || {
+            count(&fx.lib, AnalysisState::Categorized) == 12
+        }),
+        "{:?}",
+        state_counts(&fx.lib)
+    );
+    assert_eq!(sample_at(&fx.lib, fx.root, moved.as_str()), id);
+    pipeline.stop();
 }
 
 #[test]

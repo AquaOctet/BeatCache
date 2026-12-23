@@ -225,7 +225,10 @@ impl PipelineHandle {
                     | ObserveOutcome::Duplicate { sample } => sample,
                     ObserveOutcome::ContentChanged { new_sample, .. } => new_sample,
                 };
-                let _ = sh.lib.retry_read_failures(*root, Some(id));
+                // A new sample cannot have failed, and a first scan is all new.
+                if !matches!(outcome, ObserveOutcome::Added { .. }) {
+                    let _ = sh.lib.retry_read_failures(*root, Some(id));
+                }
                 let _ = self.notify(id);
             }
             ScanEvent::RootReconciled { root, report } => {
@@ -862,8 +865,8 @@ fn current_head(sh: &Shared) -> Option<Arc<CategoryHead>> {
 
 /// Trains and applies a head when there is none or the stored one is
 /// outgrown, provided [`MIN_SEED_ROWS`] labeled samples in two or more
-/// categories exist; without them an idle library is finished uncategorized. Serialized
-/// with [`PipelineHandle::retrain`].
+/// categories exist; without them an idle library is finished uncategorized.
+/// Serialized with [`PipelineHandle::retrain`].
 fn refresh_head(sh: &Shared, idle: bool) {
     let _guard = sh.training.lock().unwrap_or_else(|e| e.into_inner());
     let (Ok(now), Ok(then)) = (sh.lib.embedded_count(), sh.lib.vectors_at_training()) else {

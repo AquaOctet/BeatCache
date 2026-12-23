@@ -1342,15 +1342,22 @@ pub fn retry_read_failures(
     root: RootId,
     sample: Option<SampleId>,
 ) -> Result<usize> {
+    // One sample is looked up by key: the scanner asks once per file.
+    let which = match sample {
+        Some(id) => format!("id = {}", id.0),
+        None => "1".to_string(),
+    };
     Ok(conn.execute(
-        "UPDATE samples SET analysis_state = 'listed', failure_reason = NULL, \
-         updated_at = unixepoch() \
-         WHERE analysis_state = 'failed' AND (?2 IS NULL OR id = ?2) \
-           AND (failure_reason LIKE 'cannot read %(os error %' \
-                OR failure_reason LIKE 'decode error: io: %(os error %') \
-           AND EXISTS (SELECT 1 FROM paths p \
-                       WHERE p.sample_id = samples.id AND p.root_id = ?1 AND p.present = 1)",
-        params![root.0, sample.map(|s| s.0)],
+        &format!(
+            "UPDATE samples SET analysis_state = 'listed', failure_reason = NULL, \
+             updated_at = unixepoch() \
+             WHERE {which} AND analysis_state = 'failed' \
+               AND (failure_reason LIKE 'cannot read %(os error %' \
+                    OR failure_reason LIKE 'decode error: io: %(os error %') \
+               AND EXISTS (SELECT 1 FROM paths p \
+                           WHERE p.sample_id = samples.id AND p.root_id = ?1 AND p.present = 1)"
+        ),
+        [root.0],
     )?)
 }
 
