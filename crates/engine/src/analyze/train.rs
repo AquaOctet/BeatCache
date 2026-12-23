@@ -122,7 +122,17 @@ impl Weights {
         out
     }
 
-    /// Inverse of [`Weights::to_bytes`]; `None` for a malformed or foreign blob.
+    /// Whether every number is finite. One that is not makes every
+    /// probability NaN, so such weights are useless for any input.
+    pub fn is_finite(&self) -> bool {
+        [&self.mean, &self.scale, &self.w, &self.b]
+            .into_iter()
+            .flatten()
+            .all(|x| x.is_finite())
+    }
+
+    /// Inverse of [`Weights::to_bytes`]; `None` for a malformed or foreign
+    /// blob, or one with weights that are not finite.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 16 || &bytes[..4] != MAGIC {
             return None;
@@ -142,14 +152,15 @@ impl Weights {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
         let mut take = |n: usize| floats.by_ref().take(n).collect::<Vec<f32>>();
-        Some(Self {
+        let weights = Self {
             classes,
             dim,
             mean: take(dim),
             scale: take(dim),
             w: take(classes * dim),
             b: take(classes),
-        })
+        };
+        weights.is_finite().then_some(weights)
     }
 }
 

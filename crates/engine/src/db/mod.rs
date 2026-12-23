@@ -665,3 +665,13 @@ impl Library {
         self.read(|c| queries::analysis_progress(c))
     }
 }
+
+// ---- repairs the pipeline makes to its own results ---------------------------
+
+impl Library {
+    /// Drops unusable vectors and sends their samples back to the embedding
+    /// stage.
+    pub fn discard_vectors(&self, ids: &[SampleId]) -> Result<()> {
+        self.with(|c| queries::discard_vectors(c, ids))
+    }
+}

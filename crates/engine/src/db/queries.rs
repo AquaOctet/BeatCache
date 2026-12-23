@@ -1285,3 +1285,20 @@ pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
     }
     Ok(by_root.into_values().collect())
 }
+
+/// Deletes the vectors of `ids` and moves those samples from `Embedded` or
+/// `Categorized` back to `Described`, so the embedding stage runs again.
+pub fn discard_vectors(conn: &mut Connection, ids: &[SampleId]) -> Result<()> {
+    let tx = conn.transaction()?;
+    for id in ids {
+        tx.execute("DELETE FROM vec_samples WHERE rowid = ?1", [id.0])?;
+        tx.execute(
+            "UPDATE samples SET analysis_state = 'described', category = NULL, \
+             category_confidence = NULL, updated_at = unixepoch() \
+             WHERE id = ?1 AND analysis_state IN ('embedded', 'categorized')",
+            [id.0],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}

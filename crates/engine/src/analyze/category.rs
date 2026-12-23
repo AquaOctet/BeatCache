@@ -54,6 +54,16 @@ pub const FEATURE_DIM: usize = EMBED_DIM + NUM_DESCRIPTOR_FEATURES;
 /// Duration that maps to 1.0 on the log duration scale.
 const DURATION_CEIL_SECS: f64 = 60.0;
 
+/// Largest vector component the head works with. Stored vectors have unit
+/// length, so anything beyond this is damaged.
+const MAX_COMPONENT: f32 = 1e3;
+
+/// Whether a stored vector (or a head input built from one) holds only sane
+/// numbers. Versions before 0.1.1 could store NaN vectors.
+fn is_usable(vector: &[f32]) -> bool {
+    vector.iter().all(|x| x.abs() <= MAX_COMPONENT)
+}
+
 /// Builds the head input: the embedding followed by duration (log scale,
 /// 0..1 up to 60 s), brightness (0..100 -> 0..1), loudness (-60..0 LUFS ->
 /// 0..1), and the loop flag (0/1). Missing descriptors map to a neutral 0.5.
@@ -117,7 +127,16 @@ impl CategoryHead {
     }
 
     /// Predicts from an assembled feature vector (see [`assemble_features`]).
+    /// An unusable vector is uncertain with no confidence at all.
     pub fn predict(&self, features: &[f32]) -> Prediction {
+        if !is_usable(features) {
+            return Prediction {
+                category: None,
+                confidence: 0.0,
+                best: None,
+                probabilities: vec![0.0; self.weights.classes()],
+            };
+        }
         let probabilities = self.weights.probabilities(features);
         let best_index = super::train::argmax(&probabilities);
         let confidence = probabilities.get(best_index).copied().unwrap_or(0.0);
@@ -184,7 +203,7 @@ impl CategoryHead {
     }
 
     /// Loads the persisted head; `None` when none was trained yet or the
-    /// stored blob is from an incompatible format.
+    /// stored blob is from an incompatible format or not finite.
     pub fn load(lib: &Library) -> db::Result<Option<Self>> {
         Ok(lib.load_head()?.and_then(|h| {
             Weights::from_bytes(&h.weights).map(|weights| Self {
@@ -207,8 +226,8 @@ pub struct TrainingRow {
 }
 
 /// The labeled subset of the library: every embedded or categorized sample
-/// with a stored vector and either a correction or a keyword seed, at most
-/// [`MAX_SEED_ROWS_PER_CATEGORY`] seeds per category.
+/// with a usable stored vector and either a correction or a keyword seed, at
+/// most [`MAX_SEED_ROWS_PER_CATEGORY`] seeds per category.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainingSet {
     rows: Vec<TrainingRow>,
@@ -265,7 +284,8 @@ impl TrainingSet {
             .collect();
         let mut rows = Vec::with_capacity(wanted.len());
         lib.for_each_vector(|id, vector| {
-            if let Some((s, (category, source, weight))) = wanted.remove(&id) {
+            let row = wanted.remove(&id).filter(|_| is_usable(&vector));
+            if let Some((s, (category, source, weight))) = row {
                 rows.push(TrainingRow {
                     sample_id: id,
                     category,
@@ -293,6 +313,14 @@ impl TrainingSet {
 
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    /// Whether the rows cover at least two categories. A head trained on one
+    /// has nothing to tell it from and gives every sample that category.
+    pub fn is_trainable(&self) -> bool {
+        self.rows
+            .first()
+            .is_some_and(|first| self.rows.iter().any(|r| r.category != first.category))
     }
 
     pub fn labeled_ids(&self) -> Vec<SampleId> {
@@ -332,9 +360,10 @@ pub fn categorize_embedded(lib: &Library, head: &CategoryHead) -> db::Result<usi
 
 /// Applies `head` to every embedded sample, already categorized ones
 /// included, so a retrain improves the whole library and not only what is
-/// analyzed afterwards. Producer corrections are untouched. Checks
-/// `keep_going` between batches and returns `None` when it stopped early,
-/// else how many samples were predicted.
+/// analyzed afterwards. Producer corrections are untouched. A sample whose
+/// stored vector is unusable goes back to the embedding stage instead.
+/// Checks `keep_going` between batches and returns `None` when it stopped
+/// early, else how many samples were predicted.
 pub fn recategorize(
     lib: &Library,
     head: &CategoryHead,
@@ -346,12 +375,17 @@ pub fn recategorize(
         .map(|s| (s.id, (s.duration, s.descriptors)))
         .collect();
     let mut batch = Vec::with_capacity(PREDICTION_BATCH);
+    let mut unusable = Vec::new();
     let mut n = 0;
     let mut finished = true;
     lib.for_each_vector(|id, vector| {
         let Some((duration, descriptors)) = samples.get(&id) else {
             return Ok(true);
         };
+        if !is_usable(&vector) {
+            unusable.push(id);
+            return Ok(true);
+        }
         let p = head.predict(&assemble_features(&vector, *duration, descriptors));
         batch.push((
             id,
@@ -367,6 +401,7 @@ pub fn recategorize(
         Ok(finished)
     })?;
     lib.set_predictions(&batch)?;
+    lib.discard_vectors(&unusable)?;
     Ok(finished.then_some(n))
 }
 

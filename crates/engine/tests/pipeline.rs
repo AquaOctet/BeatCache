@@ -15,11 +15,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::analyze::analyze_descriptors;
+use engine::analyze::category::correct;
 use engine::analyze::embedding::default_model_path;
 use engine::analyze::pipeline::{Pipeline, PipelineConfig};
+use engine::analyze::taxonomy::Category;
 use engine::db::{AnalysisState, Library, RootId, Sample, SampleId, VECTOR_DIM};
 use engine::progress::Progress;
 use engine::scan::{reconcile_root, ScanEvent, Watcher};
+use engine::search::Scope;
 use fixtures::{drum_loop, kick, sine, white_noise, write_wav, RATE};
 use tempfile::TempDir;
 
@@ -141,6 +144,13 @@ fn state_counts(lib: &Library) -> HashMap<AnalysisState, usize> {
 
 fn count(lib: &Library, state: AnalysisState) -> usize {
     lib.samples_in_states(&[state]).unwrap().len()
+}
+
+/// Whether the head was trained on enough of `embedded` samples that an idle
+/// pipeline leaves it alone (growth of a fifth retrains it).
+fn head_is_current(lib: &Library, embedded: usize) -> bool {
+    let then = lib.vectors_at_training().unwrap();
+    then > 0 && (embedded as u64) < then + then.div_ceil(5)
 }
 
 fn all_samples(lib: &Library) -> Vec<Sample> {
@@ -322,21 +332,21 @@ fn right_categories(lib: &Library, root: RootId, rels: &[String]) -> usize {
 fn head_is_retrained_as_the_library_outgrows_the_folder_it_was_seeded_on() {
     let fx = fixture();
     let rels = write_seeded_clips(&fx.root_dir, 60);
-    // Only the kicks exist at first, so the first head knows nothing else.
+    // Only kicks and basses exist at first, so the first head knows no more.
     let hidden = fx.root_dir.parent().unwrap().join("later");
     fs::create_dir_all(&hidden).unwrap();
-    for dir in ["Bass", "FX", "Leads"] {
+    for dir in ["FX", "Leads"] {
         fs::rename(fx.root_dir.join(dir), hidden.join(dir)).unwrap();
     }
     reconcile_root(&fx.lib, fx.root).unwrap();
     let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
     pipeline.enqueue_pending().unwrap();
-    // Not necessarily all 15: a head trained on 13 is still current at 15.
+    // Not necessarily all 30: a head trained on 26 is still current at 30.
     assert!(wait_for(Duration::from_secs(60), || {
         fx.lib.vectors_at_training().unwrap() > 0 && pipeline.is_idle()
     }));
 
-    for dir in ["Bass", "FX", "Leads"] {
+    for dir in ["FX", "Leads"] {
         fs::rename(hidden.join(dir), fx.root_dir.join(dir)).unwrap();
     }
     reconcile_root(&fx.lib, fx.root).unwrap();
@@ -438,6 +448,128 @@ fn a_head_never_applied_to_the_whole_library_is_replaced_on_start() {
         Some("kick")
     );
     pipeline.stop();
+}
+
+/// Moves the clips of `rels` whose folder is not `keep` into `Misc/` under
+/// names without keywords.
+fn anonymize_all_but(root_dir: &Path, rels: &[String], keep: &str) {
+    fs::create_dir_all(root_dir.join("Misc")).unwrap();
+    for (i, rel) in rels.iter().enumerate() {
+        if !rel.starts_with(keep) {
+            fs::rename(
+                root_dir.join(rel),
+                root_dir.join(format!("Misc/{i:03}.wav")),
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn labels_in_a_single_category_do_not_seed_a_head() {
+    let fx = fixture();
+    let rels = write_seeded_clips(&fx.root_dir, 40);
+    anonymize_all_but(&fx.root_dir, &rels, "Kicks/");
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(
+        wait_for(Duration::from_secs(60), || {
+            count(&fx.lib, AnalysisState::Categorized) == 40
+        }),
+        "still waiting: {:?}",
+        state_counts(&fx.lib)
+    );
+    pipeline.stop();
+    let labeled = all_samples(&fx.lib)
+        .iter()
+        .filter(|s| s.category.is_some())
+        .count();
+    assert_eq!(labeled, 0, "categories learned from kicks alone");
+    assert!(fx.lib.load_head().unwrap().is_none());
+}
+
+#[test]
+fn retraining_on_one_category_is_refused_with_a_message_and_keeps_the_label() {
+    let fx = fixture();
+    let rels = write_seeded_clips(&fx.root_dir, 20);
+    anonymize_all_but(&fx.root_dir, &rels, "nothing");
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(wait_for(Duration::from_secs(60), || {
+        count(&fx.lib, AnalysisState::Categorized) == 20
+    }));
+
+    let (kick, bass) = (
+        sample_at(&fx.lib, fx.root, "Misc/000.wav"),
+        sample_at(&fx.lib, fx.root, "Misc/001.wav"),
+    );
+    correct(&fx.lib, kick, Some(Category::Kick)).unwrap();
+    let message = pipeline.retrain().unwrap_err().to_string();
+    assert!(message.contains("at least two categories"), "{message}");
+    assert!(fx.lib.load_head().unwrap().is_none());
+    for s in all_samples(&fx.lib) {
+        assert_eq!(s.category, None, "{:?}", s.id);
+        let label = (s.id == kick).then_some("kick");
+        assert_eq!(s.corrected_category.as_deref(), label);
+    }
+
+    correct(&fx.lib, bass, Some(Category::Bass)).unwrap();
+    pipeline.retrain().unwrap();
+    pipeline.stop();
+    let found: std::collections::HashSet<_> = all_samples(&fx.lib)
+        .into_iter()
+        .filter_map(|s| s.category)
+        .collect();
+    assert!(
+        found.contains("kick") && found.contains("bass"),
+        "{found:?}"
+    );
+}
+
+/// What v0.1.0 left behind after one unusable vector reached training.
+#[test]
+fn a_library_poisoned_by_a_nan_vector_recovers_on_start() {
+    let fx = fixture();
+    let rels = write_seeded_clips(&fx.root_dir, 40);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(wait_for(Duration::from_secs(60), || {
+        pipeline.is_idle() && head_is_current(&fx.lib, 40)
+    }));
+    pipeline.stop();
+
+    let lib = fx.reopen();
+    let bad = sample_at(&lib, fx.root, &rels[0]);
+    lib.store_vector(bad, &[f32::NAN; VECTOR_DIM]).unwrap();
+    let mut head = lib.load_head().unwrap().unwrap();
+    let len = head.weights.len();
+    head.weights[len - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+    lib.store_head(&head).unwrap();
+    lib.mark_head_applied(40).unwrap();
+    for s in all_samples(&lib) {
+        lib.set_prediction(s.id, None, f64::NAN).unwrap();
+    }
+
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    let recovered = wait_for(Duration::from_secs(30), || {
+        right_categories(&lib, fx.root, &rels) >= 36
+            && count(&lib, AnalysisState::Categorized) == 40
+    });
+    pipeline.stop();
+    let right = right_categories(&lib, fx.root, &rels);
+    assert!(recovered, "{right}/40 right, {:?}", state_counts(&lib));
+    // The file itself is fine, so it was embedded again.
+    let vector = lib.get_vector(bad).unwrap().unwrap();
+    assert!(vector.iter().all(|x| x.is_finite()));
+    let hits = lib
+        .similar(bad, &Scope::root(fx.root), 50)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hits.neighbors.len(), 39);
 }
 
 // ---------------------------------------------------------------------------
@@ -732,7 +864,7 @@ fn a_file_with_unusable_samples_fails_alone_and_spares_the_library() {
     let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
     pipeline.enqueue_pending().unwrap();
     let done = wait_for(Duration::from_secs(60), || {
-        pipeline.is_idle() && fx.lib.vectors_at_training().unwrap() == GOOD as u64 + 1
+        pipeline.is_idle() && head_is_current(&fx.lib, GOOD + 1)
     });
     assert!(done, "never finished: {:?}", state_counts(&fx.lib));
     pipeline.stop();

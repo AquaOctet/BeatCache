@@ -62,7 +62,7 @@ fn head_outgrown(now: u64, then: u64, idle: bool) -> bool {
     now > 0 && (now >= then.saturating_mul(2) || (idle && now >= then + then.div_ceil(5)))
 }
 
-/// Errors from starting the pipeline.
+/// Errors from starting the pipeline or retraining its category head.
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
     #[error(transparent)]
@@ -72,6 +72,15 @@ pub enum PipelineError {
     Model(#[from] AnalyzeError),
     #[error("cannot spawn analysis thread: {0}")]
     Io(#[from] std::io::Error),
+    /// Every labeled sample is in the same category, or there are none.
+    #[error(
+        "retraining needs examples from at least two categories: \
+         set the category of a sample of another kind, then retrain"
+    )]
+    TooFewCategories,
+    /// Training diverged; the previous head stays in use.
+    #[error("retraining produced unusable numbers; the previous categories were kept")]
+    UnusableHead,
 }
 
 pub type Result<T> = std::result::Result<T, PipelineError>;
@@ -139,20 +148,7 @@ impl PipelineHandle {
     /// stage after the one it last committed. Returns how many were newly
     /// queued (samples already queued or in flight are skipped).
     pub fn enqueue_pending(&self) -> db::Result<usize> {
-        let sh = &self.0;
-        let mut n = 0;
-        for s in sh.lib.samples_in_states(&[
-            AnalysisState::Listed,
-            AnalysisState::Described,
-            AnalysisState::Embedded,
-        ])? {
-            if let Some(stage) = stage_for(s.analysis_state) {
-                if sh.queue.push(stage, s.id) {
-                    n += 1;
-                }
-            }
-        }
-        Ok(n)
+        enqueue_pending(&self.0)
     }
 
     /// Queues one sample at its next stage (the scanner calls this for every
@@ -184,8 +180,9 @@ impl PipelineHandle {
 
     /// Trains a new head from the library's corrections and seeds, persists
     /// and installs it, and applies it to every embedded or categorized
-    /// sample. Blocks until done (seconds on a large library).
-    pub fn retrain(&self) -> db::Result<()> {
+    /// sample. Blocks until done (seconds on a large library). Fails without
+    /// changing anything when the labels cover fewer than two categories.
+    pub fn retrain(&self) -> Result<()> {
         let _guard = self.0.training.lock().unwrap_or_else(|e| e.into_inner());
         train_and_apply(&self.0, &TrainingSet::from_library(&self.0.lib)?)
     }
@@ -342,7 +339,7 @@ impl Pipeline {
     }
 
     /// See [`PipelineHandle::retrain`].
-    pub fn retrain(&self) -> db::Result<()> {
+    pub fn retrain(&self) -> Result<()> {
         self.handle.retrain()
     }
 
@@ -716,8 +713,8 @@ fn current_head(sh: &Shared) -> Option<Arc<CategoryHead>> {
 }
 
 /// Trains and applies a head when there is none or the stored one is
-/// outgrown, provided [`MIN_SEED_ROWS`] labeled samples exist; without them
-/// an idle library is finished uncategorized. Serialized
+/// outgrown, provided [`MIN_SEED_ROWS`] labeled samples in two or more
+/// categories exist; without them an idle library is finished uncategorized. Serialized
 /// with [`PipelineHandle::retrain`].
 fn refresh_head(sh: &Shared, idle: bool) {
     let _guard = sh.training.lock().unwrap_or_else(|e| e.into_inner());
@@ -727,15 +724,16 @@ fn refresh_head(sh: &Shared, idle: bool) {
     if current_head(sh).is_some() && !head_outgrown(now, then, idle) {
         return;
     }
-    let result = TrainingSet::from_library(&sh.lib).and_then(|set| {
-        if set.len() >= MIN_SEED_ROWS {
-            train_and_apply(sh, &set)
+    let refresh = || -> Result<()> {
+        let set = TrainingSet::from_library(&sh.lib)?;
+        if set.len() >= MIN_SEED_ROWS && set.is_trainable() {
+            train_and_apply(sh, &set)?;
         } else if idle && current_head(sh).is_none() {
-            finish_uncertain(sh)
-        } else {
-            Ok(())
+            finish_uncertain(sh)?;
         }
-    });
+        Ok(())
+    };
+    let result = refresh();
     if let Err(e) = result {
         eprintln!("[engine] category head refresh failed: {e}");
     }
@@ -760,25 +758,48 @@ fn finish_uncertain(sh: &Shared) -> db::Result<()> {
 /// Trains, persists, and installs a head, then applies it to the whole
 /// library. The caller holds the training lock. When a shutdown interrupts
 /// the last step the head stays unmarked, so the next start redoes it.
-fn train_and_apply(sh: &Shared, set: &TrainingSet) -> db::Result<()> {
+fn train_and_apply(sh: &Shared, set: &TrainingSet) -> Result<()> {
+    if !set.is_trainable() {
+        return Err(PipelineError::TooFewCategories);
+    }
     let embedded = sh.lib.embedded_count()?;
     let head = Arc::new(CategoryHead::train_next(
         &sh.lib,
         set,
         &TrainConfig::default(),
     )?);
+    if !head.weights().is_finite() {
+        return Err(PipelineError::UnusableHead);
+    }
     head.save(&sh.lib)?;
     *write(&sh.head) = Some(Arc::clone(&head));
     let applied = recategorize(&sh.lib, &head, || !sh.queue.is_cancelled())?;
     // Samples that found no head at the category stage are waiting in
-    // `Embedded`, some possibly since the pass above took its snapshot.
-    requeue_embedded(sh)?;
+    // `Embedded`, some possibly since the pass above took its snapshot, and
+    // those it found without a usable vector are back in `Described`.
+    enqueue_pending(sh)?;
     if applied.is_some() {
         sh.lib.mark_head_applied(embedded)?;
     }
     sh.predictions.fetch_add(1, Ordering::AcqRel);
     sh.dirty.store(true, Ordering::Release);
     Ok(())
+}
+
+fn enqueue_pending(sh: &Shared) -> db::Result<usize> {
+    let mut n = 0;
+    for s in sh.lib.samples_in_states(&[
+        AnalysisState::Listed,
+        AnalysisState::Described,
+        AnalysisState::Embedded,
+    ])? {
+        if let Some(stage) = stage_for(s.analysis_state) {
+            if sh.queue.push(stage, s.id) {
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
 }
 
 fn requeue_embedded(sh: &Shared) -> db::Result<()> {
