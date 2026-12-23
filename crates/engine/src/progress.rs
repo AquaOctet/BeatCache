@@ -13,8 +13,7 @@ pub const DEFAULT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Counts for one root over its present paths. Waiting covers the internal
 /// `Listed`, `Described`, and `Embedded` states; done is `Categorized`;
-/// failed is `Failed`. Missing samples are not counted, nor are waiting ones
-/// in an offline root: they can only go on once it is back.
+/// failed is `Failed`. Missing samples and offline roots are not counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RootProgress {
     pub root: RootId,

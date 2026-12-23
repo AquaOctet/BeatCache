@@ -3,14 +3,16 @@
 //! that are gone missing. Roots whose folder is unreachable go offline and
 //! keep their rows (AE9).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 use std::path::Path;
 
-use crate::db::{Library, Observation, ObserveOutcome, Root, RootId, RootState, StoredPath};
+use crate::db::{
+    Library, Observation, ObserveOutcome, Root, RootId, RootState, SampleId, StoredPath,
+};
 use crate::hash::content_hash;
 use crate::path::RelPath;
-use crate::scan::walker::{self, is_listable_rel_path, WalkedFile};
+use crate::scan::walker::{self, is_listable_rel_path, Unreadable, Walk, WalkedFile};
 use crate::scan::{Error, Result, ScanEvent};
 
 /// Counts from one reconcile pass.
@@ -64,21 +66,18 @@ pub fn reconcile_root_with(
     let info = lib
         .get_root(root)?
         .ok_or(crate::db::Error::UnknownRoot(root.0))?;
-    if !info.path.is_dir() {
-        if info.state != RootState::Offline {
-            lib.set_root_state(root, RootState::Offline)?;
-            emit(ScanEvent::RootState {
-                root,
-                state: RootState::Offline,
-            });
-        }
-        return Ok(ReconcileReport {
-            state: RootState::Offline,
-            ..Default::default()
-        });
+    if is_offline(lib, &info)? {
+        return go_offline(lib, root, emit);
     }
-    let on_disk = walker::walk(&info.path)?;
-    let mut report = reconcile_scope(lib, &info, "", on_disk, emit)?;
+    let walked = walker::walk_under(&info.path, &info.path);
+    // A drive that went away during the walk left it incomplete.
+    if is_offline(lib, &info)? {
+        return go_offline(lib, root, emit);
+    }
+    let walked = walked.map_err(|source| Error::Unreadable {
+        path: info.path.clone(),
+        source,
+    })?;
     if info.state != RootState::Available {
         lib.set_root_state(root, RootState::Available)?;
         emit(ScanEvent::RootState {
@@ -86,8 +85,42 @@ pub fn reconcile_root_with(
             state: RootState::Available,
         });
     }
-    report.state = RootState::Available;
-    Ok(report)
+    match reconcile_scope(lib, &info, "", walked, emit) {
+        Ok(mut report) => {
+            report.state = RootState::Available;
+            Ok(report)
+        }
+        Err(Error::RootOffline(_)) => go_offline(lib, root, emit),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a root's files are out of reach: its folder is gone, or it is
+/// empty although files in it were there before. The latter is what an
+/// unmounted drive looks like when its mount point stays behind (fstab, NFS).
+/// A folder that was emptied while the app was closed looks the same; it
+/// stays offline, with its rows, until it holds something again or is removed
+/// from the library.
+pub(crate) fn is_offline(lib: &Library, root: &Root) -> Result<bool> {
+    Ok(!root.path.is_dir()
+        || (walker::looks_empty(&root.path) && lib.has_present_paths(root.id)?))
+}
+
+/// Marks a root offline, keeping its rows (AE9).
+pub(crate) fn go_offline(
+    lib: &Library,
+    root: RootId,
+    emit: &mut dyn FnMut(ScanEvent),
+) -> Result<ReconcileReport> {
+    let state = RootState::Offline;
+    if lib.get_root(root)?.is_some_and(|r| r.state != state) {
+        lib.set_root_state(root, state)?;
+        emit(ScanEvent::RootState { root, state });
+    }
+    Ok(ReconcileReport {
+        state,
+        ..Default::default()
+    })
 }
 
 /// Reconciles one path inside a root: a folder is walked, a file is
@@ -104,8 +137,21 @@ pub fn reconcile_path(
         .ok_or(crate::db::Error::UnknownRoot(root.0))?
         .path
         .join(rel.as_str());
-    let meta = std::fs::symlink_metadata(full).ok();
+    let meta = stat(&full)?;
     reconcile_path_with_metadata(lib, root, rel, meta, emit)
+}
+
+/// The metadata of `path` itself (links are not followed), `None` when it
+/// does not exist, and an error when that cannot be told.
+pub(crate) fn stat(path: &Path) -> Result<Option<Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) => Ok(Some(md)),
+        Err(e) if walker::is_absent(&e) => Ok(None),
+        Err(source) => Err(Error::Unreadable {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 /// [`reconcile_path`] for a caller that has already stat'd the path:
@@ -129,58 +175,87 @@ pub fn reconcile_path_with_metadata(
     }
     let full = info.path.join(rel.as_str());
     let on_disk = match meta {
-        Some(md) if md.is_dir() => walker::walk_under(&info.path, &full)?,
-        Some(md) if md.is_file() && is_listable_rel_path(rel) => vec![WalkedFile {
-            path: full.clone(),
-            rel_path: rel.clone(),
-            size: md.len(),
-            mtime: walker::mtime_secs(&md),
-        }],
+        Some(md) if md.is_dir() => walker::walk_under(&info.path, &full)
+            .map_err(|source| Error::Unreadable { path: full, source })?,
+        Some(md) if md.is_file() && is_listable_rel_path(rel) => Walk {
+            files: vec![WalkedFile {
+                path: full,
+                rel_path: rel.clone(),
+                size: md.len(),
+                mtime: walker::mtime_secs(&md),
+            }],
+            ..Default::default()
+        },
         // A symlink, an ignored file, or nothing at all: nothing to list.
-        _ => Vec::new(),
+        _ => Walk::default(),
     };
     reconcile_scope(lib, &info, rel.as_str(), on_disk, emit)
 }
 
-/// Applies `on_disk` (the complete listing of `scope` inside the root) to
-/// the store. Absent paths are marked missing before new ones are observed so
-/// a move resolves as `Moved` rather than `Duplicate`.
+/// Applies `on_disk` (the listing of `scope` inside the root) to the store.
+/// Absent paths are marked missing before new ones are observed so a move
+/// resolves as `Moved` rather than `Duplicate`. Stored paths at or under
+/// something unreadable are left as they are.
 fn reconcile_scope(
     lib: &Library,
     root: &Root,
     scope: &str,
-    on_disk: Vec<WalkedFile>,
+    on_disk: Walk,
     emit: &mut dyn FnMut(ScanEvent),
 ) -> Result<ReconcileReport> {
-    let mut report = ReconcileReport {
-        state: root.state,
-        seen: on_disk.len(),
-        ..Default::default()
-    };
     let stored: HashMap<String, StoredPath> = lib
         .paths_in_scope(root.id, scope)?
         .into_iter()
         .map(|p| (RelPath::new(&p.rel_path).key(), p))
         .collect();
-    let disk_keys: std::collections::HashSet<String> =
-        on_disk.iter().map(|f| f.rel_path.key()).collect();
+    let files = one_file_per_key(on_disk.files, &stored);
+    let disk_keys: HashSet<&String> = files.iter().map(|(key, _)| key).collect();
+    let mut report = ReconcileReport {
+        state: root.state,
+        seen: files.len(),
+        ..Default::default()
+    };
+    if let Some(message) = unreadable_message(&on_disk.unreadable) {
+        emit(ScanEvent::Error {
+            root: Some(root.id),
+            message,
+        });
+    }
+    let unreadable: HashSet<String> = on_disk
+        .unreadable
+        .iter()
+        .map(|u| u.rel_path.key())
+        .collect();
 
     for (key, entry) in &stored {
-        if entry.present && !disk_keys.contains(key) {
-            lib.mark_path_missing(root.id, &entry.rel_path)?;
-            report.missing += 1;
-            emit(ScanEvent::Missing {
-                root: root.id,
-                rel_path: entry.rel_path.clone(),
-            });
+        if !entry.present || disk_keys.contains(key) || is_at_or_under(key, &unreadable) {
+            continue;
         }
+        // Not gone when only the spelling that was asked about is: on a
+        // case-sensitive disk the stored one may be another file, or this
+        // one's new name.
+        if !is_spelled_under(&entry.rel_path, scope)
+            && !matches!(stat(&root.path.join(&entry.rel_path)), Ok(None))
+        {
+            continue;
+        }
+        lib.mark_path_missing(root.id, &entry.rel_path)?;
+        report.missing += 1;
+        emit(ScanEvent::Missing {
+            root: root.id,
+            rel_path: entry.rel_path.clone(),
+        });
     }
 
-    for file in &on_disk {
-        let key = file.rel_path.key();
-        if let Some(entry) = stored.get(&key) {
+    let mut respelled: Vec<(&RelPath, SampleId)> = Vec::new();
+    for (key, file) in &files {
+        if let Some(entry) = stored.get(key) {
             if entry.present && entry.size == file.size && entry.mtime == file.mtime {
-                report.unchanged += 1;
+                if entry.rel_path == file.rel_path.as_str() {
+                    report.unchanged += 1;
+                } else {
+                    respelled.push((&file.rel_path, entry.sample_id));
+                }
                 continue;
             }
         }
@@ -200,6 +275,9 @@ fn reconcile_scope(
                     outcome,
                 });
             }
+            Err(Error::Io(_)) if is_offline(lib, root)? => {
+                return Err(Error::RootOffline(root.id.0));
+            }
             // The file vanished or is unreadable mid-scan; the next event or
             // reconcile picks it up again.
             Err(Error::Io(e)) => emit(ScanEvent::Error {
@@ -209,7 +287,92 @@ fn reconcile_scope(
             Err(e) => return Err(e),
         }
     }
+
+    // Renamed in case or Unicode form only. An event may still carry the old
+    // spelling, which a case-insensitive disk finds just as well.
+    if !respelled.is_empty()
+        && !scope.is_empty()
+        && !walker::is_exact_spelling(&root.path, &RelPath::new(scope))
+    {
+        report.unchanged += respelled.len();
+        return Ok(report);
+    }
+    for batch in respelled.chunks(500) {
+        let paths: Vec<&RelPath> = batch.iter().map(|(rel, _)| *rel).collect();
+        lib.respell_paths(root.id, &paths)?;
+        for (rel, sample) in batch {
+            report.moved += 1;
+            emit(ScanEvent::Observed {
+                root: root.id,
+                rel_path: rel.as_str().to_string(),
+                outcome: ObserveOutcome::Moved { sample: *sample },
+            });
+        }
+    }
     Ok(report)
+}
+
+/// The walked files with their keys, in walk order. Of two names that differ
+/// only in case or Unicode form (KTD13's known limit) the stored one is kept,
+/// so that a rescan does not switch between them.
+fn one_file_per_key(
+    files: Vec<WalkedFile>,
+    stored: &HashMap<String, StoredPath>,
+) -> Vec<(String, WalkedFile)> {
+    let mut out: Vec<(String, WalkedFile)> = Vec::with_capacity(files.len());
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(files.len());
+    for file in files {
+        let key = file.rel_path.key();
+        match index.get(&key) {
+            None => {
+                index.insert(key.clone(), out.len());
+                out.push((key, file));
+            }
+            Some(&i) => {
+                if stored
+                    .get(&key)
+                    .is_some_and(|s| s.rel_path == file.rel_path.as_str())
+                {
+                    out[i].1 = file;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `rel_path` is `scope` or inside it, in this exact spelling.
+fn is_spelled_under(rel_path: &str, scope: &str) -> bool {
+    scope.is_empty()
+        || rel_path
+            .strip_prefix(scope)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether `key` or one of the folders above it is in `keys`; an empty key
+/// stands for the root itself.
+fn is_at_or_under(key: &str, keys: &HashSet<String>) -> bool {
+    !keys.is_empty()
+        && (keys.contains(key)
+            || keys.contains("")
+            || key
+                .match_indices('/')
+                .any(|(slash, _)| keys.contains(&key[..slash])))
+}
+
+/// One message for everything a walk could not read: a failing disk can have
+/// thousands of such folders.
+fn unreadable_message(unreadable: &[Unreadable]) -> Option<String> {
+    let first = unreadable.first()?;
+    let more = match unreadable.len() - 1 {
+        0 => String::new(),
+        n => format!(" (and {n} more)"),
+    };
+    Some(format!(
+        "cannot read {}: {}{more}; files known to be there are kept",
+        first.path.display(),
+        first.error
+    ))
 }
 
 fn observe_file(lib: &Library, root: RootId, file: &WalkedFile) -> Result<ObserveOutcome> {
@@ -220,34 +383,4 @@ fn observe_file(lib: &Library, root: RootId, file: &WalkedFile) -> Result<Observ
         hash,
         mtime: file.mtime,
     })?)
-}
-
-/// Reconciles every root in the library, returning one report per root.
-/// Errors on one root are reported through `emit` and do not stop the rest.
-pub fn reconcile_all(
-    lib: &Library,
-    emit: &mut dyn FnMut(ScanEvent),
-) -> Result<Vec<(RootId, ReconcileReport)>> {
-    let mut out = Vec::new();
-    for root in lib.list_roots()? {
-        match reconcile_root_with(lib, root.id, emit) {
-            Ok(report) => {
-                emit(ScanEvent::RootReconciled {
-                    root: root.id,
-                    report,
-                });
-                out.push((root.id, report));
-            }
-            Err(e) => emit(ScanEvent::Error {
-                root: Some(root.id),
-                message: e.to_string(),
-            }),
-        }
-    }
-    Ok(out)
-}
-
-/// Whether `path` (absolute) is a reachable folder; shared by the watcher.
-pub(crate) fn is_reachable_dir(path: &Path) -> bool {
-    path.is_dir()
 }

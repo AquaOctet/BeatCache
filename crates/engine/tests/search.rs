@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use engine::db::{
-    AnalysisState, Descriptors, Library, Observation, ObserveOutcome, RootId, SampleId, VECTOR_DIM,
+    AnalysisState, Descriptors, Library, Observation, ObserveOutcome, RootId, RootState, SampleId,
+    VECTOR_DIM,
 };
 use engine::hash::content_hash_bytes;
 use engine::search::{Filter, Scope, Sort, SortKey};
@@ -720,4 +721,62 @@ fn twenty_thousand_rows_answer_under_fifty_milliseconds() {
     } else {
         eprintln!("debug build: timing budget not asserted");
     }
+}
+
+#[test]
+fn offline_roots_are_hidden_until_they_return_and_the_other_copy_is_used() {
+    let f = fixture();
+    let usb = f.root("Usb");
+    let disk = f.root("Disk");
+    let only_usb = f.add_cat(usb, "Drums/only usb.wav", "kick", None);
+    let both = f.add_cat(usb, "Drums/both.wav", "kick", None);
+    assert_eq!(f.add(disk, "Copies/both.wav", "Drums/both.wav"), both);
+    let reference = f.add_cat(disk, "reference.wav", "kick", None);
+    for (id, axis) in [(only_usb, 0), (both, 1), (reference, 0)] {
+        f.lib.store_vector(id, &unit(axis, 1.0)).unwrap();
+    }
+    f.lib.correct_category(only_usb, Some("snare")).unwrap();
+
+    let list = |scope: &Scope, filter: &Filter| {
+        let page = f.lib.search(scope, filter, Sort::default(), 0, 10).unwrap();
+        assert_eq!(page.total, page.rows.len());
+        ids(&page)
+    };
+    let everything = Filter {
+        analysis_states: vec![AnalysisState::Categorized, AnalysisState::Missing],
+        ..Default::default()
+    };
+    let similar = || -> Vec<SampleId> {
+        let found = f.lib.similar(reference, &Scope::Library, 10).unwrap();
+        let hits = found.unwrap().neighbors;
+        hits.iter().map(|h| h.sample_id).collect()
+    };
+    let done = |root: RootId| {
+        let progress = f.lib.analysis_progress().unwrap();
+        progress.iter().find(|p| p.root == root).unwrap().done
+    };
+    let before = list(&Scope::Library, &Filter::default());
+    assert_eq!(before, [both, both, only_usb, reference]);
+    assert_eq!(similar(), [only_usb, both]);
+    assert_eq!(done(usb), 2);
+
+    f.lib.set_root_state(usb, RootState::Offline).unwrap();
+    for filter in [&Filter::default(), &everything] {
+        assert_eq!(list(&Scope::Library, filter), [both, reference]);
+        assert!(list(&Scope::root(usb), filter).is_empty());
+    }
+    assert!(f.lib.folder_tree(usb, None).unwrap().is_empty());
+    assert_eq!(similar(), [both]);
+    assert_eq!((done(usb), done(disk)), (0, 2));
+    // Preview, drag and analysis use the first present path.
+    assert_eq!(f.lib.paths_for_sample(both).unwrap()[0].root_id, disk);
+    assert_eq!(f.lib.paths_for_samples(&[both]).unwrap()[0].root_id, disk);
+    let hidden = f.lib.get_sample(only_usb).unwrap().unwrap();
+    assert_eq!(hidden.analysis_state, AnalysisState::Categorized);
+    assert_eq!(hidden.corrected_category.as_deref(), Some("snare"));
+    assert!(f.lib.get_vector(only_usb).unwrap().is_some());
+
+    f.lib.set_root_state(usb, RootState::Available).unwrap();
+    assert_eq!(list(&Scope::Library, &Filter::default()), before);
+    assert_eq!(similar(), [only_usb, both]);
 }

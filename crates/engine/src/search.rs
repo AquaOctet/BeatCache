@@ -6,7 +6,8 @@
 //! [`Library`](crate::db::Library): `search`, `similar`, and `folder_tree`.
 //!
 //! Missing samples (deleted on disk, AE8) are hidden unless the filter asks
-//! for `AnalysisState::Missing`. Similarity pre-filters the vec0 KNN with a
+//! for `AnalysisState::Missing`. Paths in offline roots are always hidden and
+//! come back with the root (AE9). Similarity pre-filters the vec0 KNN with a
 //! `rowid IN (subquery)` on the scope *before* the k cut (KTD5), excludes the
 //! reference, and reports how many in-scope samples have no vector yet.
 

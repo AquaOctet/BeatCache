@@ -6,7 +6,8 @@
 //! - [`reconcile`] compares what is on disk with what the store holds using
 //!   (rel_path, size, mtime), hashing only new or changed files and marking
 //!   absent paths missing. It is the source of truth; it runs at startup for
-//!   every root and on a manual rescan (R21).
+//!   every root and on a manual rescan (R21). What cannot be read, a folder
+//!   or a whole drive, is reported and never taken for deleted.
 //! - [`watcher`] turns filesystem notifications into targeted reconciles
 //!   (R10). Events are hints; an overflow or backend error schedules a full
 //!   reconcile of every root.
@@ -30,6 +31,11 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("watch error: {0}")]
     Notify(#[from] notify::Error),
+    #[error("cannot read {}: {source}", path.display())]
+    Unreadable {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
     #[error("root {0} is offline")]
     RootOffline(i64),
     #[error("the watcher has stopped")]

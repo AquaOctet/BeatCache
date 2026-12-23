@@ -3,6 +3,7 @@
 //! behind its mutex.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
@@ -22,7 +23,7 @@ pub fn add_root(conn: &Connection, path: &Path) -> Result<RootId> {
     let display = normalize_absolute(path);
     let key = fold_key(&display);
 
-    let mut stmt = conn.prepare("SELECT path, path_key FROM roots")?;
+    let mut stmt = conn.prepare("SELECT path, path_key FROM roots WHERE state != 'removed'")?;
     let existing = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in existing {
         let (other_display, other_key) = row?;
@@ -58,20 +59,64 @@ fn is_under(child: &str, parent: &str) -> bool {
         && child.as_bytes()[parent.len()] == b'/'
 }
 
-pub fn remove_root(conn: &mut Connection, id: RootId) -> Result<()> {
-    let tx = conn.transaction()?;
-    tx.execute("DELETE FROM paths WHERE root_id = ?1", [id.0])?;
-    let removed = tx.execute("DELETE FROM roots WHERE id = ?1", [id.0])?;
-    if removed == 0 {
+/// Takes a root out of the library at once. Its row stays, hidden and with a
+/// key no folder has (so the folder can be added again), until
+/// [`purge_removed_root`] has deleted everything under it.
+pub fn mark_root_removed(conn: &Connection, id: RootId) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE roots SET state = 'removed', path_key = 'removed:' || id \
+         WHERE id = ?1 AND state != 'removed'",
+        [id.0],
+    )?;
+    if n == 0 {
         return Err(Error::UnknownRoot(id.0));
     }
-    purge_orphans_tx(&tx)?;
+    Ok(())
+}
+
+/// Roots whose removal has not finished.
+pub fn removed_roots(conn: &Connection) -> Result<Vec<RootId>> {
+    let mut stmt = conn.prepare("SELECT id FROM roots WHERE state = 'removed' ORDER BY id")?;
+    let rows = stmt.query_map([], |r| r.get(0).map(RootId))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Deletes path rows of a removed root, and the samples left without a path,
+/// for about `budget`. Returns whether anything may be left to delete.
+pub fn purge_removed_root(conn: &mut Connection, id: RootId, budget: Duration) -> Result<bool> {
+    let started = Instant::now();
+    let tx = conn.transaction()?;
+    let rows: Vec<(i64, SampleId)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, sample_id FROM paths WHERE root_id = ?1 LIMIT 1000")?;
+        let rows = stmt.query_map([id.0], |r| Ok((r.get(0)?, SampleId(r.get(1)?))))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    for (path, sample) in &rows {
+        tx.execute("DELETE FROM paths WHERE id = ?1", [path])?;
+        if !delete_if_orphan(&tx, *sample)? {
+            demote_if_unreachable(&tx, *sample)?;
+        }
+        if started.elapsed() >= budget {
+            break;
+        }
+    }
     tx.commit()?;
+    Ok(!rows.is_empty())
+}
+
+/// Deletes the row of a removed root that has no path rows left.
+pub fn delete_removed_root(conn: &Connection, id: RootId) -> Result<()> {
+    conn.execute(
+        "DELETE FROM roots WHERE id = ?1 AND state = 'removed'",
+        [id.0],
+    )?;
     Ok(())
 }
 
 pub fn list_roots(conn: &Connection) -> Result<Vec<Root>> {
-    let mut stmt = conn.prepare("SELECT id, path, state FROM roots ORDER BY id")?;
+    let mut stmt =
+        conn.prepare("SELECT id, path, state FROM roots WHERE state != 'removed' ORDER BY id")?;
     let rows = stmt.query_map([], |r| {
         Ok(Root {
             id: RootId(r.get(0)?),
@@ -84,7 +129,7 @@ pub fn list_roots(conn: &Connection) -> Result<Vec<Root>> {
 
 pub fn get_root(conn: &Connection, id: RootId) -> Result<Option<Root>> {
     conn.query_row(
-        "SELECT id, path, state FROM roots WHERE id = ?1",
+        "SELECT id, path, state FROM roots WHERE id = ?1 AND state != 'removed'",
         [id.0],
         |r| {
             Ok(Root {
@@ -98,9 +143,16 @@ pub fn get_root(conn: &Connection, id: RootId) -> Result<Option<Root>> {
     .map_err(Into::into)
 }
 
+/// Where a root is, also while it is being removed.
+pub fn root_path(conn: &Connection, id: RootId) -> Result<Option<String>> {
+    conn.query_row("SELECT path FROM roots WHERE id = ?1", [id.0], |r| r.get(0))
+        .optional()
+        .map_err(Into::into)
+}
+
 pub fn set_root_state(conn: &Connection, id: RootId, state: RootState) -> Result<()> {
     let n = conn.execute(
-        "UPDATE roots SET state = ?2 WHERE id = ?1",
+        "UPDATE roots SET state = ?2 WHERE id = ?1 AND state != 'removed'",
         params![id.0, state.as_str()],
     )?;
     if n == 0 {
@@ -274,30 +326,49 @@ pub fn mark_path_missing(conn: &mut Connection, root: RootId, rel_path: &str) ->
     Ok(())
 }
 
-/// Deletes samples with no path rows at all, along with their vectors and
-/// corrections. Returns the number of samples removed.
-pub fn purge_orphans(conn: &mut Connection) -> Result<usize> {
-    let tx = conn.transaction()?;
-    let n = purge_orphans_tx(&tx)?;
-    tx.commit()?;
-    Ok(n)
+/// Samples with no path rows at all.
+pub fn orphans(conn: &Connection) -> Result<Vec<SampleId>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM samples s WHERE NOT EXISTS \
+         (SELECT 1 FROM paths p WHERE p.sample_id = s.id)",
+    )?;
+    let rows = stmt.query_map([], |r| r.get(0).map(SampleId))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-fn purge_orphans_tx(tx: &Transaction<'_>) -> Result<usize> {
-    let ids: Vec<i64> = {
-        let mut stmt = tx.prepare(
-            "SELECT id FROM samples s WHERE NOT EXISTS \
-             (SELECT 1 FROM paths p WHERE p.sample_id = s.id)",
-        )?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        rows.collect::<std::result::Result<_, _>>()?
-    };
-    for id in &ids {
-        // vec0 has no foreign keys; drop the vector explicitly.
-        tx.execute("DELETE FROM vec_samples WHERE rowid = ?1", [id])?;
-        tx.execute("DELETE FROM samples WHERE id = ?1", [id])?;
+/// Deletes those of `ids` that (still) have no path rows, for about `budget`.
+/// Returns how many ids were looked at and how many samples were deleted.
+pub fn purge_orphans(
+    conn: &mut Connection,
+    ids: &[SampleId],
+    budget: Duration,
+) -> Result<(usize, usize)> {
+    let started = Instant::now();
+    let tx = conn.transaction()?;
+    let (mut seen, mut deleted) = (0, 0);
+    for id in ids {
+        seen += 1;
+        deleted += usize::from(delete_if_orphan(&tx, *id)?);
+        if started.elapsed() >= budget {
+            break;
+        }
     }
-    Ok(ids.len())
+    tx.commit()?;
+    Ok((seen, deleted))
+}
+
+/// Deletes a sample with no path rows, along with its vector and corrections.
+fn delete_if_orphan(tx: &Transaction<'_>, id: SampleId) -> Result<bool> {
+    let n = tx.execute(
+        "DELETE FROM samples WHERE id = ?1 \
+         AND NOT EXISTS (SELECT 1 FROM paths WHERE sample_id = ?1)",
+        [id.0],
+    )?;
+    if n > 0 {
+        // vec0 has no foreign keys; drop the vector explicitly.
+        tx.execute("DELETE FROM vec_samples WHERE rowid = ?1", [id.0])?;
+    }
+    Ok(n > 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -451,11 +522,17 @@ pub fn correct_category(conn: &mut Connection, id: SampleId, category: Option<&s
 // Paths
 // ---------------------------------------------------------------------------
 
+/// Orders path rows so that copies in available roots come first: the first
+/// present path is then one that opens, if there is any.
+const REACHABLE_FIRST: &str =
+    "(SELECT r.state != 'available' FROM roots r WHERE r.id = root_id), root_id, rel_path_key";
+
+/// Every path row of a sample, those in available roots first.
 pub fn paths_for_sample(conn: &Connection, id: SampleId) -> Result<Vec<PathEntry>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT sample_id, root_id, rel_path, mtime, present FROM paths \
-         WHERE sample_id = ?1 ORDER BY root_id, rel_path_key",
-    )?;
+         WHERE sample_id = ?1 ORDER BY {REACHABLE_FIRST}",
+    ))?;
     let rows = stmt.query_map([id.0], path_from_row)?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
@@ -471,21 +548,10 @@ fn path_from_row(r: &Row<'_>) -> rusqlite::Result<PathEntry> {
 }
 
 /// Path rows of `scope` itself and of everything below it, with their
-/// sample's size (scanner reconcile input). Both arms use the unique index on
-/// (root_id, rel_path_key), so one changed file costs one lookup and not a
-/// read of the whole root; `0` is the character after `/`.
+/// sample's size (scanner reconcile input).
 pub fn paths_in_scope(conn: &Connection, root: RootId, scope: &str) -> Result<Vec<StoredPath>> {
     let key = RelPath::new(scope).key();
-    let filter = if key.is_empty() {
-        "?2 = ''"
-    } else {
-        "(p.rel_path_key = ?2 OR (p.rel_path_key > ?2 || '/' AND p.rel_path_key < ?2 || '0'))"
-    };
-    let mut stmt = conn.prepare(&format!(
-        "SELECT p.sample_id, p.rel_path, p.mtime, s.size, p.present \
-         FROM paths p JOIN samples s ON s.id = p.sample_id \
-         WHERE p.root_id = ?1 AND {filter} ORDER BY p.rel_path_key",
-    ))?;
+    let mut stmt = conn.prepare(&paths_in_scope_sql(&key))?;
     let rows = stmt.query_map(params![root.0, key], |r| {
         Ok(StoredPath {
             sample_id: SampleId(r.get(0)?),
@@ -498,8 +564,50 @@ pub fn paths_in_scope(conn: &Connection, root: RootId, scope: &str) -> Result<Ve
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
+/// The statement behind [`paths_in_scope`] for a folded scope key. The scope
+/// itself and what is below it are two lookups in the unique index on
+/// (root_id, rel_path_key): written as one `OR`, SQLite reads every index
+/// entry of the root unless the database has planner statistics. `0` is the
+/// character after `/`.
+pub(super) fn paths_in_scope_sql(key: &str) -> String {
+    let select = "SELECT p.sample_id, p.rel_path, p.mtime, s.size, p.present, p.rel_path_key \
+         FROM paths p CROSS JOIN samples s ON s.id = p.sample_id WHERE p.root_id = ?1";
+    if key.is_empty() {
+        return format!("{select} AND ?2 = '' ORDER BY p.rel_path_key");
+    }
+    format!(
+        "{select} AND p.rel_path_key = ?2 UNION ALL \
+         {select} AND p.rel_path_key > ?2 || '/' AND p.rel_path_key < ?2 || '0' \
+         ORDER BY 6"
+    )
+}
+
+/// Whether any path in a root was on disk when last looked at.
+pub fn has_present_paths(conn: &Connection, root: RootId) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM paths WHERE root_id = ?1 AND present = 1)",
+        [root.0],
+        |r| r.get(0),
+    )?)
+}
+
+/// Stores new spellings (case or Unicode form) of paths already known under
+/// the same key.
+pub fn respell_paths(conn: &mut Connection, root: RootId, paths: &[&RelPath]) -> Result<()> {
+    let tx = conn.transaction()?;
+    for rel in paths {
+        tx.execute(
+            "UPDATE paths SET rel_path = ?3 WHERE root_id = ?1 AND rel_path_key = ?2",
+            params![root.0, rel.key(), rel.as_str()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Present paths in a root whose samples are not missing, optionally limited
-/// to a case-insensitive relative-path prefix.
+/// to a case-insensitive relative-path prefix. What the index holds, also
+/// for an offline root; [`search`] is what the producer browses.
 pub fn list_samples(
     conn: &Connection,
     root: RootId,
@@ -636,7 +744,7 @@ use crate::search::{
 
 /// SQL conditions and their bound values, built up clause by clause.
 #[derive(Default)]
-struct Where {
+pub(super) struct Where {
     clauses: Vec<String>,
     values: Vec<Value>,
 }
@@ -681,9 +789,16 @@ fn scope_conditions(w: &mut Where, scope: &Scope) {
     }
 }
 
+/// Excludes the paths of offline and removed roots, whose rows are kept.
+/// `NOT IN`, so that it stays a filter and the listing keeps walking its
+/// index in order.
+const IN_AVAILABLE_ROOT: &str =
+    "p.root_id NOT IN (SELECT id FROM roots WHERE state != 'available')";
+
 /// Presence conditions: present paths of non-missing samples, unless the
-/// caller asked for missing samples (AE8).
+/// caller asked for missing samples (AE8), in available roots only (AE9).
 fn presence_conditions(w: &mut Where, include_missing: bool) {
+    w.push(IN_AVAILABLE_ROOT, []);
     if include_missing {
         w.push("(p.present = 1 OR s.analysis_state = 'missing')", []);
     } else {
@@ -765,6 +880,24 @@ fn order_by(sort: Sort) -> String {
 
 const LISTING_FROM: &str = "FROM paths p JOIN samples s ON s.id = p.sample_id";
 
+pub(super) fn listing_conditions(scope: &Scope, filter: &Filter) -> Where {
+    let mut w = Where::default();
+    scope_conditions(&mut w, scope);
+    filter_conditions(&mut w, filter);
+    w
+}
+
+/// One page of the listing; takes the values of `w`, a limit, and an offset.
+pub(super) fn listing_sql(w: &Where, sort: Sort) -> String {
+    format!(
+        "SELECT p.sample_id, p.root_id, p.rel_path, s.analysis_state, {EFFECTIVE_CATEGORY}, \
+         s.duration, s.bpm, s.key, s.loudness_lufs, s.brightness, s.is_loop \
+         {LISTING_FROM} WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
+        w.sql(),
+        order_by(sort)
+    )
+}
+
 pub fn search(
     conn: &Connection,
     scope: &Scope,
@@ -773,23 +906,14 @@ pub fn search(
     offset: usize,
     limit: usize,
 ) -> Result<Page> {
-    let mut w = Where::default();
-    scope_conditions(&mut w, scope);
-    filter_conditions(&mut w, filter);
-    let where_sql = w.sql();
-
+    let w = listing_conditions(scope, filter);
     let total: i64 = conn.query_row(
-        &format!("SELECT COUNT(*) {LISTING_FROM} WHERE {where_sql}"),
+        &format!("SELECT COUNT(*) {LISTING_FROM} WHERE {}", w.sql()),
         rusqlite::params_from_iter(w.values.iter()),
         |r| r.get(0),
     )?;
 
-    let sql = format!(
-        "SELECT p.sample_id, p.root_id, p.rel_path, s.analysis_state, {EFFECTIVE_CATEGORY}, \
-         s.duration, s.bpm, s.key, s.loudness_lufs, s.brightness, s.is_loop \
-         {LISTING_FROM} WHERE {where_sql} ORDER BY {} LIMIT ? OFFSET ?",
-        order_by(sort)
-    );
+    let sql = listing_sql(&w, sort);
     let mut values = w.values;
     values.push(Value::Integer(limit as i64));
     values.push(Value::Integer(offset as i64));
@@ -816,7 +940,8 @@ pub fn search(
 }
 
 /// KNN from `reference`'s stored vector, pre-filtered (before the k cut) to
-/// present, non-missing samples in `scope` other than the reference.
+/// present, non-missing samples in `scope` other than the reference, in
+/// available roots.
 /// `None` when the reference has no vector.
 pub fn similar(
     conn: &Connection,
@@ -924,13 +1049,13 @@ pub fn samples_by_ids(conn: &Connection, ids: &[SampleId]) -> Result<Vec<Sample>
 }
 
 /// Every path row of the given samples, ordered by sample id and then as
-/// [`paths_for_sample`] orders them (root, then path key).
+/// [`paths_for_sample`] orders them.
 pub fn paths_for_samples(conn: &Connection, ids: &[SampleId]) -> Result<Vec<PathEntry>> {
     let mut out = Vec::with_capacity(ids.len());
     for chunk in sorted_ids(ids).chunks(ID_CHUNK) {
         let mut stmt = conn.prepare(&format!(
             "SELECT sample_id, root_id, rel_path, mtime, present FROM paths \
-             WHERE sample_id IN ({}) ORDER BY sample_id, root_id, rel_path_key",
+             WHERE sample_id IN ({}) ORDER BY sample_id, {REACHABLE_FIRST}",
             placeholders(chunk.len())
         ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), path_from_row)?;
@@ -1095,11 +1220,14 @@ pub fn for_each_vector(
     Ok(())
 }
 
-/// Every present path as `(sample id, relative path)`, ordered by sample id
-/// then path, so a sample's first entry is a stable choice.
+/// Every present path outside removed roots as `(sample id, relative path)`,
+/// ordered by sample id then path, so a sample's first entry is a stable
+/// choice.
 pub fn present_paths(conn: &Connection) -> Result<Vec<(SampleId, String)>> {
     let mut stmt = conn.prepare(
-        "SELECT sample_id, rel_path FROM paths WHERE present = 1 ORDER BY sample_id, rel_path_key",
+        "SELECT sample_id, rel_path FROM paths WHERE present = 1 \
+         AND root_id NOT IN (SELECT id FROM roots WHERE state = 'removed') \
+         ORDER BY sample_id, rel_path_key",
     )?;
     let rows = stmt.query_map([], |r| Ok((SampleId(r.get(0)?), r.get(1)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -1237,16 +1365,10 @@ pub fn commit_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Res
 
 /// Per-root analysis counts over present paths (R22): waiting covers
 /// `Listed`, `Described`, and `Embedded`; done is `Categorized`; failed is
-/// `Failed`. Roots without present paths are still listed with zeros. Nothing
-/// can be analyzed in an offline root, so nothing is waiting there.
+/// `Failed`. Roots without present paths are still listed with zeros, and so
+/// are offline roots: nothing in them can be analyzed or browsed.
 pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
-    let roots = list_roots(conn)?;
-    let offline: Vec<i64> = roots
-        .iter()
-        .filter(|r| r.state == RootState::Offline)
-        .map(|r| r.id.0)
-        .collect();
-    let mut by_root: std::collections::BTreeMap<i64, RootProgress> = roots
+    let mut by_root: std::collections::BTreeMap<i64, RootProgress> = list_roots(conn)?
         .into_iter()
         .map(|r| {
             (
@@ -1260,11 +1382,11 @@ pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
             )
         })
         .collect();
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT p.root_id, s.analysis_state, COUNT(DISTINCT s.id) \
          FROM paths p JOIN samples s ON s.id = p.sample_id \
-         WHERE p.present = 1 GROUP BY p.root_id, s.analysis_state",
-    )?;
+         WHERE p.present = 1 AND {IN_AVAILABLE_ROOT} GROUP BY p.root_id, s.analysis_state",
+    ))?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -1283,9 +1405,7 @@ pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
         });
         match AnalysisState::parse(&state) {
             AnalysisState::Listed | AnalysisState::Described | AnalysisState::Embedded => {
-                if !offline.contains(&root) {
-                    entry.waiting += n
-                }
+                entry.waiting += n
             }
             AnalysisState::Categorized => entry.done += n,
             AnalysisState::Failed => entry.failed += n,

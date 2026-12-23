@@ -10,6 +10,7 @@ use engine::db::{
 };
 use engine::hash::content_hash;
 use engine::path::{fold_key, RelPath};
+use engine::search::{Filter, Scope, Sort};
 use tempfile::TempDir;
 
 struct Fixture {
@@ -471,4 +472,201 @@ fn upgrade_relists_samples_failed_by_fixed_decoder_bugs() {
     // A genuinely unsupported file stays failed with its reason.
     assert_eq!(state(ids[3]).analysis_state, AnalysisState::Failed);
     assert_eq!(state(ids[3]).failure_reason.as_deref(), Some(reasons[3]));
+}
+
+#[test]
+fn an_interrupted_removal_is_hidden_at_once_and_finished_later() {
+    let f = fixture();
+    let dir = f.roots.join("A");
+    let kept_dir = f.roots.join("B");
+    let files: Vec<String> = (0..20).map(|i| format!("Drums/{i:02}.wav")).collect();
+    for rel in &files {
+        write_file(&dir, rel, rel.as_bytes());
+    }
+    write_file(&kept_dir, "gone.wav", b"Drums/00.wav");
+    write_file(&kept_dir, "here.wav", b"Drums/01.wav");
+    let root = f.lib.add_root(&dir).unwrap();
+    let kept = f.lib.add_root(&kept_dir).unwrap();
+    for rel in &files {
+        observe(&f.lib, root, &dir, rel);
+    }
+    observe(&f.lib, kept, &kept_dir, "gone.wav");
+    observe(&f.lib, kept, &kept_dir, "here.wav");
+    f.lib.mark_path_missing(kept, "gone.wav").unwrap();
+    let id = |rel: &str| f.lib.sample_id_by_path(root, rel).unwrap().unwrap();
+    let (gone, here) = (id("Drums/00.wav"), id("Drums/01.wav"));
+
+    f.lib.mark_root_removed(root).unwrap();
+    // The app is closed before (or while) the rows are deleted.
+    assert_eq!(f.lib.list_roots().unwrap().len(), 1);
+    assert!(f.lib.get_root(root).unwrap().is_none());
+    let listed = f
+        .lib
+        .search(&Scope::Library, &Filter::default(), Sort::default(), 0, 100)
+        .unwrap();
+    assert_eq!(listed.total, 1, "only the other root's file");
+    assert_eq!(f.lib.analysis_progress().unwrap().len(), 1);
+    assert_eq!(f.lib.present_paths().unwrap().len(), 1);
+    assert!(f.lib.mark_root_removed(root).is_err(), "already removed");
+    assert!(
+        f.lib.set_root_state(root, RootState::Available).is_err(),
+        "a scan still running cannot bring it back"
+    );
+    let late = Observation {
+        root,
+        rel_path: "late.wav",
+        hash: content_hash(&dir.join(&files[2])).unwrap(),
+        mtime: 1,
+    };
+    assert!(f.lib.observe(&late).is_err(), "nor add to it");
+    f.lib.purge_removed_roots(|| false).unwrap();
+
+    let Fixture {
+        _tmp, db_path, lib, ..
+    } = f;
+    drop(lib);
+    let lib = Library::open(&db_path).unwrap();
+    assert_eq!(lib.list_roots().unwrap().len(), 1);
+    lib.purge_removed_roots(|| true).unwrap();
+    assert_eq!(lib.sample_count().unwrap(), 2);
+    assert_eq!(lib.paths_for_sample(here).unwrap().len(), 1);
+    assert_eq!(
+        lib.get_sample(gone).unwrap().unwrap().analysis_state,
+        AnalysisState::Missing,
+        "its last present copy went with the root"
+    );
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    let roots: i64 = raw
+        .query_row("SELECT COUNT(*) FROM roots", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(roots, 1);
+}
+
+#[test]
+fn a_folder_added_again_while_its_removal_runs_keeps_what_is_seen_again() {
+    let f = fixture();
+    let dir = f.roots.join("A");
+    write_file(&dir, "a.wav", b"a");
+    write_file(&dir, "b.wav", b"b");
+    let first = f.lib.add_root(&dir).unwrap();
+    observe(&f.lib, first, &dir, "a.wav");
+    observe(&f.lib, first, &dir, "b.wav");
+    let a = f.lib.sample_id_by_path(first, "a.wav").unwrap().unwrap();
+    f.lib
+        .set_analysis_state(a, AnalysisState::Categorized, None)
+        .unwrap();
+    f.lib.store_vector(a, &[0.5; VECTOR_DIM]).unwrap();
+
+    f.lib.mark_root_removed(first).unwrap();
+    let again = f.lib.add_root(&dir).unwrap();
+    assert_ne!(first, again);
+    assert_eq!(
+        observe(&f.lib, again, &dir, "a.wav"),
+        ObserveOutcome::Duplicate { sample: a }
+    );
+    f.lib.purge_removed_roots(|| true).unwrap();
+
+    assert_eq!(f.lib.sample_count().unwrap(), 1, "b.wav was not seen yet");
+    let sample = f.lib.get_sample(a).unwrap().unwrap();
+    assert_eq!(sample.analysis_state, AnalysisState::Categorized);
+    assert!(f.lib.get_vector(a).unwrap().is_some());
+    assert_eq!(f.lib.paths_for_sample(a).unwrap().len(), 1);
+    assert_eq!(f.lib.list_roots().unwrap()[0].id, again);
+}
+
+/// A library of `n` samples in one root, each with a path and a vector.
+fn large_library(f: &Fixture, n: usize) -> RootId {
+    let root = f.lib.add_root(&f.roots.join("Large")).unwrap();
+    let mut conn = rusqlite::Connection::open(&f.db_path).unwrap();
+    let tx = conn.transaction().unwrap();
+    {
+        let mut sample = tx
+            .prepare(
+                "INSERT INTO samples (id, content_hash, size, analysis_state) \
+                 VALUES (?1, ?2, 1, 'categorized')",
+            )
+            .unwrap();
+        let mut path = tx
+            .prepare(
+                "INSERT INTO paths (sample_id, root_id, rel_path, rel_path_key, mtime) \
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+            )
+            .unwrap();
+        let mut vector = tx
+            .prepare("INSERT INTO vec_samples (rowid, embedding) VALUES (?1, ?2)")
+            .unwrap();
+        for i in 1..=n {
+            let hash = engine::hash::content_hash_bytes(&i.to_le_bytes());
+            let rel = format!("Vendor {:03}/Pack/Kick {i:06}.wav", i % 300);
+            let bytes: Vec<u8> = (0..VECTOR_DIM)
+                .flat_map(|d| ((i * 31 + d * 17) as f32 % 97.0).to_ne_bytes())
+                .collect();
+            sample.execute((i as i64, hash.key())).unwrap();
+            path.execute((i as i64, root.0, &rel, fold_key(&rel)))
+                .unwrap();
+            vector.execute((i as i64, bytes)).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    let truncate = "PRAGMA wal_checkpoint(TRUNCATE)";
+    conn.query_row(truncate, [], |_| Ok(())).unwrap();
+    root
+}
+
+/// Timing on a library of real size; run with
+/// `cargo test --release -p engine --test db -- --ignored --nocapture`.
+#[test]
+#[ignore = "writes about 0.6 GB; meaningful in release builds only"]
+fn looking_up_one_file_does_not_depend_on_library_size() {
+    let f = fixture();
+    let root = large_library(&f, 139_000);
+    let started = std::time::Instant::now();
+    for i in 1..=1000 {
+        let rel = format!("Vendor {:03}/Pack/Kick {i:06}.wav", i % 300);
+        assert_eq!(f.lib.paths_in_scope(root, &rel).unwrap().len(), 1);
+    }
+    let each = started.elapsed() / 1000;
+    println!("one-file lookup at 139,000 paths: {each:?}");
+    assert!(each < std::time::Duration::from_millis(1), "{each:?}");
+}
+
+#[test]
+#[ignore = "writes about 0.6 GB; meaningful in release builds only"]
+fn removing_a_large_root_lets_other_writes_through() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let f = fixture();
+    let root = large_library(&f, 139_000);
+    let other = f.roots.join("Other");
+    write_file(&other, "kept.wav", b"kept");
+    let other_root = f.lib.add_root(&other).unwrap();
+    let ObserveOutcome::Added { sample } = observe(&f.lib, other_root, &other, "kept.wav") else {
+        panic!("expected Added");
+    };
+    let removed = AtomicBool::new(false);
+    let (longest, writes) = std::thread::scope(|s| {
+        s.spawn(|| {
+            let started = Instant::now();
+            f.lib.remove_root(root).unwrap();
+            removed.store(true, Ordering::Release);
+            println!("removal took {:?}", started.elapsed());
+        });
+        let (mut longest, mut writes) = (Duration::ZERO, 0);
+        while !removed.load(Ordering::Acquire) {
+            let started = Instant::now();
+            f.lib.correct_category(sample, Some("kick")).unwrap();
+            longest = longest.max(started.elapsed());
+            writes += 1;
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        (longest, writes)
+    });
+    let wal = fs::metadata(f.db_path.with_extension("db-wal")).unwrap();
+    println!(
+        "{writes} writes meanwhile, longest wait {longest:?}; WAL {} MB",
+        wal.len() / 1_000_000
+    );
+    assert_eq!(f.lib.sample_count().unwrap(), 1);
+    assert!(longest < Duration::from_secs(1), "{longest:?}");
 }
