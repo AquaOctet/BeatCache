@@ -453,8 +453,11 @@ fn upgrade_relists_samples_failed_by_fixed_decoder_bugs() {
     drop(lib);
     // Pretend the database was written by the previous schema version.
     let raw = rusqlite::Connection::open(&db_path).unwrap();
-    raw.execute("UPDATE schema_version SET version = 2", [])
-        .unwrap();
+    raw.execute_batch(
+        "UPDATE schema_version SET version = 2;
+         ALTER TABLE category_head DROP COLUMN vectors_at_training;",
+    )
+    .unwrap();
     drop(raw);
 
     let lib = Library::open(&db_path).unwrap();

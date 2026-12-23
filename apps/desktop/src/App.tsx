@@ -65,6 +65,8 @@ export default function App() {
   const [progress, setProgress] = useState<RootProgress[]>([]);
   const [lastError, setLastError] = useState<string | null>(null);
   const [retrainSuggested, setRetrainSuggested] = useState(false);
+  const [retraining, setRetraining] = useState(false);
+  const lastPredictions = useRef<number | null>(null);
   const [listTick, setListTick] = useState(0);
   const [treeTick, setTreeTick] = useState(0);
 
@@ -124,6 +126,9 @@ export default function App() {
     const onEvent = (ev: ProgressEvent) => {
       if (!live) return;
       if (ev.kind === "progress") {
+        // A new category head changes categories but no counts.
+        if (lastPredictions.current !== null && lastPredictions.current !== ev.predictions) scheduleRefresh();
+        lastPredictions.current = ev.predictions;
         setProgress((prev) => {
           const changed =
             prev.length !== ev.roots.length ||
@@ -303,12 +308,15 @@ export default function App() {
   }, []);
 
   const onRetrain = useCallback(async () => {
+    setRetraining(true);
     try {
       await api.retrain();
       setRetrainSuggested(false);
       setListTick((t) => t + 1);
     } catch (e) {
       setLastError(String(e));
+    } finally {
+      setRetraining(false);
     }
   }, []);
 
@@ -370,8 +378,8 @@ export default function App() {
         {retrainSuggested && (
           <div className="banner">
             Enough corrections have accumulated to improve predictions.{" "}
-            <button type="button" className="mini" onClick={onRetrain}>
-              Retrain now
+            <button type="button" className="mini" onClick={onRetrain} disabled={retraining}>
+              {retraining ? "Retraining…" : "Retrain now"}
             </button>
           </div>
         )}
@@ -390,6 +398,7 @@ export default function App() {
           onCorrect={onCorrect}
           onAnalyzeNow={onAnalyzeNow}
           onRetrain={onRetrain}
+          retraining={retraining}
           onStop={stop}
         />
         <Waveform

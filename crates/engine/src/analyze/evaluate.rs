@@ -1,15 +1,16 @@
 //! SC1 evaluation: compares a hand-labeled CSV (path, category, is_loop)
-//! against what the library shows for each file and reports per-category
+//! against what the head predicts for each file and reports per-category
 //! precision and recall, overall accuracy, loop accuracy, and PASS/FAIL
 //! against the SC1 thresholds. The `evaluate` binary is a thin wrapper.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
-use super::category::effective_category;
+use super::category::{assemble_features, CategoryHead, TrainingSet};
 use super::taxonomy::Category;
-use crate::db::{self, Library};
+use super::train::TrainConfig;
+use crate::db::{self, AnalysisState, Library, Sample, SampleId};
 use crate::path::{normalize_absolute, RelPath};
 
 /// SC1: automatic category matches the owner's label for at least 85 percent.
@@ -26,10 +27,13 @@ pub struct LabeledRow {
     pub is_loop: bool,
 }
 
-/// What the library shows for one labeled path.
+/// Folds the labeled samples are split into for held-out prediction.
+const FOLDS: usize = 5;
+
+/// What the engine says about one labeled path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observed {
-    /// The effective category, `None` when uncertain.
+    /// The predicted category, `None` when uncertain.
     pub category: Option<Category>,
     pub is_loop: Option<bool>,
 }
@@ -284,11 +288,17 @@ pub fn evaluate(rows: &[LabeledRow], lookup: impl Fn(&str) -> Option<Observed>) 
 }
 
 /// Resolves each labeled absolute path to a sample through the library's
-/// roots and scores what the library shows ([`effective_category`] and the
-/// descriptors' loop flag).
+/// roots and scores the engine's own answers: the descriptors' loop flag and
+/// a *held-out* category prediction.
+///
+/// The labels usually are the owner's in-app corrections, so neither the
+/// category the app shows (the correction itself) nor the stored prediction
+/// (from a head trained on that correction) says anything about accuracy.
+/// The labeled samples are therefore split into [`FOLDS`] parts, and each
+/// part is predicted by a head trained without it.
 pub fn evaluate_library(lib: &Library, rows: &[LabeledRow]) -> db::Result<Report> {
     let roots = lib.list_roots()?;
-    let mut observed: HashMap<&str, Observed> = HashMap::new();
+    let mut found: Vec<(&str, Sample)> = Vec::new();
     for row in rows {
         let full = normalize_absolute(Path::new(&row.path));
         let hit = roots.iter().find_map(|root| {
@@ -303,15 +313,53 @@ pub fn evaluate_library(lib: &Library, rows: &[LabeledRow]) -> db::Result<Report
         let Some(sample) = lib.get_sample(id)? else {
             continue;
         };
-        observed.insert(
-            row.path.as_str(),
-            Observed {
-                category: effective_category(&sample),
-                is_loop: sample.descriptors.is_loop,
-            },
-        );
+        found.push((row.path.as_str(), sample));
     }
+    let predicted = held_out_predictions(lib, found.iter().map(|(_, s)| s))?;
+    let observed: HashMap<&str, Observed> = found
+        .iter()
+        .map(|(path, s)| {
+            let seen = Observed {
+                category: predicted.get(&s.id).copied().flatten(),
+                is_loop: s.descriptors.is_loop,
+            };
+            (*path, seen)
+        })
+        .collect();
     Ok(evaluate(rows, |p| observed.get(p).cloned()))
+}
+
+/// Predicts each categorized sample with a head that never saw it. Samples
+/// that are not analyzed yet get no entry.
+fn held_out_predictions<'a>(
+    lib: &Library,
+    samples: impl Iterator<Item = &'a Sample>,
+) -> db::Result<HashMap<SampleId, Option<Category>>> {
+    let mut samples: Vec<&Sample> = samples
+        .filter(|s| s.analysis_state == AnalysisState::Categorized)
+        .collect();
+    samples.sort_by_key(|s| s.id);
+    samples.dedup_by_key(|s| s.id);
+    let mut out = HashMap::new();
+    if samples.is_empty() {
+        return Ok(out);
+    }
+    let set = TrainingSet::from_library(lib)?;
+    for fold in 0..FOLDS {
+        let part: Vec<&Sample> = samples.iter().copied().skip(fold).step_by(FOLDS).collect();
+        if part.is_empty() {
+            continue;
+        }
+        let held: HashSet<SampleId> = part.iter().map(|s| s.id).collect();
+        let head = CategoryHead::train_on(&set, &TrainConfig::default(), |id| !held.contains(&id));
+        for s in part {
+            if let Some(vector) = lib.get_vector(s.id)? {
+                let features = assemble_features(&vector, s.duration, &s.descriptors);
+                out.insert(s.id, head.predict(&features).category);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Collects every sample with a `corrected_category` as labeled rows, one

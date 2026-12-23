@@ -934,7 +934,7 @@ pub fn paths_for_samples(conn: &Connection, ids: &[SampleId]) -> Result<Vec<Path
 
 // ---- category head (U7) ----------------------------------------------------
 
-use super::{StoredHead, VectorRow};
+use super::StoredHead;
 
 /// The persisted category head, if one has been trained.
 pub fn load_head(conn: &Connection) -> Result<Option<StoredHead>> {
@@ -961,7 +961,7 @@ pub fn store_head(conn: &Connection, head: &StoredHead) -> Result<()> {
          VALUES (1, ?1, ?2, ?3, ?4) \
          ON CONFLICT (id) DO UPDATE SET version = excluded.version, \
          weights = excluded.weights, last_correction_id = excluded.last_correction_id, \
-         trained_at = excluded.trained_at",
+         trained_at = excluded.trained_at, vectors_at_training = 0",
         params![
             head.version,
             head.weights,
@@ -970,6 +970,37 @@ pub fn store_head(conn: &Connection, head: &StoredHead) -> Result<()> {
         ],
     )?;
     Ok(())
+}
+
+/// Records that the stored head has been applied to the whole library,
+/// which held `vectors` embedded samples when it was trained.
+pub fn mark_head_applied(conn: &Connection, vectors: u64) -> Result<()> {
+    conn.execute(
+        "UPDATE category_head SET vectors_at_training = ?1",
+        [i64::try_from(vectors).unwrap_or(i64::MAX)],
+    )?;
+    Ok(())
+}
+
+/// The count passed to [`mark_head_applied`]; 0 when there is no head or it
+/// was never fully applied.
+pub fn vectors_at_training(conn: &Connection) -> Result<u64> {
+    let n: Option<i64> = conn
+        .query_row("SELECT vectors_at_training FROM category_head", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(n.and_then(|n| u64::try_from(n).ok()).unwrap_or(0))
+}
+
+/// Samples past the embedding stage (`Embedded` or `Categorized`).
+pub fn embedded_count(conn: &Connection) -> Result<u64> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM samples WHERE analysis_state IN ('embedded', 'categorized')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(u64::try_from(n).unwrap_or(0))
 }
 
 /// Id of the newest `corrections` row, or 0 when there are none.
@@ -1014,16 +1045,45 @@ pub fn corrected_samples(conn: &Connection) -> Result<Vec<Sample>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// Every stored vector (full scan of the vec0 table).
-pub fn all_vectors(conn: &Connection) -> Result<Vec<VectorRow>> {
-    let mut stmt = conn.prepare("SELECT rowid, embedding FROM vec_samples")?;
-    let rows = stmt.query_map([], |r| {
-        Ok(VectorRow {
-            sample_id: SampleId(r.get(0)?),
-            vector: vector_from_bytes(&r.get::<_, Vec<u8>>(1)?),
-        })
-    })?;
-    Ok(rows.collect::<std::result::Result<_, _>>()?)
+/// Streams every stored vector to `f`, one chunk (about 1,000 vectors) in
+/// memory at a time, so a large library is never loaded whole. Stops early
+/// when `f` returns `Ok(false)`.
+///
+/// Reads the vec0 table's own storage: a chunk is one blob of vectors, one of
+/// rowids, and a bitmap of the slots in use. Selecting from the virtual table
+/// instead seeks into a 4 MB blob again for every row, which took 21 s
+/// rather than about one on a 139,000-sample library.
+pub fn for_each_vector(
+    conn: &Connection,
+    mut f: impl FnMut(SampleId, Vec<f32>) -> Result<bool>,
+) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT c.validity, c.rowids, v.vectors FROM vec_samples_chunks c \
+         JOIN vec_samples_vector_chunks00 v ON v.rowid = c.chunk_id ORDER BY c.chunk_id",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let validity: Vec<u8> = r.get(0)?;
+        let rowids: Vec<u8> = r.get(1)?;
+        let vectors = r.get_ref(2)?.as_blob().map_err(rusqlite::Error::from)?;
+        let slots = rowids
+            .chunks_exact(8)
+            .zip(vectors.chunks_exact(4 * VECTOR_DIM));
+        for (slot, (rowid, vector)) in slots.enumerate() {
+            if validity
+                .get(slot / 8)
+                .is_none_or(|byte| byte >> (slot % 8) & 1 == 0)
+            {
+                continue;
+            }
+            let mut id = [0u8; 8];
+            id.copy_from_slice(rowid);
+            if !f(SampleId(i64::from_ne_bytes(id)), vector_from_bytes(vector))? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every present path as `(sample id, relative path)`, ordered by sample id
@@ -1054,6 +1114,27 @@ pub fn set_prediction(
     if n == 0 {
         return Err(Error::UnknownSample(id.0));
     }
+    Ok(())
+}
+
+/// [`set_prediction`] for many samples in one transaction. Samples that left
+/// `Embedded` / `Categorized` meanwhile (gone missing, say) are skipped.
+pub fn set_predictions(
+    conn: &mut Connection,
+    predictions: &[(SampleId, Option<&str>, f64)],
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE samples SET category = ?2, category_confidence = ?3, \
+             analysis_state = 'categorized', failure_reason = NULL, updated_at = unixepoch() \
+             WHERE id = ?1 AND analysis_state IN ('embedded', 'categorized')",
+        )?;
+        for (id, category, confidence) in predictions {
+            stmt.execute(params![id.0, category, confidence])?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 

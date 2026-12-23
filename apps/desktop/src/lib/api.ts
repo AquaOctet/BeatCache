@@ -105,7 +105,8 @@ export type ScanEvent =
   | { type: "error"; root: number | null; message: string };
 
 export type ProgressEvent =
-  | { kind: "progress"; roots: RootProgress[] }
+  /** `predictions` changes when categories were recomputed library-wide. */
+  | { kind: "progress"; roots: RootProgress[]; predictions: number }
   | { kind: "scan"; events: ScanEvent[] };
 
 /** `root === null` is the whole library; `folder === null` the whole root. */

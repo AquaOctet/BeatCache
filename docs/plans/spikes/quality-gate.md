@@ -56,6 +56,7 @@ Open the app, add a real root (the same library used for SC1 is fine).
 | AE7 real-output player test | `cargo test -p engine --test player -- --ignored real_output` (plays the kick fixture through the default output device) | PASS | 2026-09-14, run in the U12 verification on the dev Mac; see the U12 report |
 | App launch smoke | `pnpm --dir apps/desktop tauri dev` opens the window with the real engine started (library path, player, model, pipeline logged); no roots existed on this machine, so adding a root and seeing the tree fill is still PENDING owner | PASS (window and engine startup, 2026-09-14) | add-root and tree fill pending owner |
 | F1-F4 on macOS | recorded in U11 | see U11 | |
+| AE5 drag into Ableton | Drag a sample from the app into Ableton Live | PASS | 2026-11-18, owner: "Drag works"; the kind of drop target was not noted |
 
 ## 3. SC1 grouping quality gate - PENDING owner
 
@@ -95,6 +96,9 @@ Procedure, no coding required:
 
    (again `--db <path>` for a non-default database). Exit status 0 means
    PASS, 1 means FAIL, 2 means the CSV or database could not be read.
+   Categories are scored on held-out predictions: the labels are split into
+   five parts and each part is predicted by a head trained without it.
+   Scoring what the app shows would compare each correction with itself.
 6. Below threshold: adjust seed keywords in
    `crates/engine/src/analyze/seed_labels.rs`, retrain the head from the app
    (or keep correcting: every `RETRAIN_CORRECTIONS_THRESHOLD` corrections

@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use engine::analyze::category::{
     assemble_features, categorize_embedded, correct, corrections_since_training,
-    effective_category, needs_retrain, CategoryHead, Prediction, TrainingSet, CONFIDENCE_FLOOR,
-    FEATURE_DIM, RETRAIN_CORRECTIONS_THRESHOLD,
+    effective_category, needs_retrain, recategorize, CategoryHead, Prediction, TrainingSet,
+    CONFIDENCE_FLOOR, FEATURE_DIM, RETRAIN_CORRECTIONS_THRESHOLD,
 };
 use engine::analyze::embedding::EMBED_DIM;
 use engine::analyze::evaluate::{
@@ -482,6 +482,73 @@ fn correction_changes_the_stored_category_and_feeds_the_next_retrain() {
 }
 
 #[test]
+fn streaming_vectors_matches_reading_them_one_by_one() {
+    let (f, ids) = seeded_library(4);
+    let all: Vec<SampleId> = ids.iter().flatten().copied().collect();
+    // Rewriting a vector frees its slot, so the chunk has holes.
+    let mut v = vec![0.0f32; EMBED_DIM];
+    v[7] = 1.0;
+    f.lib.store_vector(all[0], &v).unwrap();
+    f.lib.store_vector(all[5], &v).unwrap();
+    let mut seen = std::collections::HashMap::new();
+    f.lib
+        .for_each_vector(|id, vector| {
+            assert!(seen.insert(id, vector).is_none(), "{id:?} twice");
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(seen.len(), all.len());
+    for id in all {
+        assert_eq!(seen.get(&id), f.lib.get_vector(id).unwrap().as_ref());
+    }
+    let mut n = 0;
+    f.lib
+        .for_each_vector(|_, _| {
+            n += 1;
+            Ok(n < 3)
+        })
+        .unwrap();
+    assert_eq!(n, 3, "stops when asked");
+}
+
+#[test]
+fn seeds_are_capped_per_category_but_corrections_are_not() {
+    let (f, ids) = seeded_library(8);
+    for id in &ids[0][..5] {
+        correct(&f.lib, *id, Some(Category::Snare)).unwrap();
+    }
+    let set = TrainingSet::from_library_capped(&f.lib, 3).unwrap();
+    let count = |c: Category, source: Option<LabelSource>| {
+        set.rows()
+            .iter()
+            .filter(|r| r.category == c && source.is_none_or(|s| r.source == s))
+            .count()
+    };
+    assert_eq!(count(Category::Kick, None), 3, "8 minus 5 corrected");
+    assert_eq!(count(Category::Snare, Some(LabelSource::Correction)), 5);
+    assert_eq!(count(Category::Snare, None), 8, "5 corrections, 3 seeds");
+    assert_eq!(count(Category::Pad, None), 3);
+}
+
+#[test]
+fn recategorize_replaces_old_predictions_and_keeps_corrections() {
+    let (f, ids) = seeded_library(8);
+    let head = CategoryHead::train_from_library(&f.lib).unwrap();
+    categorize_embedded(&f.lib, &head).unwrap();
+    let (stale, corrected) = (ids[1][0], ids[2][0]);
+    f.lib.set_prediction(stale, Some("fx"), 0.9).unwrap();
+    f.lib.set_prediction(corrected, Some("fx"), 0.9).unwrap();
+    correct(&f.lib, corrected, Some(Category::Clap)).unwrap();
+
+    assert_eq!(recategorize(&f.lib, &head, || true).unwrap(), Some(40));
+    let s = f.lib.get_sample(stale).unwrap().unwrap();
+    assert_eq!(s.category.as_deref(), Some("snare"));
+    let s = f.lib.get_sample(corrected).unwrap().unwrap();
+    assert_eq!(s.category.as_deref(), Some("hi-hat"));
+    assert_eq!(effective_category(&s), Some(Category::Clap));
+}
+
+#[test]
 fn enough_corrections_request_a_retrain() {
     let (f, ids) = seeded_library(6);
     let head = CategoryHead::train_from_library(&f.lib).unwrap();
@@ -704,8 +771,14 @@ fn export_labels_writes_corrected_samples_that_parse_back_as_labels() {
     assert_eq!(hat.category, Category::HiHat);
     assert!(hat.is_loop);
 
-    // The exported CSV scores the corrections themselves as 100 percent.
+    // Scoring uses held-out predictions, not the corrections themselves: the
+    // kick relabeled as a snare still sounds like a kick, so it counts as
+    // wrong even though the app now shows "snare" for it.
+    let head = CategoryHead::train_from_library(&f.lib).unwrap();
+    categorize_embedded(&f.lib, &head).unwrap();
     let report = evaluate_library(&f.lib, &rows).unwrap();
     assert_eq!(report.missing, 0);
-    assert!(report.pass(), "{report}");
+    assert_eq!(report.category(Category::Snare).unwrap().tp, 0, "{report}");
+    assert!(!report.category_pass, "{report}");
+    assert!(report.loop_pass, "{report}");
 }

@@ -28,6 +28,8 @@ export interface SampleListProps {
   onCorrect: (sampleId: number, category: string | null) => void;
   onAnalyzeNow: (sampleId: number) => void;
   onRetrain: () => void;
+  /** A retrain is running (it takes seconds on a large library). */
+  retraining?: boolean;
   onStop: () => void;
   /** Overrides the native drag for tests. */
   onDrag?: (paths: string[]) => void;
@@ -75,6 +77,7 @@ export default function SampleList(props: SampleListProps) {
     onCorrect,
     onAnalyzeNow,
     onRetrain,
+    retraining,
     onStop,
     onDrag,
     initialRect,
@@ -261,8 +264,8 @@ export default function SampleList(props: SampleListProps) {
         <div className="col col-name">{header("name", "Name")}</div>
         <div className="col col-category">
           {header("category", "Category")}
-          <button type="button" className="mini" onClick={onRetrain} title="Retrain the category head from your corrections now">
-            Retrain now
+          <button type="button" className="mini" onClick={onRetrain} disabled={retraining} title="Retrain the category head from your corrections now">
+            {retraining ? "Retraining…" : "Retrain now"}
           </button>
         </div>
         <div className="col col-num">{header("bpm", "BPM")}</div>
