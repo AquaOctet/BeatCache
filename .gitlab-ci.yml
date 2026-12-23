@@ -5,6 +5,15 @@
 # Container Scanning customization: https://docs.gitlab.com/user/application_security/container_scanning/#customizing-analyzer-behavior
 # Note that environment variables can be set in several places
 # See https://docs.gitlab.com/ci/variables/#cicd-variable-precedence
+
+# Runner minutes cost money (owner, 2026-12-22), so nothing starts by itself:
+# no pipeline on push, merge request or merge. Checks and Linux builds run
+# locally in Docker, see scripts/linux.sh. "Run pipeline" in GitLab still works.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - when: never
+
 stages:
 - test
 sast:
@@ -80,6 +89,10 @@ frontend-build:
     - pnpm --dir apps/desktop install --frozen-lockfile
     - pnpm --dir apps/desktop build
 
+# Windows is parked (owner, 2026-12-22): macOS and Linux are the targets. Both
+# Windows jobs are manual so they cost no runner time; start one from the
+# pipeline page to check that Windows still builds.
+#
 # Windows engine tests on the GitLab.com shared Windows runner (confirmed
 # working 2026-11-05, about 30 minutes without a cache). Still allowed to
 # fail because the Chocolatey feed answers 504 now and then; a red run here
@@ -89,6 +102,7 @@ rust-test-windows:
   stage: test
   tags:
     - saas-windows-medium-amd64
+  when: manual
   allow_failure: true
   variables:
     GIT_LFS_SKIP_SMUDGE: "0"
@@ -111,6 +125,7 @@ windows-app-build:
   stage: test
   tags:
     - saas-windows-medium-amd64
+  when: manual
   allow_failure: true
   variables:
     GIT_LFS_SKIP_SMUDGE: "0"
