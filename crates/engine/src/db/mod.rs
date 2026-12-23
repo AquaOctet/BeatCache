@@ -309,6 +309,7 @@ impl Library {
              PRAGMA foreign_keys = ON;",
         )?;
         migrations::migrate(&mut conn)?;
+        queries::track_sample_ids(&conn)?;
         let mut readers = Vec::with_capacity(READERS);
         for _ in 0..READERS {
             let reader = Connection::open(path)?;
