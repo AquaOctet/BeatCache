@@ -345,6 +345,12 @@ impl Library {
         self.conn.try_lock().is_err()
     }
 
+    /// Makes every read wait until the returned guards are dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_reads(&self) -> Vec<std::sync::MutexGuard<'_, Connection>> {
+        self.readers.iter().map(|r| r.lock().unwrap()).collect()
+    }
+
     /// Runs a read-only `f` on the first idle read connection, waiting on
     /// the first one when all are busy. Every statement sees the latest
     /// committed state, so a read issued after a write returns observes it.
