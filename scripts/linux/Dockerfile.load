@@ -1,0 +1,8 @@
+# Desktop for scripts/linux.sh load: virtual display, sound server, and the
+# WebKit driver that reads the page. The app itself is installed at run time.
+FROM ubuntu:24.04
+RUN apt-get update -qq \
+ && apt-get install -y -qq --no-install-recommends \
+      xvfb openbox xdotool imagemagick procps python3-gi gir1.2-gtk-3.0 \
+      webkit2gtk-driver libwebkit2gtk-4.1-0 libgtk-3-0t64 \
+      pulseaudio pulseaudio-utils libasound2-plugins fonts-dejavu-core

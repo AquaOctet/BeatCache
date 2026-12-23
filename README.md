@@ -64,6 +64,7 @@ checked and built in local Docker (Docker Desktop or OrbStack):
 scripts/linux.sh check             # format, clippy, licences, all tests
 scripts/linux.sh build             # .deb and .AppImage into dist-linux/
 scripts/linux.sh smoke             # run the .deb and drag samples out of it
+scripts/linux.sh load ~/Samples    # index a real folder, then play, seek, drag
 ARCH=amd64 scripts/linux.sh build  # for x86-64 PCs; slower, it is emulated
 ```
 

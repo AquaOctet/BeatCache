@@ -31,6 +31,15 @@ build` writes to `dist-linux/` (leave out `ARCH` for an ARM machine).
 Ubuntu with a virtual X11 display. Ableton Live does not run on Linux, so rows that drag into a DAW
 use a native one (Bitwig, REAPER, Ardour). Note the desktop and whether the
 session is X11 or Wayland.
+
+Rehearsed in containers on 2026-12-23 (ARM, virtual display, recorded sound), so
+these rows are expected to pass but still need the real desktop:
+`scripts/linux.sh load DIR` covers F1, AE2, AE7 and dragging. By hand, the owner's
+139,634-file library showed rows 1.0 s after launch, answered searches and sorts in
+under 60 ms and library-wide similar in 0.24 s; 300 files copied into it were listed
+in 1.2 s, and deleting them showed in 1.1 s (AE1, AE4, F4, AE8). Dragging and sound
+also passed on native Wayland (sway) with the `.deb`, and on X11 with the AppImage.
+
 Open the app, add a real root (the same library used for SC1 is fine).
 
 | Row | What to do | Pass condition | Status | Date / note |
