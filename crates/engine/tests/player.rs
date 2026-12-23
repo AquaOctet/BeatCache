@@ -6,7 +6,9 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use engine::player::{NullOutput, Player, PlayerError, SourceMode, STREAM_THRESHOLD_SECS};
+use engine::player::{
+    AudioOutput, NullOutput, Player, PlayerError, RetryOutput, SourceMode, STREAM_THRESHOLD_SECS,
+};
 use fixtures::{fixtures, write_long_wav, RATE};
 
 fn null_player() -> (Player, engine::player::NullProbe) {
@@ -38,6 +40,29 @@ fn play_twice_within_50ms_leaves_exactly_one_voice() {
     assert_eq!(snap.plays[1].sample_rate, RATE);
     // Short files are decoded fully before they reach the output.
     assert_eq!(snap.plays[1].mode, SourceMode::Memory);
+}
+
+#[test]
+fn missing_device_fails_the_play_not_the_start_and_is_retried() {
+    let (output, probe) = NullOutput::new();
+    let mut device = Some(output);
+    let mut attempts = 0;
+    let player = Player::start_with(move || {
+        Ok(Box::new(RetryOutput::new(move || {
+            attempts += 1;
+            if attempts < 3 {
+                return Err(PlayerError::Output("no device".into()));
+            }
+            Ok(Box::new(device.take().expect("opened once")) as Box<dyn AudioOutput>)
+        })))
+    })
+    .expect("starts without a device");
+    let kick = fixtures().path("kick.wav");
+    assert!(matches!(player.play(&kick), Err(PlayerError::Output(_))));
+    player.stop().expect("stop without a device");
+    player.play(&kick).expect("device is back");
+    player.play(&kick).expect("and stays open");
+    assert_eq!(probe.snapshot().plays.len(), 2);
 }
 
 #[test]
