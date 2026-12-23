@@ -713,3 +713,66 @@ fn progress_tells_what_an_offline_root_holds() {
     }
     assert_eq!(progress(), ((0, 0, 2, 3), (0, 2, 0, 0), false));
 }
+
+#[test]
+fn analysis_of_a_deleted_sample_is_never_stored_for_a_later_file() {
+    let f = fixture();
+    let dir = f.roots.join("A");
+    write_file(&dir, "old.wav", b"old");
+    write_file(&dir, "new.wav", b"new");
+    // The sample is from an earlier session.
+    let first = f.lib.add_root(&dir).unwrap();
+    observe(&f.lib, first, &dir, "old.wav");
+    let old = f.lib.sample_id_by_path(first, "old.wav").unwrap().unwrap();
+    let Fixture {
+        _tmp, db_path, lib, ..
+    } = f;
+    drop(lib);
+    let lib = Library::open(&db_path).unwrap();
+
+    // Its analysis is still running when the root is removed and added again.
+    lib.remove_root(first).unwrap();
+    let again = lib.add_root(&dir).unwrap();
+    observe(&lib, again, &dir, "new.wav");
+    let new = lib.sample_id_by_path(again, "new.wav").unwrap().unwrap();
+    assert_ne!(old, new);
+    let stale = lib.commit_descriptors(old, Some(9.0), &Default::default());
+    assert!(stale.is_err());
+    assert_eq!(lib.get_sample(new).unwrap().unwrap().duration, None);
+}
+
+#[test]
+fn a_purge_leaves_a_root_alone_that_took_over_the_id() {
+    let f = fixture();
+    let dir = f.roots.join("A");
+    write_file(&dir, "a.wav", b"a");
+    let root = f.lib.add_root(&dir).unwrap();
+    observe(&f.lib, root, &dir, "a.wav");
+    f.lib.mark_root_removed(root).unwrap();
+
+    // Between two batches another process finishes the removal and adds a
+    // folder, which gets the same id.
+    let other = rusqlite::Connection::open(&f.db_path).unwrap();
+    let taken = std::cell::Cell::new(false);
+    f.lib
+        .purge_removed_roots(|| {
+            if !taken.replace(true) {
+                other
+                    .execute_batch(&format!(
+                        "DELETE FROM roots;
+                         INSERT INTO roots (id, path, path_key) VALUES ({0}, '/b', '/b');
+                         INSERT INTO samples (id, content_hash, size) VALUES (77, '1:{1}', 1);
+                         INSERT INTO paths (sample_id, root_id, rel_path, rel_path_key, mtime)
+                         VALUES (77, {0}, 'b.wav', 'b.wav', 1);",
+                        root.0,
+                        "0".repeat(64)
+                    ))
+                    .unwrap();
+            }
+            true
+        })
+        .unwrap();
+    assert!(taken.get());
+    assert_eq!(f.lib.list_samples(root, None).unwrap().len(), 1);
+    assert_eq!(f.lib.list_roots().unwrap().len(), 1);
+}

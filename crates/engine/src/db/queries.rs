@@ -82,13 +82,16 @@ pub fn removed_roots(conn: &Connection) -> Result<Vec<RootId>> {
 }
 
 /// Deletes path rows of a removed root, and the samples left without a path,
-/// for about `budget`. Returns whether anything may be left to delete.
+/// for about `budget`. Returns whether anything may be left to delete; never
+/// touches a later root that was given the same id.
 pub fn purge_removed_root(conn: &mut Connection, id: RootId, budget: Duration) -> Result<bool> {
     let started = Instant::now();
     let tx = conn.transaction()?;
     let rows: Vec<(i64, SampleId)> = {
-        let mut stmt =
-            tx.prepare("SELECT id, sample_id FROM paths WHERE root_id = ?1 LIMIT 1000")?;
+        let mut stmt = tx.prepare(
+            "SELECT id, sample_id FROM paths WHERE root_id = ?1 \
+                 AND EXISTS (SELECT 1 FROM roots WHERE id = ?1 AND state = 'removed') LIMIT 1000",
+        )?;
         let rows = stmt.query_map([id.0], |r| Ok((r.get(0)?, SampleId(r.get(1)?))))?;
         rows.collect::<std::result::Result<_, _>>()?
     };
@@ -245,9 +248,27 @@ pub fn observe(conn: &mut Connection, obs: &Observation<'_>) -> Result<ObserveOu
     Ok(outcome)
 }
 
+/// Prepares the write connection for [`insert_sample`]: a table of its own
+/// that remembers the highest sample id of this session.
+pub fn track_sample_ids(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE highest_sample AS SELECT COALESCE(MAX(id), 0) AS id FROM samples",
+    )?;
+    Ok(())
+}
+
+/// Adds a sample under an id that no sample had since the library was opened.
+/// SQLite would hand out the highest id again once its row is deleted, and
+/// an analysis still running for the old sample would be stored for this one.
 fn insert_sample(tx: &Transaction<'_>, hash: &ContentHash) -> Result<SampleId> {
     tx.execute(
-        "INSERT INTO samples (content_hash, size, analysis_state) VALUES (?1, ?2, 'listed')",
+        "UPDATE temp.highest_sample \
+         SET id = 1 + MAX(id, (SELECT COALESCE(MAX(s.id), 0) FROM samples s))",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO samples (id, content_hash, size, analysis_state) \
+         SELECT id, ?1, ?2, 'listed' FROM temp.highest_sample",
         params![hash.key(), hash.size as i64],
     )?;
     Ok(SampleId(tx.last_insert_rowid()))
