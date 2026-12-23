@@ -25,7 +25,7 @@ use std::thread;
 use crate::analyze::{AnalyzeError, MonoDecoder};
 
 pub use output::{
-    AudioOutput, NullOutput, NullProbe, NullSnapshot, PlayedVoice, RodioOutput, Voice,
+    AudioOutput, NullOutput, NullProbe, NullSnapshot, PlayedVoice, RetryOutput, RodioOutput, Voice,
 };
 pub use peaks::{bucket, compute_peaks, Peaks, PeaksCache};
 
@@ -117,9 +117,14 @@ impl Player {
         })
     }
 
-    /// Starts the audio thread with the default `rodio` output device.
+    /// Starts the audio thread with the default `rodio` output device. A
+    /// missing device is not an error here: [`play`](Self::play) reports it,
+    /// and tries again each time.
     pub fn start_default() -> Result<Player> {
-        Self::start_with(|| RodioOutput::open().map(|o| Box::new(o) as Box<dyn AudioOutput>))
+        Self::start_with(|| {
+            let open = || RodioOutput::open().map(|o| Box::new(o) as Box<dyn AudioOutput>);
+            Ok(Box::new(RetryOutput::new(open)))
+        })
     }
 
     /// Starts the audio thread, building the output on that thread so backends

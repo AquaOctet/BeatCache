@@ -3,7 +3,8 @@
 A fast desktop tool for browsing, auto-categorizing, searching, previewing, and
 dragging audio samples into a DAW. Built as a reusable Rust engine
 (`crates/engine`) with a Tauri 2 desktop app (`apps/desktop`) as its first
-client. Targets macOS and Windows.
+client. Targets macOS and Linux. Windows is parked: the code still builds there,
+but nobody is testing it.
 
 ## Layout
 
@@ -14,7 +15,8 @@ crates/engine/             pure Rust library: scanning, analysis, search, playba
 apps/desktop/              React 19 + TypeScript + Vite frontend
 apps/desktop/src-tauri/    Tauri 2 shell (depends on `engine`)
 docs/plans/                implementation plan
-.gitlab-ci.yml             test, clippy, licence check, frontend build
+.gitlab-ci.yml             test, clippy, licence check, frontend build; started by hand only
+scripts/linux.sh           Linux checks and bundles in local Docker
 ```
 
 Embedding models under `crates/engine/models/*.onnx` are stored in git LFS.
@@ -24,7 +26,7 @@ Embedding models under `crates/engine/models/*.onnx` are stored in git LFS.
 Prerequisites on both platforms:
 
 - Rust 1.88 or newer via [rustup](https://rustup.rs)
-- Node 22 (via [nvm](https://github.com/nvm-sh/nvm) on macOS, or the Windows installer)
+- Node 22 (for example via [nvm](https://github.com/nvm-sh/nvm))
 - [pnpm](https://pnpm.io) (`corepack enable` or `npm i -g pnpm`)
 - git LFS (`git lfs install`)
 - Tauri CLI and cargo-deny:
@@ -35,8 +37,15 @@ Prerequisites on both platforms:
   ```
 
 macOS additionally needs Xcode command line tools (`xcode-select --install`).
-Windows additionally needs the Visual Studio C++ build tools and the WebView2
-runtime; see the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+Linux additionally needs WebKitGTK, ALSA and a few build packages. On Debian or
+Ubuntu (other distributions: see the
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)):
+
+```sh
+sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file \
+  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+  libasound2-dev xdg-utils
+```
 
 Then:
 
@@ -45,6 +54,20 @@ git lfs pull
 pnpm --dir apps/desktop install
 pnpm --dir apps/desktop tauri dev
 ```
+
+## Linux from a Mac
+
+GitLab pipelines do not start by themselves, to save runner minutes. Linux is
+checked and built in local Docker (Docker Desktop or OrbStack):
+
+```sh
+scripts/linux.sh check             # format, clippy, licences, all tests
+scripts/linux.sh build             # .deb and .AppImage into dist-linux/
+scripts/linux.sh smoke             # run the .deb and drag samples out of it
+ARCH=amd64 scripts/linux.sh build  # for x86-64 PCs; slower, it is emulated
+```
+
+The bundles need Ubuntu 24.04, Debian 13, or something as recent.
 
 ## Verification
 
@@ -55,4 +78,5 @@ cargo deny check licenses
 pnpm --dir apps/desktop build
 ```
 
-Production bundles: `pnpm --dir apps/desktop tauri build`.
+Production bundles: `pnpm --dir apps/desktop tauri build` (`.app` and `.dmg` on
+macOS, `.deb` and `.AppImage` on Linux).

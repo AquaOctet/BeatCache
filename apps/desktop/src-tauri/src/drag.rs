@@ -10,7 +10,8 @@
 //! drag session is asynchronous and the command returns as soon as it starts.
 //! On Windows `DoDragDrop` is a modal loop on the main thread, so a watchdog
 //! thread synthesizes an Escape key if no drop or cancel arrives in time
-//! (drag-rs issue #94 describes the wedge this guards against).
+//! (drag-rs issue #94 describes the wedge this guards against). Linux uses
+//! its own GTK drag, see [`crate::drag_linux`].
 
 use std::{path::PathBuf, sync::mpsc, time::Instant};
 
@@ -66,12 +67,12 @@ pub async fn start_drag<R: Runtime>(
     let (started_tx, started_rx) = mpsc::channel::<Result<(), String>>();
     let emitter = window.clone();
     app.run_on_main_thread(move || {
-        let on_end = move |result: drag::DragResult, pos: drag::CursorPosition| {
+        let on_end = move |result: String, x: i32, y: i32| {
             let _ = end_tx.send(());
             let payload = DragResult {
-                result: format!("{result:?}"),
-                x: pos.x,
-                y: pos.y,
+                result,
+                x,
+                y,
                 elapsed_ms: started.elapsed().as_millis(),
             };
             eprintln!(
@@ -80,21 +81,22 @@ pub async fn start_drag<R: Runtime>(
             );
             let _ = emitter.emit(RESULT_EVENT, payload);
         };
-        let item = drag::DragItem::Files(files);
-        let image = drag::Image::Raw(DRAG_ICON_PNG.to_vec());
-        let options = drag::Options::default();
-        // On Linux the `drag` crate's GTK backend takes the GTK window rather
-        // than a raw window handle. Linux is not a target platform; this keeps
-        // the crate compiling on the Linux CI runners.
         #[cfg(target_os = "linux")]
         let r = window
             .gtk_window()
             .map_err(|e| e.to_string())
-            .and_then(|gtk| {
-                drag::start_drag(&gtk, item, image, on_end, options).map_err(|e| e.to_string())
-            });
+            .and_then(|w| crate::drag_linux::start(&w, &files, DRAG_ICON_PNG, on_end));
         #[cfg(not(target_os = "linux"))]
-        let r = drag::start_drag(&window, item, image, on_end, options).map_err(|e| e.to_string());
+        let r = drag::start_drag(
+            &window,
+            drag::DragItem::Files(files),
+            drag::Image::Raw(DRAG_ICON_PNG.to_vec()),
+            move |result: drag::DragResult, pos: drag::CursorPosition| {
+                on_end(format!("{result:?}"), pos.x, pos.y);
+            },
+            drag::Options::default(),
+        )
+        .map_err(|e| e.to_string());
         let _ = started_tx.send(r);
     })
     .map_err(|e| e.to_string())?;

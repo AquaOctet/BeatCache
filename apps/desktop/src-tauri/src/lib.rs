@@ -8,6 +8,8 @@
 
 mod commands;
 mod drag;
+#[cfg(target_os = "linux")]
+mod drag_linux;
 mod state;
 
 use std::path::PathBuf;

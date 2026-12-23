@@ -92,6 +92,48 @@ impl AudioOutput for RodioOutput {
     }
 }
 
+/// An output that is opened when first needed and retried while it fails, so
+/// a machine without a sound device can still browse, and starts playing
+/// once a device appears.
+pub struct RetryOutput<F> {
+    open: F,
+    output: Option<Box<dyn AudioOutput>>,
+}
+
+impl<F: FnMut() -> Result<Box<dyn AudioOutput>>> RetryOutput<F> {
+    /// Tries to open the output right away so the first preview is instant.
+    pub fn new(mut open: F) -> Self {
+        let output = match open() {
+            Ok(o) => Some(o),
+            Err(e) => {
+                eprintln!("[engine] no preview until a sound device is available: {e}");
+                None
+            }
+        };
+        Self { open, output }
+    }
+}
+
+impl<F: FnMut() -> Result<Box<dyn AudioOutput>>> AudioOutput for RetryOutput<F> {
+    fn play(&mut self, voice: Voice) -> Result<()> {
+        let output = match self.output.take() {
+            Some(o) => o,
+            None => (self.open)()?,
+        };
+        self.output.insert(output).play(voice)
+    }
+
+    fn stop(&mut self) {
+        if let Some(o) = &mut self.output {
+            o.stop();
+        }
+    }
+
+    fn is_playing(&self) -> bool {
+        self.output.as_ref().is_some_and(|o| o.is_playing())
+    }
+}
+
 /// Adapts a mono sample iterator to `rodio::Source`.
 struct RodioVoice {
     samples: SampleIter,
