@@ -370,7 +370,10 @@ impl Watcher {
     /// reported as events and do not stop the rest.
     pub fn startup(&self) -> Result<Vec<(RootId, ReconcileReport)>> {
         let mut reports = Vec::new();
-        for root in self.shared.lib.list_roots()? {
+        let mut roots = self.shared.lib.list_roots()?;
+        // Access to an offline one may hang, which must not hold up the rest.
+        roots.sort_by_key(|r| r.state == RootState::Offline);
+        for root in roots {
             if let Ok(report) = self.reconcile_now(root.id) {
                 reports.push((root.id, report));
             }
@@ -1109,6 +1112,25 @@ mod tests {
         watcher.rescan_all().unwrap();
         next_reconciled(&events);
         assert_eq!(lock(&log).len(), 5, "also when the worker rescans");
+        watcher.stop();
+    }
+
+    #[test]
+    fn startup_leaves_offline_roots_for_last() {
+        let f = Fixture::new();
+        let (share, share_dir) = f.root("Share");
+        let (_, disk_dir) = f.root("Disk");
+        f.lib.set_root_state(share, RootState::Offline).unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&order);
+        let (watcher, _events) = f.start(move |path| {
+            lock(&seen).push(path.to_path_buf());
+            Ok(Box::new(()))
+        });
+        assert_eq!(watcher.startup().unwrap().len(), 2);
+        let order = lock(&order).clone();
+        let names: Vec<_> = order.iter().map(|p| p.file_name()).collect();
+        assert_eq!(names, [disk_dir.file_name(), share_dir.file_name()]);
         watcher.stop();
     }
 
