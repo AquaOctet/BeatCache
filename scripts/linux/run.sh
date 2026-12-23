@@ -3,6 +3,14 @@
 set -euo pipefail
 
 mkdir -p /work/src
+# Every checkout on this machine shares the /work volume. Take turns, or one
+# run's rsync swaps the sources under another's build. The lock is held until
+# this script and everything it started have ended.
+exec 9>/work/.lock
+if ! flock -n 9; then
+  echo "waiting: another Linux check or build is using the work volume"
+  flock 9
+fi
 # By content, and without copying modification times: cargo rebuilds a file only
 # when it is newer than the last build, and an edit made while that build was
 # running is not.
