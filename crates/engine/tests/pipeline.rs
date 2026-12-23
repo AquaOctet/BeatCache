@@ -19,7 +19,7 @@ use engine::analyze::category::correct;
 use engine::analyze::embedding::default_model_path;
 use engine::analyze::pipeline::{Pipeline, PipelineConfig};
 use engine::analyze::taxonomy::Category;
-use engine::db::{AnalysisState, Library, RootId, Sample, SampleId, VECTOR_DIM};
+use engine::db::{AnalysisState, Library, RootId, RootState, Sample, SampleId, VECTOR_DIM};
 use engine::progress::Progress;
 use engine::scan::{reconcile_root, ScanEvent, Watcher};
 use engine::search::Scope;
@@ -896,6 +896,219 @@ fn the_release_profile_unwinds() {
         .find(|(k, _)| k.trim() == "panic")
         .map(|(_, v)| v.trim().trim_matches('"'));
     assert_eq!(setting, Some("unwind"));
+}
+
+// ---------------------------------------------------------------------------
+// Drives that come and go (AE9)
+// ---------------------------------------------------------------------------
+
+/// The scanner wired to a pipeline, as the app runs them. `unplug` and
+/// `replug` move the root folder away and back.
+struct Drive {
+    fx: Fixture,
+    watcher: Watcher,
+    pipeline: Pipeline,
+    events: Receiver<ScanEvent>,
+}
+
+impl Drive {
+    fn new(fx: Fixture) -> Self {
+        let (watcher, scan_rx) = Watcher::start(Arc::clone(&fx.lib)).unwrap();
+        let (pipeline, _) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+        let events = pipeline.attach_scanner(scan_rx);
+        Self {
+            fx,
+            watcher,
+            pipeline,
+            events,
+        }
+    }
+
+    fn away(&self) -> PathBuf {
+        self.fx.root_dir.with_extension("unplugged")
+    }
+
+    fn unplug(&self) {
+        fs::rename(&self.fx.root_dir, self.away()).unwrap();
+    }
+
+    fn replug(&self) {
+        fs::rename(self.away(), &self.fx.root_dir).unwrap();
+    }
+
+    /// Rescans and returns once the pipeline has seen the result.
+    fn rescan(&self) {
+        self.watcher.reconcile_now(self.fx.root).unwrap();
+        self.await_reconciled();
+    }
+
+    fn await_reconciled(&self) {
+        while !matches!(
+            self.events.recv_timeout(Duration::from_secs(10)).unwrap(),
+            ScanEvent::RootReconciled { .. }
+        ) {}
+    }
+
+    fn await_idle(&self) {
+        assert!(
+            wait_for(Duration::from_secs(60), || self.pipeline.is_idle()),
+            "still busy: {:?}",
+            state_counts(&self.fx.lib)
+        );
+    }
+
+    fn await_categorized(&self, n: usize) {
+        assert!(
+            wait_for(Duration::from_secs(60), || {
+                count(&self.fx.lib, AnalysisState::Categorized) == n
+            }),
+            "{:?}",
+            state_counts(&self.fx.lib)
+        );
+    }
+
+    fn waiting(&self) -> u64 {
+        let progress = self.fx.lib.analysis_progress().unwrap();
+        progress.iter().map(|r| r.waiting).sum()
+    }
+
+    fn stop(self) {
+        self.watcher.stop();
+        self.pipeline.stop();
+    }
+}
+
+#[test]
+fn samples_of_an_offline_root_wait_until_it_returns() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 20);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let drive = Drive::new(fx);
+    drive.unplug();
+
+    // App start without the drive.
+    drive.watcher.startup().unwrap();
+    drive.await_reconciled();
+    assert_eq!(drive.pipeline.enqueue_pending().unwrap(), 0);
+    drive.await_idle();
+    assert_eq!(count(&drive.fx.lib, AnalysisState::Listed), 20);
+    assert_eq!(drive.waiting(), 0, "progress would never finish");
+
+    drive.replug();
+    drive.rescan();
+    drive.await_categorized(20);
+    drive.stop();
+}
+
+#[test]
+fn unplugging_a_drive_while_it_is_analyzed_fails_nothing() {
+    const N: usize = 120;
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, N);
+    let drive = Drive::new(fx);
+    drive.rescan();
+    assert!(wait_for(Duration::from_secs(60), || {
+        count(&drive.fx.lib, AnalysisState::Listed) < N - 5
+    }));
+    drive.unplug();
+
+    // Nobody told the scanner; the pipeline runs into it by itself.
+    drive.await_idle();
+    let counts = state_counts(&drive.fx.lib);
+    assert_eq!(counts.get(&AnalysisState::Failed), None, "{counts:?}");
+    assert!(counts.contains_key(&AnalysisState::Listed), "{counts:?}");
+    assert_eq!(drive.waiting(), 0, "progress would never finish");
+    let root = drive.fx.lib.get_root(drive.fx.root).unwrap().unwrap();
+    assert_eq!(root.state, RootState::Offline);
+
+    drive.replug();
+    drive.rescan();
+    drive.await_categorized(N);
+    drive.stop();
+}
+
+/// v0.1.0 marked every waiting sample of an unplugged drive as failed.
+#[test]
+fn read_failures_of_an_earlier_version_are_retried_when_the_root_is_available() {
+    let fx = fixture();
+    let rels = write_seeded_clips(&fx.root_dir, 12);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let reason = |i: usize, rel: &str| match i % 3 {
+        0 => "decode error: io: Device not configured (os error 6)".to_string(),
+        _ => format!(
+            "cannot read {}: No such file or directory (os error 2)",
+            fx.root_dir.join(rel).display()
+        ),
+    };
+    for (i, rel) in rels.iter().enumerate() {
+        let id = sample_at(&fx.lib, fx.root, rel);
+        let state = AnalysisState::Failed;
+        fx.lib
+            .set_analysis_state(id, state, Some(&reason(i, rel)))
+            .unwrap();
+    }
+    // A file that cannot be decoded stays failed.
+    let broken = sample_at(&fx.lib, fx.root, &rels[0]);
+    let decode = "decode error: io: end of stream";
+    fx.lib
+        .set_analysis_state(broken, AnalysisState::Failed, Some(decode))
+        .unwrap();
+
+    let drive = Drive::new(fx);
+    drive.unplug();
+    drive.rescan();
+    drive.await_idle();
+    assert_eq!(count(&drive.fx.lib, AnalysisState::Failed), 12);
+
+    drive.replug();
+    drive.rescan();
+    drive.await_categorized(11);
+    let s = drive.fx.lib.get_sample(broken).unwrap().unwrap();
+    assert_eq!(s.failure_reason.as_deref(), Some(decode));
+    drive.stop();
+}
+
+#[test]
+fn a_file_that_cannot_be_read_in_an_available_root_fails_until_it_is_back() {
+    let fx = fixture();
+    let rels = write_seeded_clips(&fx.root_dir, 12);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let id = sample_at(&fx.lib, fx.root, &rels[3]);
+    let (file, aside) = (fx.root_dir.join(&rels[3]), fx.root_dir.join("aside.tmp"));
+    fs::rename(&file, &aside).unwrap();
+
+    let drive = Drive::new(fx);
+    drive.pipeline.enqueue_pending().unwrap();
+    drive.await_categorized(11);
+    drive.await_idle();
+    let s = drive.fx.lib.get_sample(id).unwrap().unwrap();
+    assert_eq!(s.analysis_state, AnalysisState::Failed);
+    assert!(s.failure_reason.unwrap().starts_with("cannot read"));
+
+    // Gone as far as the scanner is concerned, then back.
+    drive.rescan();
+    assert_eq!(count(&drive.fx.lib, AnalysisState::Missing), 1);
+    fs::rename(&aside, &file).unwrap();
+    drive.rescan();
+    drive.await_categorized(12);
+    drive.stop();
+}
+
+#[test]
+fn a_copy_in_an_available_root_is_analyzed_while_the_other_root_is_offline() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 8);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let second = fx.root_dir.with_file_name("Copies");
+    write_seeded_clips(&second, 8);
+    let second = fx.lib.add_root(&second).unwrap();
+    assert_eq!(reconcile_root(&fx.lib, second).unwrap().duplicated, 8);
+
+    let drive = Drive::new(fx);
+    drive.unplug();
+    drive.watcher.startup().unwrap();
+    drive.await_categorized(8);
+    drive.stop();
 }
 
 // ---------------------------------------------------------------------------

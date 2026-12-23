@@ -1237,9 +1237,16 @@ pub fn commit_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Res
 
 /// Per-root analysis counts over present paths (R22): waiting covers
 /// `Listed`, `Described`, and `Embedded`; done is `Categorized`; failed is
-/// `Failed`. Roots without present paths are still listed with zeros.
+/// `Failed`. Roots without present paths are still listed with zeros. Nothing
+/// can be analyzed in an offline root, so nothing is waiting there.
 pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
-    let mut by_root: std::collections::BTreeMap<i64, RootProgress> = list_roots(conn)?
+    let roots = list_roots(conn)?;
+    let offline: Vec<i64> = roots
+        .iter()
+        .filter(|r| r.state == RootState::Offline)
+        .map(|r| r.id.0)
+        .collect();
+    let mut by_root: std::collections::BTreeMap<i64, RootProgress> = roots
         .into_iter()
         .map(|r| {
             (
@@ -1276,7 +1283,9 @@ pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
         });
         match AnalysisState::parse(&state) {
             AnalysisState::Listed | AnalysisState::Described | AnalysisState::Embedded => {
-                entry.waiting += n
+                if !offline.contains(&root) {
+                    entry.waiting += n
+                }
             }
             AnalysisState::Categorized => entry.done += n,
             AnalysisState::Failed => entry.failed += n,
@@ -1301,4 +1310,46 @@ pub fn discard_vectors(conn: &mut Connection, ids: &[SampleId]) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Every sample the pipeline still has work for, by id: `Embedded` ones, and
+/// `Listed` or `Described` ones with a present path outside the offline roots
+/// (those stages read the file).
+pub fn pending_samples(conn: &Connection) -> Result<Vec<(SampleId, AnalysisState)>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.analysis_state FROM samples s \
+         WHERE s.analysis_state = 'embedded' \
+            OR (s.analysis_state IN ('listed', 'described') AND EXISTS \
+                (SELECT 1 FROM paths p JOIN roots r ON r.id = p.root_id \
+                 WHERE p.sample_id = s.id AND p.present = 1 AND r.state != 'offline')) \
+         ORDER BY s.id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            SampleId(r.get(0)?),
+            AnalysisState::parse(&r.get::<_, String>(1)?),
+        ))
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Re-lists samples (one, or all) with a present path in `root` that failed
+/// because their file could not be read, as opposed to decoded. Only an
+/// operating system error carries "(os error N)"; the prefixes are those of
+/// `AnalyzeError::Io` and of an I/O error in the middle of decoding.
+pub fn retry_read_failures(
+    conn: &Connection,
+    root: RootId,
+    sample: Option<SampleId>,
+) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE samples SET analysis_state = 'listed', failure_reason = NULL, \
+         updated_at = unixepoch() \
+         WHERE analysis_state = 'failed' AND (?2 IS NULL OR id = ?2) \
+           AND (failure_reason LIKE 'cannot read %(os error %' \
+                OR failure_reason LIKE 'decode error: io: %(os error %') \
+           AND EXISTS (SELECT 1 FROM paths p \
+                       WHERE p.sample_id = samples.id AND p.root_id = ?1 AND p.present = 1)",
+        params![root.0, sample.map(|s| s.0)],
+    )?)
 }

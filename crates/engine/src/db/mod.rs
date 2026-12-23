@@ -666,9 +666,21 @@ impl Library {
     }
 }
 
-// ---- repairs the pipeline makes to its own results ---------------------------
+// ---- what the pipeline retries and repairs ----------------------------------
 
 impl Library {
+    /// Every sample with analysis left to do that can be done now: files
+    /// only in offline roots are left out. By id, with the current state.
+    pub fn pending_samples(&self) -> Result<Vec<(SampleId, AnalysisState)>> {
+        self.read(|c| queries::pending_samples(c))
+    }
+
+    /// Lists samples of `root` again that failed because their file could
+    /// not be read: all of them, or just `sample`. Returns how many.
+    pub fn retry_read_failures(&self, root: RootId, sample: Option<SampleId>) -> Result<usize> {
+        self.with(|c| queries::retry_read_failures(c, root, sample))
+    }
+
     /// Drops unusable vectors and sends their samples back to the embedding
     /// stage.
     pub fn discard_vectors(&self, ids: &[SampleId]) -> Result<()> {

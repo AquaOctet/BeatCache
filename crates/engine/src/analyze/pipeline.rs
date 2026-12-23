@@ -15,6 +15,10 @@
 //! - Failures land in `Failed` with a reason; the store re-lists a failed
 //!   sample only when its size or mtime changes, and the scanner then
 //!   reports it again through [`Pipeline::notify`].
+//! - An unreachable root is not a failure: its samples keep their state and
+//!   leave the queue, the root goes offline, and they are queued again when
+//!   the scanner finds the root back. Samples that failed because their file
+//!   could not be read are retried at that point too.
 //! - [`Pipeline::prioritize`] pushes one sample to the front of every lane
 //!   it still has to pass through ("analyze now", AE10).
 //! - Progress is emitted per root at most once per
@@ -25,7 +29,7 @@
 //! `CategoryHead`) are unchanged; this module only orchestrates them.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
@@ -40,7 +44,7 @@ use super::queue::{Queue, Stage, Work};
 use super::taxonomy::Category;
 use super::train::TrainConfig;
 use super::AnalyzeError;
-use crate::db::{self, AnalysisState, Library, ObserveOutcome, SampleId};
+use crate::db::{self, AnalysisState, Library, ObserveOutcome, RootState, SampleId};
 use crate::progress::{Progress, DEFAULT_PROGRESS_INTERVAL};
 use crate::scan::ScanEvent;
 
@@ -145,7 +149,8 @@ impl std::fmt::Debug for PipelineHandle {
 
 impl PipelineHandle {
     /// Queues every sample that is not in a terminal state, each at the
-    /// stage after the one it last committed. Returns how many were newly
+    /// stage after the one it last committed, except those whose file is
+    /// needed but only in offline roots. Returns how many were newly
     /// queued (samples already queued or in flight are skipped).
     pub fn enqueue_pending(&self) -> db::Result<usize> {
         enqueue_pending(&self.0)
@@ -202,10 +207,12 @@ impl PipelineHandle {
     }
 
     /// Handles one scanner event: every observed sample is offered to the
-    /// queue, and a finished reconcile requeues anything pending.
+    /// queue, and a finished reconcile requeues anything pending. Both retry
+    /// read failures first: the file was just seen.
     fn on_scan_event(&self, event: &ScanEvent) {
+        let sh = &self.0;
         match event {
-            ScanEvent::Observed { outcome, .. } => {
+            ScanEvent::Observed { root, outcome, .. } => {
                 let id = match *outcome {
                     ObserveOutcome::Added { sample }
                     | ObserveOutcome::Unchanged { sample }
@@ -213,10 +220,16 @@ impl PipelineHandle {
                     | ObserveOutcome::Duplicate { sample } => sample,
                     ObserveOutcome::ContentChanged { new_sample, .. } => new_sample,
                 };
+                let _ = sh.lib.retry_read_failures(*root, Some(id));
                 let _ = self.notify(id);
             }
-            ScanEvent::RootReconciled { .. } => {
+            ScanEvent::RootReconciled { root, report } => {
+                if report.state == RootState::Available {
+                    let _ = sh.lib.retry_read_failures(*root, None);
+                }
                 let _ = self.enqueue_pending();
+                // Samples of offline roots do not count as waiting.
+                sh.dirty.store(true, Ordering::Release);
             }
             ScanEvent::RootState { .. } | ScanEvent::Missing { .. } | ScanEvent::Error { .. } => {}
         }
@@ -459,14 +472,18 @@ fn embed_loop(sh: &Shared, mut model: impl EmbedModel) {
         for id in batch {
             let mut clip = None;
             let next = contained(sh, id, Stage::Embedding, || {
-                let Some(path) = present_path(sh, id) else {
-                    return route_by_state(sh, id);
+                let (root, path) = match locate(sh, id) {
+                    Location::File { root, path } => (root, path),
+                    Location::Offline => return None,
+                    Location::Gone => return route_by_state(sh, id),
                 };
                 match decode_mono(&path, Some(WINDOW_SECS)) {
-                    Ok(c) => clip = Some(c),
-                    Err(e) => fail(sh, id, &e.to_string()),
+                    Ok(c) => {
+                        clip = Some(c);
+                        None
+                    }
+                    Err(e) => fail_unless_offline(sh, id, &root, &e),
                 }
-                None
             });
             match clip {
                 Some(clip) => {
@@ -621,16 +638,82 @@ fn fail(sh: &Shared, id: SampleId, reason: &str) {
     }
 }
 
-/// The sample's first present path on disk, if any.
-fn present_path(sh: &Shared, id: SampleId) -> Option<PathBuf> {
-    let paths = sh.lib.paths_for_sample(id).ok()?;
-    let entry = paths.into_iter().find(|p| p.present)?;
-    sh.lib.full_path(entry.root_id, &entry.rel_path).ok()
+/// Fails a sample whose file, under the folder `root`, could not be
+/// analyzed. When that folder is no longer there the drive went away
+/// mid-read and the file is not to blame, so the sample runs the stage again:
+/// that finds another copy or sets it aside.
+fn fail_unless_offline(
+    sh: &Shared,
+    id: SampleId,
+    root: &Path,
+    error: &AnalyzeError,
+) -> Option<Stage> {
+    if root.is_dir() {
+        fail(sh, id, &error.to_string());
+        None
+    } else {
+        route_by_state(sh, id)
+    }
+}
+
+/// Where a sample's audio can be read.
+enum Location {
+    /// A file and the folder of the root it is in. The file may turn out to
+    /// be missing or unreadable.
+    File { root: PathBuf, path: PathBuf },
+    /// Every root that holds a copy is unreachable.
+    Offline,
+    /// No path is present.
+    Gone,
+}
+
+/// Finds a copy of the sample in a reachable root, preferring one that is on
+/// disk. Roots found unreachable are marked offline when no copy is left, so
+/// their samples stop counting as waiting; the next reconcile that reaches
+/// such a root makes it available and queues them again.
+fn locate(sh: &Shared, id: SampleId) -> Location {
+    let paths = sh.lib.paths_for_sample(id).unwrap_or_default();
+    let mut found = None;
+    let mut unreachable = Vec::new();
+    for p in paths.into_iter().filter(|p| p.present) {
+        let Ok(Some(root)) = sh.lib.get_root(p.root_id) else {
+            continue;
+        };
+        if !root.path.is_dir() {
+            unreachable.push(root);
+            continue;
+        }
+        let path = root.path.join(&p.rel_path);
+        let on_disk = path.is_file();
+        if on_disk || found.is_none() {
+            found = Some(Location::File {
+                root: root.path,
+                path,
+            });
+        }
+        if on_disk {
+            break;
+        }
+    }
+    if let Some(file) = found {
+        return file;
+    }
+    if unreachable.is_empty() {
+        return Location::Gone;
+    }
+    for root in unreachable {
+        if root.state != RootState::Offline {
+            let _ = sh.lib.set_root_state(root.id, RootState::Offline);
+        }
+    }
+    Location::Offline
 }
 
 fn describe(sh: &Shared, id: SampleId) -> Option<Stage> {
-    let Some(path) = present_path(sh, id) else {
-        return route_by_state(sh, id);
+    let (root, path) = match locate(sh, id) {
+        Location::File { root, path } => (root, path),
+        Location::Offline => return None,
+        Location::Gone => return route_by_state(sh, id),
     };
     match analyze_descriptors(&path) {
         Ok(d) => match sh
@@ -644,10 +727,7 @@ fn describe(sh: &Shared, id: SampleId) -> Option<Stage> {
                 None
             }
         },
-        Err(e) => {
-            fail(sh, id, &e.to_string());
-            None
-        }
+        Err(e) => fail_unless_offline(sh, id, &root, &e),
     }
 }
 
@@ -788,15 +868,9 @@ fn train_and_apply(sh: &Shared, set: &TrainingSet) -> Result<()> {
 
 fn enqueue_pending(sh: &Shared) -> db::Result<usize> {
     let mut n = 0;
-    for s in sh.lib.samples_in_states(&[
-        AnalysisState::Listed,
-        AnalysisState::Described,
-        AnalysisState::Embedded,
-    ])? {
-        if let Some(stage) = stage_for(s.analysis_state) {
-            if sh.queue.push(stage, s.id) {
-                n += 1;
-            }
+    for (id, state) in sh.lib.pending_samples()? {
+        if stage_for(state).is_some_and(|stage| sh.queue.push(stage, id)) {
+            n += 1;
         }
     }
     Ok(n)
