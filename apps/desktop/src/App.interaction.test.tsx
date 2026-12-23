@@ -490,6 +490,21 @@ describe("selecting everything", () => {
     expect(selectedNames()).toEqual([name(2)]);
     expect(screen.queryByText(/ selected|selecting…/)).toBeNull();
   });
+
+  it("refuses to drag more files than the system can take at once", async () => {
+    await selectAll(139_000);
+    expect(await screen.findByText(/139,000 selected/)).toBeInTheDocument();
+    dragOut(await row(name(5)));
+    expect(await screen.findByText(/139,000 files are selected.*at most 2,000/)).toBeInTheDocument();
+    expect(callsOf("start_drag")).toEqual([]);
+  });
+
+  it("drags exactly the limit", async () => {
+    await selectAll(2000);
+    await screen.findByText(/2,000 selected/);
+    dragOut(await row(name(5)));
+    await waitFor(() => expect(callsOf("start_drag").map((c) => c.paths.length)).toEqual([2000]));
+  });
 });
 
 describe("scan failures (DESKTOP-10)", () => {

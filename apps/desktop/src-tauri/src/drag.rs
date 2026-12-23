@@ -37,10 +37,15 @@ struct DragResult {
     elapsed_ms: u128,
 }
 
+/// Most files one drag may carry. macOS prepares every file on the main
+/// thread, about 0.15 ms each, and the window stands still meanwhile. Same as
+/// MAX_DRAG_FILES in the frontend's api.ts.
+const MAX_FILES: usize = 2000;
+
 /// What [`start_drag`] tells the frontend.
 #[derive(Serialize, Debug)]
 pub struct DragStarted {
-    /// Files being dragged.
+    /// Files being dragged; 0 when the button was released before the start.
     count: usize,
     /// Requested files that are not on disk and were left out.
     skipped: Vec<String>,
@@ -48,8 +53,14 @@ pub struct DragStarted {
 
 /// Splits `paths` into the files that can be dragged and the ones that are
 /// gone (deleted since they were listed, or on an unplugged drive). An error
-/// when nothing is left to drag.
+/// when nothing is left to drag, or for more than [`MAX_FILES`].
 fn split_existing(paths: Vec<String>) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+    if paths.len() > MAX_FILES {
+        return Err(format!(
+            "{} files are selected, and at most {MAX_FILES} can be dragged at once",
+            paths.len()
+        ));
+    }
     let (found, skipped): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| {
         let p = Path::new(p);
         p.is_absolute() && p.is_file()
@@ -62,6 +73,26 @@ fn split_existing(paths: Vec<String>) -> Result<(Vec<PathBuf>, Vec<String>), Str
         });
     }
     Ok((found.into_iter().map(PathBuf::from).collect(), skipped))
+}
+
+/// Whether the primary mouse button is down now. The user may have let go
+/// while the files were checked, and a drag started then would hang on the
+/// pointer until the next click. Must run on the main thread.
+#[cfg(target_os = "macos")]
+fn button_held<R: Runtime>(_: &Window<R>) -> bool {
+    objc2_app_kit::NSEvent::pressedMouseButtons() & 1 != 0
+}
+
+#[cfg(target_os = "linux")]
+fn button_held<R: Runtime>(window: &Window<R>) -> bool {
+    window
+        .gtk_window()
+        .map_or(true, |w| crate::drag_linux::button_held(&w))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn button_held<R: Runtime>(_: &Window<R>) -> bool {
+    true
 }
 
 /// Starts a native file drag for `paths` (one or many), without the files
@@ -88,9 +119,13 @@ pub async fn start_drag<R: Runtime>(
     #[cfg(not(windows))]
     drop(end_rx);
 
-    let (started_tx, started_rx) = mpsc::channel::<Result<(), String>>();
+    let (started_tx, started_rx) = mpsc::channel::<Result<bool, String>>();
     let emitter = window.clone();
     app.run_on_main_thread(move || {
+        if !button_held(&window) {
+            let _ = started_tx.send(Ok(false));
+            return;
+        }
         let on_end = move |result: String, x: i32, y: i32| {
             let _ = end_tx.send(());
             let payload = DragResult {
@@ -121,13 +156,20 @@ pub async fn start_drag<R: Runtime>(
             drag::Options::default(),
         )
         .map_err(|e| e.to_string());
-        let _ = started_tx.send(r);
+        let _ = started_tx.send(r.map(|()| true));
     })
     .map_err(|e| e.to_string())?;
 
-    started_rx
+    let dragging = started_rx
         .recv()
         .map_err(|_| "main thread dropped the drag request".to_string())??;
+    if !dragging {
+        eprintln!("[drag] button released before the drag could start");
+        return Ok(DragStarted {
+            count: 0,
+            skipped: Vec::new(),
+        });
+    }
     Ok(DragStarted { count, skipped })
 }
 
@@ -213,5 +255,13 @@ mod tests {
             .unwrap_err()
             .contains(&gone));
         assert!(split_existing(Vec::new()).is_err());
+
+        let too_many = split_existing(vec![path("a kick.wav"); MAX_FILES + 1]).unwrap_err();
+        assert!(
+            too_many.contains("2001") && too_many.contains("2000"),
+            "{too_many}"
+        );
+        let (files, _) = split_existing(vec![path("a kick.wav"); MAX_FILES]).unwrap();
+        assert_eq!(files.len(), MAX_FILES);
     }
 }

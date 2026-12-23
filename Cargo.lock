@@ -904,6 +904,7 @@ dependencies = [
  "drag",
  "engine",
  "gtk",
+ "objc2-app-kit",
  "serde",
  "serde_json",
  "stratum-dsp",

@@ -87,6 +87,16 @@ fn pixbuf(png: &[u8]) -> Option<gdk_pixbuf::Pixbuf> {
     loader.pixbuf()
 }
 
+/// Whether the primary button is down, as far as the display can tell.
+pub fn button_held(window: &gtk::ApplicationWindow) -> bool {
+    let device = window.display().default_seat().and_then(|s| s.pointer());
+    let (Some(device), Some(surface)) = (device, window.window()) else {
+        return true;
+    };
+    let (_, _, _, state) = surface.device_position(&device);
+    state.contains(gdk::ModifierType::BUTTON1_MASK)
+}
+
 fn pointer(window: &gtk::ApplicationWindow) -> Option<(i32, i32)> {
     let (_, x, y) = window.display().default_seat()?.pointer()?.position();
     Some((x, y))

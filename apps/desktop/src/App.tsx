@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   emptyFilter,
+  MAX_DRAG_FILES,
   rowKey,
   type Category,
   type FilterState,
@@ -477,6 +478,11 @@ export default function App() {
     try {
       const paths = await dragged;
       if (paths === null) return;
+      if (paths.length > MAX_DRAG_FILES) {
+        const n = (count: number) => count.toLocaleString("en-US");
+        setLastError(`Nothing was dragged: ${n(paths.length)} files are selected, and at most ${n(MAX_DRAG_FILES)} can be dragged at once.`);
+        return;
+      }
       const { skipped } = await api.startDrag(paths);
       if (skipped.length > 0) setLastError(skippedMessage(skipped));
     } catch (e) {

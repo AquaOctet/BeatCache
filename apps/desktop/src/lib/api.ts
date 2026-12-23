@@ -56,8 +56,11 @@ export interface ListingPos {
   row: SampleRow;
 }
 
+/** Same as MAX_FILES in drag.rs, which enforces it. */
+export const MAX_DRAG_FILES = 2000;
+
 export interface DragStarted {
-  /** Files being dragged. */
+  /** Files being dragged; 0 when the button was released before the start. */
   count: number;
   /** Requested files that are not on disk and were left out. */
   skipped: string[];
