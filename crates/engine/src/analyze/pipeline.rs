@@ -281,6 +281,7 @@ impl Pipeline {
         cfg: PipelineConfig,
         model: impl EmbedModel,
     ) -> Result<(Self, Receiver<Progress>)> {
+        CategoryHead::withdraw_one_sided(&lib)?;
         let head = CategoryHead::load(&lib)?.map(Arc::new);
         let (trainer_wake, trainer_rx) = mpsc::channel();
         let (backfill, backfill_rx) = mpsc::channel();

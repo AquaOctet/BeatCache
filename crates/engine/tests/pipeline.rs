@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::analyze::analyze_descriptors;
-use engine::analyze::category::correct;
+use engine::analyze::category::{correct, recategorize, CategoryHead};
 use engine::analyze::embedding::default_model_path;
 use engine::analyze::pipeline::{Pipeline, PipelineConfig};
 use engine::analyze::taxonomy::Category;
@@ -530,6 +530,111 @@ fn retraining_on_one_category_is_refused_with_a_message_and_keeps_the_label() {
 }
 
 /// What v0.1.0 left behind after one unusable vector reached training.
+/// The head is healthy and the library does not grow, so nothing is trained.
+#[test]
+fn nan_vectors_of_an_earlier_version_are_repaired_without_a_retrain() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 40);
+    write_float_wav_with(&fx.root_dir.join("Misc/a.wav"), 0.0);
+    write_float_wav_with(&fx.root_dir.join("Misc/b.wav"), 0.1);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(wait_for(Duration::from_secs(60), || {
+        pipeline.is_idle() && head_is_current(&fx.lib, 42)
+    }));
+    pipeline.stop();
+    let [sound, damaged] = ["Misc/a.wav", "Misc/b.wav"].map(|r| sample_at(&fx.lib, fx.root, r));
+    let good = sample_at(&fx.lib, fx.root, "Kicks/kick_000.wav");
+    let gone = sample_at(&fx.lib, fx.root, "Kicks/kick_004.wav");
+    for id in [sound, damaged, gone] {
+        fx.lib.store_vector(id, &[f32::NAN; VECTOR_DIM]).unwrap();
+    }
+    fx.lib
+        .mark_path_missing(fx.root, "Kicks/kick_004.wav")
+        .unwrap();
+    write_float_wav_with(&fx.root_dir.join("Misc/b.wav"), 1e20);
+    // Back to the schema of v0.1.0.
+    rusqlite::Connection::open(fx.lib.path())
+        .unwrap()
+        .execute("UPDATE schema_version SET version = 5", [])
+        .unwrap();
+    let version = fx.lib.load_head().unwrap().unwrap().version;
+
+    let lib = fx.reopen();
+    let found = lib.similar(good, &Scope::Library, 50).unwrap().unwrap();
+    assert_eq!(found.neighbors.len(), 38, "every other sound sample");
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(
+        wait_for(Duration::from_secs(60), || {
+            count(&lib, AnalysisState::Categorized) == 40 && count(&lib, AnalysisState::Failed) == 1
+        }),
+        "{:?}",
+        state_counts(&lib)
+    );
+    pipeline.stop();
+    let s = lib.get_sample(damaged).unwrap().unwrap();
+    assert!(s.failure_reason.unwrap().contains("invalid audio samples"));
+    let v = lib.get_vector(sound).unwrap().unwrap();
+    assert!(v.iter().all(|x| x.is_finite()));
+    assert_eq!(lib.load_head().unwrap().unwrap().version, version);
+
+    // The missing one is embedded again if its file returns.
+    reconcile_root(&lib, fx.root).unwrap();
+    let s = lib.get_sample(gone).unwrap().unwrap();
+    assert_eq!(s.analysis_state, AnalysisState::Described);
+}
+
+/// v0.1.0 trained a head on one category alone, which then named everything.
+#[test]
+fn a_one_category_head_of_an_earlier_version_is_withdrawn_on_start() {
+    let fx = fixture();
+    let rels = write_seeded_clips(&fx.root_dir, 40);
+    anonymize_all_but(&fx.root_dir, &rels, "Kicks/");
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(wait_for(Duration::from_secs(60), || {
+        count(&fx.lib, AnalysisState::Categorized) == 40
+    }));
+    pipeline.stop();
+    let labeled = all_samples(&fx.lib)[0].id;
+    correct(&fx.lib, labeled, Some(Category::Kick)).unwrap();
+    let head = CategoryHead::train_from_library(&fx.lib).unwrap();
+    head.save(&fx.lib).unwrap();
+    recategorize(&fx.lib, &head, || true).unwrap();
+    fx.lib.mark_head_applied(40).unwrap();
+    let kicks = |lib: &Library| {
+        let samples = all_samples(lib);
+        let named = samples.iter().filter(|s| s.category.is_some()).count();
+        (samples.len(), named)
+    };
+    assert_eq!(kicks(&fx.lib), (40, 40), "as v0.1.0 left it");
+
+    let lib = fx.reopen();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    assert!(
+        wait_for(Duration::from_secs(60), || {
+            count(&lib, AnalysisState::Categorized) == 40 && kicks(&lib) == (40, 0)
+        }),
+        "{:?} {:?}",
+        kicks(&lib),
+        state_counts(&lib)
+    );
+    assert!(lib.load_head().unwrap().is_none());
+    let s = lib.get_sample(labeled).unwrap().unwrap();
+    assert_eq!(s.corrected_category.as_deref(), Some("kick"));
+
+    // A label of a second kind is all it takes.
+    let other = all_samples(&lib).last().unwrap().id;
+    correct(&lib, other, Some(Category::Bass)).unwrap();
+    pipeline.retrain().unwrap();
+    assert!(CategoryHead::load(&lib).unwrap().is_some());
+    pipeline.stop();
+}
+
 #[test]
 fn a_library_poisoned_by_a_nan_vector_recovers_on_start() {
     let fx = fixture();

@@ -670,3 +670,46 @@ fn removing_a_large_root_lets_other_writes_through() {
     assert_eq!(f.lib.sample_count().unwrap(), 1);
     assert!(longest < Duration::from_secs(1), "{longest:?}");
 }
+
+#[test]
+fn progress_tells_what_an_offline_root_holds() {
+    let f = fixture();
+    let mut roots = Vec::new();
+    for (name, files) in [
+        ("Drive", &["a", "b", "c", "both"][..]),
+        ("Disk", &["both", "d"]),
+    ] {
+        let dir = f.roots.join(name);
+        let root = f.lib.add_root(&dir).unwrap();
+        for file in files {
+            let rel = format!("{file}.wav");
+            write_file(&dir, &rel, file.as_bytes());
+            observe(&f.lib, root, &dir, &rel);
+        }
+        roots.push(root);
+    }
+    let analyzed = f.lib.sample_id_by_path(roots[0], "a.wav").unwrap().unwrap();
+    f.lib.set_prediction(analyzed, None, 0.0).unwrap();
+    let progress = || {
+        let progress = engine::progress::Progress {
+            roots: f.lib.analysis_progress().unwrap(),
+            predictions: 0,
+            at: std::time::Instant::now(),
+        };
+        let of = |i: usize| {
+            let r = progress.roots.iter().find(|r| r.root == roots[i]).unwrap();
+            (r.waiting, r.done, r.offline_waiting, r.offline_total)
+        };
+        (of(0), of(1), progress.is_complete())
+    };
+    assert_eq!(progress(), ((3, 1, 0, 0), (2, 0, 0, 0), false));
+
+    // The file that is also on the disk does not wait for the drive.
+    f.lib.set_root_state(roots[0], RootState::Offline).unwrap();
+    assert_eq!(progress(), ((0, 0, 2, 3), (2, 0, 0, 0), false));
+    for file in ["both.wav", "d.wav"] {
+        let id = f.lib.sample_id_by_path(roots[1], file).unwrap().unwrap();
+        f.lib.set_prediction(id, None, 0.0).unwrap();
+    }
+    assert_eq!(progress(), ((0, 0, 2, 3), (0, 2, 0, 0), false));
+}

@@ -4,7 +4,7 @@
 //! statement lives in [`queries`].
 
 mod migrations;
-mod queries;
+pub(crate) mod queries;
 #[cfg(test)]
 mod query_plans;
 
@@ -51,6 +51,8 @@ pub enum Error {
     UnknownPath { root: i64, rel_path: String },
     #[error("vector has {got} dimensions, expected {expected}")]
     VectorDimension { expected: usize, got: usize },
+    #[error("the vector holds numbers that are not finite or far too large")]
+    UnusableVector,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -520,7 +522,8 @@ impl Library {
 
     // -- vectors ------------------------------------------------------------
 
-    /// Stores (or replaces) a sample's `VECTOR_DIM`-float embedding.
+    /// Stores (or replaces) a sample's `VECTOR_DIM`-float embedding as it is;
+    /// the pipeline uses [`commit_vector`](Self::commit_vector).
     pub fn store_vector(&self, id: SampleId, vector: &[f32]) -> Result<()> {
         self.with(|c| queries::store_vector(c, id, vector))
     }
@@ -730,7 +733,7 @@ impl Library {
     }
 
     /// Per-root waiting / done / failed counts over present paths (R22);
-    /// zeros for an offline root.
+    /// what an offline root holds is counted apart.
     pub fn analysis_progress(&self) -> Result<Vec<crate::progress::RootProgress>> {
         self.read(|c| queries::analysis_progress(c))
     }
@@ -740,7 +743,8 @@ impl Library {
 
 impl Library {
     /// Every sample with analysis left to do that can be done now: files
-    /// only in offline roots are left out. By id, with the current state.
+    /// only in offline or removed roots are left out. By id, with the current
+    /// state.
     pub fn pending_samples(&self) -> Result<Vec<(SampleId, AnalysisState)>> {
         self.read(|c| queries::pending_samples(c))
     }
@@ -754,7 +758,16 @@ impl Library {
     /// Drops unusable vectors and sends their samples back to the embedding
     /// stage.
     pub fn discard_vectors(&self, ids: &[SampleId]) -> Result<()> {
-        self.with(|c| queries::discard_vectors(c, ids))
+        self.with(|c| {
+            let tx = c.transaction()?;
+            queries::discard_vectors(&tx, ids)?;
+            Ok(tx.commit()?)
+        })
+    }
+
+    /// Deletes the stored category head together with its predictions.
+    pub fn withdraw_head(&self) -> Result<()> {
+        self.with(queries::withdraw_head)
     }
 
     /// Analyzed clips of `root` under 400 ms without a loudness, each with

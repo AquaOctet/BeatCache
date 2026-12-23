@@ -17,6 +17,7 @@ use super::embedding::EMBED_DIM;
 use super::seed_labels::{seed_label, seed_weight, LabelSource};
 use super::taxonomy::Category;
 use super::train::{train, Example, TrainConfig, Weights};
+use crate::db::queries::is_usable_vector as is_usable;
 use crate::db::{self, AnalysisState, Descriptors, Library, Sample, SampleId, StoredHead};
 
 /// Predictions with a top probability below this are "uncertain": the
@@ -53,16 +54,6 @@ pub const FEATURE_DIM: usize = EMBED_DIM + NUM_DESCRIPTOR_FEATURES;
 
 /// Duration that maps to 1.0 on the log duration scale.
 const DURATION_CEIL_SECS: f64 = 60.0;
-
-/// Largest vector component the head works with. Stored vectors have unit
-/// length, so anything beyond this is damaged.
-const MAX_COMPONENT: f32 = 1e3;
-
-/// Whether a stored vector (or a head input built from one) holds only sane
-/// numbers. Versions before 0.1.1 could store NaN vectors.
-fn is_usable(vector: &[f32]) -> bool {
-    vector.iter().all(|x| x.abs() <= MAX_COMPONENT)
-}
 
 /// Builds the head input: the embedding followed by duration (log scale,
 /// 0..1 up to 60 s), brightness (0..100 -> 0..1), loudness (-60..0 LUFS ->
@@ -203,8 +194,13 @@ impl CategoryHead {
     }
 
     /// Loads the persisted head; `None` when none was trained yet or the
-    /// stored blob is from an incompatible format or not finite.
+    /// stored blob is from an incompatible format, not finite, or knows a
+    /// single category.
     pub fn load(lib: &Library) -> db::Result<Option<Self>> {
+        Ok(Self::load_any(lib)?.filter(|h| h.weights.tells_classes_apart()))
+    }
+
+    fn load_any(lib: &Library) -> db::Result<Option<Self>> {
         Ok(lib.load_head()?.and_then(|h| {
             Weights::from_bytes(&h.weights).map(|weights| Self {
                 weights,
@@ -212,6 +208,16 @@ impl CategoryHead {
                 last_correction_id: h.last_correction_id,
             })
         }))
+    }
+
+    /// Discards a stored head that was trained on a single category, as
+    /// v0.1.0 did, with the predictions it made: it gives every sample that
+    /// category. Corrections stay.
+    pub fn withdraw_one_sided(lib: &Library) -> db::Result<()> {
+        if Self::load_any(lib)?.is_some_and(|h| !h.weights.tells_classes_apart()) {
+            lib.withdraw_head()?;
+        }
+        Ok(())
     }
 }
 

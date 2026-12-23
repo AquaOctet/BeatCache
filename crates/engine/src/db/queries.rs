@@ -656,6 +656,16 @@ fn check_dim(v: &[f32]) -> Result<()> {
     Ok(())
 }
 
+/// Largest component a stored vector may have. The model's vectors have unit
+/// length, so anything beyond this is damaged.
+const MAX_COMPONENT: f32 = 1e3;
+
+/// Whether a vector holds only sane numbers. One NaN is enough to make every
+/// distance to it NULL and a head trained on it useless.
+pub(crate) fn is_usable_vector(vector: &[f32]) -> bool {
+    vector.iter().all(|x| x.abs() <= MAX_COMPONENT)
+}
+
 pub fn store_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Result<()> {
     check_dim(vector)?;
     let tx = conn.transaction()?;
@@ -942,14 +952,14 @@ pub fn search(
 /// KNN from `reference`'s stored vector, pre-filtered (before the k cut) to
 /// present, non-missing samples in `scope` other than the reference, in
 /// available roots.
-/// `None` when the reference has no vector.
+/// `None` when the reference has no (usable) vector.
 pub fn similar(
     conn: &Connection,
     reference: SampleId,
     scope: &Scope,
     k: usize,
 ) -> Result<Option<SimilarResult>> {
-    let Some(query) = get_vector(conn, reference)? else {
+    let Some(query) = get_vector(conn, reference)?.filter(|v| is_usable_vector(v)) else {
         return Ok(None);
     };
     let mut w = Where::default();
@@ -978,12 +988,18 @@ pub fn similar(
         values.extend(w.values);
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
-            Ok(SimilarHit {
-                sample_id: SampleId(r.get(0)?),
-                distance: r.get::<_, f64>(1)? as f32,
-            })
+            // No distance to a vector that is not finite.
+            let distance: Option<f64> = r.get(1)?;
+            Ok(distance.map(|d| (SampleId(r.get_unwrap(0)), d as f32)))
         })?;
-        neighbors = rows.collect::<std::result::Result<_, _>>()?;
+        for hit in rows {
+            if let Some((sample_id, distance)) = hit? {
+                neighbors.push(SimilarHit {
+                    sample_id,
+                    distance,
+                });
+            }
+        }
     }
     Ok(Some(SimilarResult {
         neighbors,
@@ -1336,9 +1352,13 @@ pub fn commit_descriptors(
 
 /// Commits the embedding stage in one transaction: the vector plus the
 /// `Embedded` state, only when the sample is still `Described`. Returns
-/// whether the commit applied (nothing is written otherwise).
+/// whether the commit applied (nothing is written otherwise). An unusable
+/// vector is an error, so that none gets into the library.
 pub fn commit_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Result<bool> {
     check_dim(vector)?;
+    if !is_usable_vector(vector) {
+        return Err(Error::UnusableVector);
+    }
     let tx = conn.transaction()?;
     let n = tx.execute(
         "UPDATE samples SET analysis_state = 'embedded', failure_reason = NULL, \
@@ -1366,7 +1386,8 @@ pub fn commit_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Res
 /// Per-root analysis counts over present paths (R22): waiting covers
 /// `Listed`, `Described`, and `Embedded`; done is `Categorized`; failed is
 /// `Failed`. Roots without present paths are still listed with zeros, and so
-/// are offline roots: nothing in them can be analyzed or browsed.
+/// are offline roots: nothing in them can be analyzed or browsed. What they
+/// hold is counted apart.
 pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
     let mut by_root: std::collections::BTreeMap<i64, RootProgress> = list_roots(conn)?
         .into_iter()
@@ -1378,6 +1399,8 @@ pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
                     waiting: 0,
                     done: 0,
                     failed: 0,
+                    offline_waiting: 0,
+                    offline_total: 0,
                 },
             )
         })
@@ -1402,6 +1425,8 @@ pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
             waiting: 0,
             done: 0,
             failed: 0,
+            offline_waiting: 0,
+            offline_total: 0,
         });
         match AnalysisState::parse(&state) {
             AnalysisState::Listed | AnalysisState::Described | AnalysisState::Embedded => {
@@ -1412,36 +1437,69 @@ pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
             AnalysisState::Missing => {}
         }
     }
+    let mut stmt = conn.prepare(
+        "SELECT p.root_id, COUNT(DISTINCT s.id), COUNT(DISTINCT CASE \
+             WHEN s.analysis_state IN ('listed', 'described', 'embedded') THEN s.id END) \
+         FROM roots r JOIN paths p ON p.root_id = r.id JOIN samples s ON s.id = p.sample_id \
+         WHERE r.state = 'offline' AND p.present = 1 AND NOT EXISTS \
+               (SELECT 1 FROM paths c JOIN roots cr ON cr.id = c.root_id \
+                WHERE c.sample_id = s.id AND c.present = 1 AND cr.state = 'available') \
+         GROUP BY p.root_id",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        if let Some(entry) = by_root.get_mut(&r.get(0)?) {
+            entry.offline_total = u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
+            entry.offline_waiting = u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
+        }
+    }
     Ok(by_root.into_values().collect())
 }
 
 /// Deletes the vectors of `ids` and moves those samples from `Embedded` or
-/// `Categorized` back to `Described`, so the embedding stage runs again.
-pub fn discard_vectors(conn: &mut Connection, ids: &[SampleId]) -> Result<()> {
-    let tx = conn.transaction()?;
+/// `Categorized` back to `Described`, so the embedding stage runs again; for a
+/// missing one, once its file is back.
+pub fn discard_vectors(conn: &Connection, ids: &[SampleId]) -> Result<()> {
     for id in ids {
-        tx.execute("DELETE FROM vec_samples WHERE rowid = ?1", [id.0])?;
-        tx.execute(
-            "UPDATE samples SET analysis_state = 'described', category = NULL, \
-             category_confidence = NULL, updated_at = unixepoch() \
-             WHERE id = ?1 AND analysis_state IN ('embedded', 'categorized')",
-            [id.0],
-        )?;
+        conn.execute("DELETE FROM vec_samples WHERE rowid = ?1", [id.0])?;
+        for (column, missing) in [("analysis_state", "!="), ("state_before_missing", "=")] {
+            conn.execute(
+                &format!(
+                    "UPDATE samples SET {column} = 'described', category = NULL, \
+                     category_confidence = NULL, updated_at = unixepoch() \
+                     WHERE id = ?1 AND analysis_state {missing} 'missing' \
+                       AND {column} IN ('embedded', 'categorized')"
+                ),
+                [id.0],
+            )?;
+        }
     }
-    tx.commit()?;
     Ok(())
 }
 
-/// Every sample the pipeline still has work for, by id: `Embedded` ones, and
-/// `Listed` or `Described` ones with a present path outside the offline roots
-/// (those stages read the file).
+/// [`discard_vectors`] for every vector that is not usable.
+pub fn discard_unusable_vectors(conn: &Connection) -> Result<()> {
+    let mut unusable = Vec::new();
+    for_each_vector(conn, |id, vector| {
+        if !is_usable_vector(&vector) {
+            unusable.push(id);
+        }
+        Ok(true)
+    })?;
+    discard_vectors(conn, &unusable)
+}
+
+/// Every sample the pipeline still has work for, by id: `Listed` or
+/// `Described` ones with a present path in an available root (those stages
+/// read the file), and `Embedded` ones unless their root is being removed.
 pub fn pending_samples(conn: &Connection) -> Result<Vec<(SampleId, AnalysisState)>> {
     let mut stmt = conn.prepare(
         "SELECT s.id, s.analysis_state FROM samples s \
-         WHERE s.analysis_state = 'embedded' \
-            OR (s.analysis_state IN ('listed', 'described') AND EXISTS \
-                (SELECT 1 FROM paths p JOIN roots r ON r.id = p.root_id \
-                 WHERE p.sample_id = s.id AND p.present = 1 AND r.state != 'offline')) \
+         WHERE s.analysis_state IN ('listed', 'described', 'embedded') AND EXISTS \
+               (SELECT 1 FROM paths p JOIN roots r ON r.id = p.root_id \
+                WHERE p.sample_id = s.id AND p.present = 1 \
+                  AND (r.state = 'available' \
+                       OR (r.state = 'offline' AND s.analysis_state = 'embedded'))) \
          ORDER BY s.id",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -1512,6 +1570,25 @@ pub fn fill_loudness(conn: &mut Connection, measured: &[(SampleId, f64)]) -> Res
             stmt.execute(params![id.0, lufs])?;
         }
     }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Deletes the stored head and what it predicted, as if none had been trained:
+/// categorized samples go back to `Embedded`. Corrections stay.
+pub fn withdraw_head(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM category_head", [])?;
+    tx.execute(
+        "UPDATE samples SET category = NULL, category_confidence = NULL, \
+         analysis_state = CASE analysis_state WHEN 'categorized' THEN 'embedded' \
+                          ELSE analysis_state END, \
+         state_before_missing = CASE state_before_missing WHEN 'categorized' THEN 'embedded' \
+                                ELSE state_before_missing END, \
+         updated_at = unixepoch() \
+         WHERE 'categorized' IN (analysis_state, state_before_missing)",
+        [],
+    )?;
     tx.commit()?;
     Ok(())
 }
