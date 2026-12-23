@@ -2,10 +2,11 @@
 // bottom waveform, right similar panel, footer progress. Filters live here so
 // they persist across folder and root changes (R13, AE3).
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   api,
   emptyFilter,
+  keyPath,
   MAX_DRAG_FILES,
   rowKey,
   type Category,
@@ -81,6 +82,16 @@ function skippedMessage(paths: string[]): string {
   return `Not dragged because the file was not found: ${shown}${more}`;
 }
 
+/** Messages kept at most; a scan can report every folder it cannot read. */
+const MAX_MESSAGES = 100;
+
+/** Adds a message, the newest last and none twice, or drops the shown one or
+ * all of them. */
+function messagesReducer(messages: string[], action: string | { drop: "shown" | "all" }): string[] {
+  if (typeof action === "string") return [...messages.filter((m) => m !== action), action].slice(-MAX_MESSAGES);
+  return action.drop === "all" ? [] : messages.slice(0, -1);
+}
+
 export default function App() {
   const [roots, setRoots] = useState<Root[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -100,7 +111,9 @@ export default function App() {
   const [reference, setReference] = usePicked(rows);
   /** What the waveform shows: the last sample picked or previewed. */
   const [current, setCurrent] = usePicked(rows);
-  /** The same, for code that runs later than the render it was made in. */
+  /** Rows and selection, for code that runs later than the render it was made in. */
+  const latestRows = useRef(rows);
+  latestRows.current = rows;
   const latestSelection = useRef(selected);
   /** The lookup whose answer becomes the selection; null once superseded. */
   const wanted = useRef<Lookup | null>(null);
@@ -110,9 +123,10 @@ export default function App() {
   /** Where and when the current playback started, for the playhead. */
   const [playback, setPlayback] = useState<{ sampleId: number; start: number; at: number } | null>(null);
   const [progress, setProgress] = useState<RootProgress[]>([]);
-  const [lastError, setLastError] = useState<string | null>(null);
+  const [messages, setLastError] = useReducer(messagesReducer, []);
   const [retrainSuggested, setRetrainSuggested] = useState(false);
   const [retraining, setRetraining] = useState(false);
+  const [retrainError, setRetrainError] = useState<string | null>(null);
   const lastPredictions = useRef<number | null>(null);
   const [listTick, setListTick] = useState(0);
   const [treeTick, setTreeTick] = useState(0);
@@ -126,14 +140,14 @@ export default function App() {
   /** Pages whose rows are current, and pages being fetched. */
   const freshPages = useRef(new Set<number>());
   const inflightPages = useRef(new Set<number>());
-  /** Pages loaded since the last change to the library. Unlike `freshPages`
-   * this is emptied at once, not when the list refreshes, because a selection
-   * must not be built from rows known to be outdated. */
-  const currentPages = useRef(new Set<number>());
+  /** Row keys of the pages loaded since the last change to the library. Unlike
+   * `freshPages` this is emptied at once, not when the list refreshes, because a
+   * selection must not be built from rows known to be outdated. */
+  const currentPages = useRef(new Map<number, string[]>());
   const libraryVersion = useRef(0);
   const outdateRows = useCallback(() => {
     libraryVersion.current += 1;
-    currentPages.current = new Set();
+    currentPages.current = new Map();
   }, []);
   const visibleRange = useRef({ start: 0, end: 0 });
   const knownTotal = useRef(0);
@@ -191,7 +205,14 @@ export default function App() {
             prev.length !== ev.roots.length ||
             prev.some((p, i) => {
               const n = ev.roots[i];
-              return !n || p.root !== n.root || p.waiting !== n.waiting || p.done !== n.done || p.failed !== n.failed;
+              return (
+                p.root !== n.root ||
+                p.waiting !== n.waiting ||
+                p.done !== n.done ||
+                p.failed !== n.failed ||
+                p.offlineWaiting !== n.offlineWaiting ||
+                p.offlineTotal !== n.offlineTotal
+              );
             });
           if (changed) scheduleRefresh();
           return changed ? ev.roots : prev;
@@ -216,6 +237,43 @@ export default function App() {
     };
   }, [loadRoots, scheduleRefresh]);
 
+  // The selection is always part of the current listing. A row can leave that
+  // for many reasons (a correction, new analysis, a deleted file, an offline
+  // folder), so nobody has to say why: whenever the listing may have changed
+  // this asks what is left, and a drag asks again about rows not loaded.
+  const deselect = useCallback((gone: string[]) => {
+    const next = new Set(latestSelection.current);
+    for (const key of gone) next.delete(key);
+    if (next.size === latestSelection.current.size) return;
+    latestSelection.current = next;
+    setSelected(next);
+  }, []);
+  const confirming = useRef(false);
+  const confirmAgain = useRef(false);
+  /** Drops selected rows that are not in the listing any more. Rows on pages
+   * known to be current need no query, and only one query runs at a time. */
+  const confirmSelection = useCallback(async () => {
+    confirmAgain.current = true;
+    if (confirming.current) return;
+    confirming.current = true;
+    while (confirmAgain.current) {
+      confirmAgain.current = false;
+      if (latestSelection.current.size === 0) continue;
+      const listed = new Set([...currentPages.current.values()].flat());
+      const unsure = [...latestSelection.current].filter((key) => !listed.has(key));
+      if (unsure.length === 0) continue;
+      const gen = generation.current;
+      try {
+        const gone = await api.listingGone(query.current, unsure);
+        if (gen === generation.current) deselect(gone);
+        else confirmAgain.current = true;
+      } catch (e) {
+        setLastError(String(e));
+      }
+    }
+    confirming.current = false;
+  }, [deselect]);
+
   // Fetches one page and writes it into its slots. The list keeps whatever
   // it already shows until the page arrives, so a refresh never blanks or
   // shrinks it.
@@ -230,7 +288,17 @@ export default function App() {
       const res = await api.search(q.scope, q.filter, q.sort, page * PAGE, PAGE);
       if (gen !== generation.current) return;
       freshPages.current.add(page);
-      if (version === libraryVersion.current) currentPages.current.add(page);
+      const keys = res.rows.map(rowKey);
+      if (version === libraryVersion.current) currentPages.current.set(page, keys);
+      if (latestSelection.current.size > 0) {
+        // An outdated row may have been selected after the last refresh.
+        const listed = new Set(keys);
+        const replaced = latestRows.current.filter(
+          (_, i) => i >= res.total || (i >= page * PAGE && i < (page + 1) * PAGE),
+        );
+        const isGone = (key: string) => latestSelection.current.has(key) && !listed.has(key);
+        if (replaced.some((row) => isGone(rowKey(row)))) void confirmSelection();
+      }
       knownTotal.current = res.total;
       setTotal(res.total);
       setRows((prev) => {
@@ -248,17 +316,19 @@ export default function App() {
       // number of the current one.
       if (gen === generation.current) inflightPages.current.delete(key);
     }
-  }, []);
+  }, [confirmSelection]);
 
   /** Loads the pages covering the visible rows (plus one either side). */
-  const ensureVisiblePages = useCallback(() => {
+  const ensureVisiblePages = useCallback(async () => {
     const { start, end } = visibleRange.current;
     const lastPage = Math.max(0, Math.ceil(knownTotal.current / PAGE) - 1);
     const first = Math.min(lastPage, Math.max(0, Math.floor(start / PAGE) - 1));
     const last = Math.min(lastPage, Math.floor(Math.max(end, 0) / PAGE) + 1);
+    const fetches: Promise<void>[] = [];
     for (let page = first; page <= last; page++) {
-      if (!freshPages.current.has(page)) void fetchPage(page);
+      if (!freshPages.current.has(page)) fetches.push(fetchPage(page));
     }
+    await Promise.all(fetches);
   }, [fetchPage]);
 
   const onVisibleRange = useCallback(
@@ -267,7 +337,7 @@ export default function App() {
       if (scrollTimer.current) clearTimeout(scrollTimer.current);
       scrollTimer.current = setTimeout(() => {
         scrollTimer.current = null;
-        ensureVisiblePages();
+        void ensureVisiblePages();
       }, SCROLL_SETTLE_MS);
     },
     [ensureVisiblePages],
@@ -278,7 +348,7 @@ export default function App() {
     generation.current += 1;
     const gen = generation.current;
     freshPages.current = new Set();
-    currentPages.current = new Set();
+    currentPages.current = new Map();
     inflightPages.current = new Set();
     visibleRange.current = { start: 0, end: 0 };
     knownTotal.current = 0;
@@ -310,8 +380,8 @@ export default function App() {
     if (listTick === 0) return;
     outdateRows();
     freshPages.current = new Set();
-    ensureVisiblePages();
-  }, [listTick, ensureVisiblePages, outdateRows]);
+    void ensureVisiblePages().then(confirmSelection);
+  }, [listTick, ensureVisiblePages, confirmSelection, outdateRows]);
 
   useEffect(() => {
     let cancelled = false;
@@ -387,11 +457,14 @@ export default function App() {
       lookingUp.current = true;
       while (wanted.current) {
         const current: Lookup = wanted.current;
+        const version = libraryVersion.current;
         try {
           const next = await current.run();
           if (wanted.current !== current) continue;
           if (next) replaceSelection(next);
           else current.onGone?.();
+          // Outdated before it arrived.
+          if (version !== libraryVersion.current) void confirmSelection();
         } catch (e) {
           if (wanted.current === current) setLastError(String(e));
         }
@@ -400,7 +473,7 @@ export default function App() {
       }
       lookingUp.current = false;
     },
-    [replaceSelection],
+    [confirmSelection, replaceSelection],
   );
 
   const currentSelection = useCallback(() => (wanted.current ? "wait" : latestSelection.current), []);
@@ -423,14 +496,15 @@ export default function App() {
   );
 
   const onSelectRange = useCallback(
-    (base: Set<string>, from: ListingPos, to: ListingPos, autoPlay: boolean, onRestart: () => void) => {
+    (from: ListingPos, to: ListingPos, autoPlay: boolean, onRestart: () => void) => {
       pick(to.row, autoPlay);
       const start = rowKey(from.row);
       const isStart = (r: SampleRow | undefined) => r !== undefined && rowKey(r) === start;
       const at = isStart(rows[from.index]) ? from.index : rows.findIndex(isStart);
       const keys = at < 0 ? null : currentKeys(Math.min(at, to.index), Math.max(at, to.index));
+      // To the selection as it is by then: rows may have left it meanwhile.
       const add = (more: string[]) => {
-        const next = new Set(base);
+        const next = new Set(latestSelection.current);
         for (const key of more) next.add(key);
         return next;
       };
@@ -478,6 +552,34 @@ export default function App() {
     }
   }, []);
 
+  const onDragRows = useCallback<OnDrag>(
+    async (keys, press) => {
+      let gone: string[] = [];
+      // Rows the list has loaded go as the user sees them, without waiting. Too
+      // many files are refused below.
+      const unseen = new Set(keys.length <= MAX_DRAG_FILES ? keys : []);
+      if (unseen.size > 0) latestRows.current.forEach((row) => unseen.delete(rowKey(row)));
+      if (unseen.size > 0) {
+        try {
+          gone = await api.listingGone(query.current, [...unseen]);
+        } catch (e) {
+          setLastError(`Drag failed: ${String(e)}`);
+          return;
+        }
+      }
+      if (gone.length > 0) {
+        deselect(gone);
+        const files = gone.length === 1 ? "1 selected file was" : `${gone.length.toLocaleString("en-US")} selected files were`;
+        setLastError(`${files} not dragged: no longer in the list.`);
+      }
+      const left = new Set(gone);
+      const paths = keys.filter((key) => !left.has(key)).map((key) => keyPath(rootsMap, key));
+      const known = paths.filter((p): p is string => p !== null);
+      if (known.length > 0) await onDrag(known, press);
+    },
+    [deselect, onDrag, rootsMap],
+  );
+
   const onSelectScope = useCallback((next: Scope) => {
     setScope(next);
   }, []);
@@ -487,22 +589,24 @@ export default function App() {
       const suggest = await api.correctCategory(sampleId, category);
       setRetrainSuggested(suggest);
       // The row may belong elsewhere now, by category filter or sort.
-      outdateRows();
+      scheduleRefresh();
       // `map` skips the unloaded slots of the sparse list.
       setRows((prev) => prev.map((r) => (r.sampleId === sampleId ? { ...r, category } : r)));
     } catch (e) {
       setLastError(String(e));
     }
-  }, [outdateRows]);
+  }, [scheduleRefresh]);
 
   const onRetrain = useCallback(async () => {
     setRetraining(true);
+    setRetrainError(null);
     try {
       await api.retrain();
       setRetrainSuggested(false);
       setListTick((t) => t + 1);
     } catch (e) {
-      setLastError(String(e));
+      const message = String(e);
+      setRetrainError(message.charAt(0).toUpperCase() + message.slice(1));
     } finally {
       setRetraining(false);
     }
@@ -529,7 +633,8 @@ export default function App() {
         setFocused(keep);
         setReference(keep);
         setCurrent(keep);
-        replaceSelection(new Set([...latestSelection.current].filter((key) => !key.startsWith(`${root}/`))));
+        // The engine sends no new counts for this.
+        setProgress((prev) => prev.filter((p) => p.root !== root));
       } catch (e) {
         setLastError(String(e));
       }
@@ -537,7 +642,7 @@ export default function App() {
       setScope((s) => (s.root === root ? { root: null, folder: null } : s));
       setListTick((t) => t + 1);
     },
-    [loadRoots, replaceSelection, setFocused, setReference, setCurrent],
+    [loadRoots, setFocused, setReference, setCurrent],
   );
 
   const onRescanRoot = useCallback(async (root: number) => {
@@ -571,11 +676,18 @@ export default function App() {
             </button>
           </div>
         )}
+        {retrainError && (
+          <div className="banner error" role="alert">
+            {retrainError}{" "}
+            <button type="button" className="mini" onClick={() => setRetrainError(null)} aria-label="Dismiss retraining message">
+              ✕
+            </button>
+          </div>
+        )}
         <SampleList
           rows={rows}
           total={total}
           categories={categories}
-          roots={rootsMap}
           selected={selected}
           focusedKey={focused && rowKey(focused)}
           selecting={selecting}
@@ -586,7 +698,7 @@ export default function App() {
           onSelectRange={onSelectRange}
           onSelectAll={onSelectAll}
           currentSelection={currentSelection}
-          onDrag={onDrag}
+          onDrag={onDragRows}
           onVisibleRange={onVisibleRange}
           onCorrect={onCorrect}
           onAnalyzeNow={onAnalyzeNow}
@@ -596,6 +708,7 @@ export default function App() {
         />
         <Waveform
           sample={current}
+          reachable={current === null || rootsMap.get(current.rootId)?.state !== "offline"}
           playing={playingId !== null && playingId === currentId}
           playback={playback !== null && playback.sampleId === currentId ? playback : null}
           onPlay={play}
@@ -616,7 +729,13 @@ export default function App() {
         onDrag={onDrag}
         onAnalyzeNow={onAnalyzeNow}
       />
-      <ProgressBar progress={progress} roots={rootsMap} lastError={lastError} onDismissError={() => setLastError(null)} />
+      <ProgressBar
+        progress={progress}
+        roots={rootsMap}
+        messages={messages}
+        onNextMessage={() => setLastError({ drop: "shown" })}
+        onDismissMessages={() => setLastError({ drop: "all" })}
+      />
     </div>
   );
 }

@@ -52,6 +52,9 @@ export default function SimilarPanel({
   // Progress ticks only matter while the reference is still waiting for its
   // vector; a ranked list is not re-queried (and does not flicker) on them.
   const pendingTick = detail?.hasVector ? 0 : refreshTick;
+  // A folder that went offline, returned, or was removed changes who can be a
+  // neighbor.
+  const reachable = [...roots.values()].filter((r) => r.state !== "offline").map((r) => r.id).join();
   const effectiveScope: Scope = wholeLibrary ? { root: null, folder: null } : scope;
 
   useEffect(() => {
@@ -89,7 +92,7 @@ export default function SimilarPanel({
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [referenceId, wholeLibrary, scope.root, scope.folder, pendingTick]);
+  }, [referenceId, wholeLibrary, scope.root, scope.folder, pendingTick, reachable]);
 
   const analyzeNow = () => {
     if (referenceId === null) return;

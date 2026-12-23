@@ -35,7 +35,6 @@ function makeRows(n: number): SampleRow[] {
 const noop = () => {};
 const baseProps = {
   categories: [{ id: "kick", name: "Kick" }, { id: "snare", name: "Snare" }],
-  roots: new Map([[1, { id: 1, path: "/tmp/lib", state: "available" as const }]]),
   selected: new Set<string>(),
   focusedKey: null,
   sort: { key: "path" as const, descending: false },
@@ -119,7 +118,7 @@ describe("SampleList", () => {
     expect(onDrag).not.toHaveBeenCalled();
     fireEvent.pointerMove(window, { buttons: 1, clientX: 120, clientY: 60 });
     expect(onDrag).toHaveBeenCalledTimes(1);
-    expect(onDrag).toHaveBeenCalledWith(["/tmp/lib/Drums/sample-1.wav"], expect.any(Number));
+    expect(onDrag).toHaveBeenCalledWith(["1/Drums/sample-1.wav"], expect.any(Number));
     // One drag per press.
     fireEvent.pointerMove(window, { buttons: 1, clientX: 140, clientY: 70 });
     expect(onDrag).toHaveBeenCalledTimes(1);

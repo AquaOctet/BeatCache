@@ -11,7 +11,9 @@
 //! `rowid IN (subquery)` on the scope *before* the k cut (KTD5), excludes the
 //! reference, and reports how many in-scope samples have no vector yet.
 
-use crate::db::{AnalysisState, RootId, SampleId};
+use std::collections::HashSet;
+
+use crate::db::{queries, AnalysisState, Library, RootId, SampleId};
 use crate::path::{fold_key, RelPath};
 
 /// Where a query looks: the whole library, or a root optionally narrowed to
@@ -174,6 +176,52 @@ pub struct SimilarResult {
     pub excluded_without_vector: usize,
 }
 
+/// Looks one path up by its unique key.
+const WANTED_PATH: &str =
+    "INSERT INTO temp.paths SELECT * FROM main.paths WHERE root_id = ?1 AND rel_path_key = ?2";
+
+/// Those of `rows` (root and relative path) that [`Library::search`] would
+/// list for this scope and filter. Each is looked up by key, so the cost
+/// depends on how many are asked about and not on the size of the library.
+///
+/// The rows go into a temporary table that hides `paths` from the listing's own
+/// query, which therefore decides, but sees no other rows. That needs a
+/// connection of its own.
+pub fn listed(
+    lib: &Library,
+    scope: &Scope,
+    filter: &Filter,
+    rows: &[(RootId, String)],
+) -> crate::db::Result<HashSet<(RootId, String)>> {
+    // In index order, each once.
+    let wanted: std::collections::BTreeSet<(i64, String)> = rows
+        .iter()
+        .map(|(root, path)| (root.0, RelPath::new(path).key()))
+        .collect();
+    let mut conn = rusqlite::Connection::open_with_flags(
+        lib.path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    // Mapped, because a new connection has no pages cached. The file never
+    // shrinks: nothing vacuums it.
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000; \
+         PRAGMA temp_store = MEMORY; \
+         PRAGMA mmap_size = 1073741824;",
+    )?;
+    let tx = conn.transaction()?; // one state of the library throughout
+    tx.execute_batch("CREATE TEMP TABLE paths AS SELECT * FROM main.paths WHERE 0")?;
+    {
+        let mut find = tx.prepare(WANTED_PATH)?;
+        for (root, key) in &wanted {
+            find.execute(rusqlite::params![root, key])?;
+        }
+    }
+    let page = queries::search(&tx, scope, filter, Sort::default(), 0, wanted.len())?;
+    let found = page.rows.into_iter().map(|r| (r.root_id, r.rel_path));
+    Ok(found.collect())
+}
+
 /// A child folder in the tree with its descendant counts (R22 badges).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FolderNode {
@@ -245,6 +293,159 @@ pub(crate) fn build_folder_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `listed` has to agree with the listing for every filter, also after a
+    /// change on the library's own connections.
+    #[test]
+    fn listed_agrees_with_the_listing() {
+        use crate::db::{Observation, RootState};
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let roots = ["one", "two"].map(|n| lib.add_root(&dir.path().join(n)).unwrap());
+        let paths = [
+            "top.wav",
+            "Kicks/Größe 100%.wav",
+            "Kicks/Deep/b_1.wav",
+            "Kicks/Deep/bx1.wav",
+            "Kicks Extra/c.wav",
+            "Snares/d.wav",
+            "Snares/copy of top.wav",
+        ];
+        let mut all = Vec::new();
+        for root in roots {
+            for (i, path) in paths.iter().enumerate() {
+                // The last one is a copy of the first.
+                let content = format!("{root:?}{}", i % 6);
+                lib.observe(&Observation {
+                    root,
+                    rel_path: path,
+                    hash: crate::hash::content_hash_bytes(content.as_bytes()),
+                    mtime: 0,
+                })
+                .unwrap();
+                all.push((root, path.to_string()));
+            }
+        }
+        all.push((roots[0], "never/there.wav".into()));
+        all.push((RootId(99), "top.wav".into()));
+        let id = |i: usize| lib.sample_id_by_path(roots[0], paths[i]).unwrap().unwrap();
+        for (i, category) in ["kick", "kick", "snare", "kick"].iter().enumerate() {
+            let descriptors = crate::db::Descriptors {
+                bpm: Some(100.0 + i as f64),
+                key: Some(if i < 2 { "Am" } else { "C" }.into()),
+                loudness_lufs: Some(-10.0 - i as f64),
+                is_loop: Some(i % 2 == 0),
+                ..Default::default()
+            };
+            lib.set_descriptors(id(i), Some(i as f64), &descriptors)
+                .unwrap();
+            lib.set_category(id(i), category, 0.9).unwrap();
+        }
+        lib.correct_category(id(2), Some("kick")).unwrap();
+        lib.correct_category(id(3), Some("snare")).unwrap();
+
+        let text = |t: &str| Filter {
+            text: Some(t.into()),
+            ..Default::default()
+        };
+        let mut filters = vec![
+            Filter::default(),
+            text("kicks größe"),
+            text("100%"),
+            text("b_1"),
+        ];
+        let mut with = |change: &dyn Fn(&mut Filter)| {
+            let mut f = Filter::default();
+            change(&mut f);
+            filters.push(f);
+        };
+        with(&|f| f.categories = vec!["kick".into()]);
+        with(&|f| f.keys = vec!["Am".into(), "F".into()]);
+        with(&|f| f.is_loop = Some(true));
+        with(&|f| f.bpm = Some((101.0, 102.0)));
+        with(&|f| f.duration = Some((0.0, 1.0)));
+        with(&|f| f.loudness = Some((-11.5, 0.0)));
+        with(&|f| f.analysis_states = vec![AnalysisState::Categorized]);
+        with(&|f| f.analysis_states = vec![AnalysisState::Listed, AnalysisState::Missing]);
+        let scopes = [
+            Scope::Library,
+            Scope::root(roots[0]),
+            Scope::folder(roots[0], "kicks"),
+            Scope::folder(roots[1], "Kicks/Deep"),
+        ];
+        let check = || {
+            let mut sizes = HashSet::new();
+            for scope in &scopes {
+                for filter in &filters {
+                    let page = lib.search(scope, filter, Sort::default(), 0, 1000).unwrap();
+                    let expected: HashSet<_> = page
+                        .rows
+                        .into_iter()
+                        .map(|r| (r.root_id, r.rel_path))
+                        .collect();
+                    let found = listed(&lib, scope, filter, &all).unwrap();
+                    assert_eq!(found, expected, "{scope:?} {filter:?}");
+                    for row in &all {
+                        let found = listed(&lib, scope, filter, std::slice::from_ref(row)).unwrap();
+                        assert_eq!(found.contains(row), expected.contains(row), "{row:?}");
+                    }
+                    sizes.insert(expected.len());
+                }
+            }
+            assert!(sizes.len() > 3, "the filters tell rows apart: {sizes:?}");
+        };
+        check();
+        // Missing where it has a copy, and where it has none.
+        lib.mark_path_missing(roots[0], "top.wav").unwrap();
+        lib.mark_path_missing(roots[0], "Kicks/Deep/b_1.wav")
+            .unwrap();
+        check();
+        lib.set_root_state(roots[1], RootState::Offline).unwrap();
+        check();
+        lib.mark_root_removed(roots[1]).unwrap();
+        check();
+        assert!(listed(&lib, &Scope::Library, &Filter::default(), &[])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn listed_looks_rows_up_by_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let conn = rusqlite::Connection::open(lib.path()).unwrap();
+        conn.execute_batch("CREATE TEMP TABLE paths AS SELECT * FROM main.paths WHERE 0")
+            .unwrap();
+        let plan = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            for i in 1..=stmt.parameter_count() {
+                stmt.raw_bind_parameter(i, 1).unwrap();
+            }
+            let mut rows = stmt.raw_query();
+            let mut steps = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                steps.push(row.get(3).unwrap());
+            }
+            steps
+        };
+        let paths = plan(WANTED_PATH);
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert!(
+            paths[0].starts_with("SEARCH ") && paths[0].ends_with("(root_id=? AND rel_path_key=?)"),
+            "{paths:?}"
+        );
+        // The listing then starts from the few rows found, as it does here.
+        let listing = plan(
+            "SELECT p.rel_path FROM paths p JOIN samples s ON s.id = p.sample_id \
+             WHERE s.analysis_state != 'missing' AND s.category IN (?, ?) \
+             ORDER BY p.rel_path_key",
+        );
+        assert_eq!(
+            listing[..2],
+            ["SCAN p", "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)"],
+            "{listing:?}"
+        );
+    }
 
     #[test]
     fn scope_prefix_is_folded_and_segment_bounded() {

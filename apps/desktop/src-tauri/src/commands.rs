@@ -11,13 +11,12 @@ use std::sync::Arc;
 use engine::analyze::category::{self, CONFIDENCE_FLOOR};
 use engine::analyze::taxonomy::Category;
 use engine::db::{AnalysisState, Library, PathEntry, RootId, RootState, Sample, SampleId};
-use engine::scan::Watcher;
-use engine::search::{Filter, Scope, Sort, SortKey};
+use engine::search::{self, Filter, Scope, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
 
-use crate::state::{AppState, ProgressEvent, Subscribers};
+use crate::state::{AppState, ProgressEvent};
 
 type AppStateRef<'a> = State<'a, Arc<AppState>>;
 
@@ -298,6 +297,11 @@ fn sample_path(lib: &Library, id: SampleId) -> Result<PathBuf, String> {
     let p = primary_path(&paths)
         .filter(|p| p.present)
         .ok_or_else(|| format!("sample {} has no present path", id.0))?;
+    if let Some(root) = lib.get_root(p.root_id).map_err(err)? {
+        if root.state == RootState::Offline {
+            return Err(format!("the folder {} is offline", root.path.display()));
+        }
+    }
     lib.full_path(p.root_id, &p.rel_path).map_err(err)
 }
 
@@ -329,46 +333,15 @@ pub async fn add_root(state: AppStateRef<'_>, path: String) -> Result<RootDto, S
     .await
 }
 
+/// The engine reports the outcome, failures included, as a scan event, and
+/// queues what is new for analysis.
 fn spawn_reconcile(st: Arc<AppState>, id: RootId) {
     std::thread::Builder::new()
         .name(format!("app-reconcile-{}", id.0))
         .spawn(move || {
-            reconcile_and_report(&st.library, &st.subscribers, id, || {
-                scan_and_watch(&st.watcher, id)
-            });
-            if let Err(e) = st.handle.enqueue_pending() {
-                st.subscribers
-                    .report_error(id, format!("Could not queue new samples: {e}"));
-            }
+            let _ = st.watcher.reconcile_now(id);
         })
         .expect("spawn reconcile thread");
-}
-
-/// `reconcile_now` starts watching the root but drops a failure to do so;
-/// asking again returns it, and is free when the root is already watched.
-fn scan_and_watch(watcher: &Watcher, id: RootId) -> engine::scan::Result<()> {
-    let report = watcher.reconcile_now(id)?;
-    if report.state == RootState::Available {
-        watcher.watch(id)?;
-    }
-    Ok(())
-}
-
-/// Runs a scan of one root and shows a failure in the app, unless the root was
-/// removed in the meantime.
-fn reconcile_and_report(
-    lib: &Library,
-    subscribers: &Subscribers,
-    id: RootId,
-    scan: impl FnOnce() -> engine::scan::Result<()>,
-) {
-    let Err(e) = scan() else { return };
-    let path = match lib.get_root(id) {
-        Ok(None) => return,
-        Ok(Some(root)) => root.path.display().to_string(),
-        Err(_) => format!("root {}", id.0),
-    };
-    subscribers.report_error(id, format!("Could not scan or watch {path}: {e}"));
 }
 
 /// The root is gone when this returns; its rows are deleted in the background.
@@ -509,6 +482,38 @@ pub async fn listing_range(
         range_paths(&s.library, &scope, &filter, sort.to_sort(), &from, &to)
     })
     .await
+}
+
+/// Those of `keys` (`<root id>/<relative path>`, as the frontend names rows)
+/// that are not in a listing, so that no row the user cannot see any more
+/// stays selected.
+#[tauri::command]
+pub async fn listing_gone(
+    state: AppStateRef<'_>,
+    scope: ScopeDto,
+    filter: FilterDto,
+    keys: Vec<String>,
+) -> Result<Vec<String>, String> {
+    blocking(&state, move |s| {
+        gone_from_listing(&s.library, &scope.to_scope(), &filter.to_filter(), keys)
+    })
+    .await
+}
+
+fn gone_from_listing(
+    lib: &Library,
+    scope: &Scope,
+    filter: &Filter,
+    keys: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let split = |key: &str| {
+        let (root, path) = key.split_once('/')?;
+        Some((RootId(root.parse().ok()?), path.to_string()))
+    };
+    let rows: Vec<(RootId, String)> = keys.iter().filter_map(|k| split(k)).collect();
+    let listed = search::listed(lib, scope, filter, &rows).map_err(err)?;
+    let gone = |key: &String| split(key).is_none_or(|row| !listed.contains(&row));
+    Ok(keys.into_iter().filter(gone).collect())
 }
 
 const ALL_ROWS: usize = i64::MAX as usize;
@@ -802,7 +807,13 @@ pub fn engine_version() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use engine::scan::Watcher;
+
     use super::*;
+    use crate::state::{progress_dto, spawn_forwarder, Subscribers};
 
     #[test]
     fn scope_dto_maps_to_engine_scope() {
@@ -896,71 +907,203 @@ mod tests {
         assert_eq!(all(&filter), expected[..10]);
     }
 
-    /// Runs `scan` for a new root and returns the messages the frontend gets.
-    fn reported(
-        lib: &Library,
-        id: RootId,
-        scan: impl FnOnce() -> engine::scan::Result<()>,
-    ) -> Vec<String> {
-        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let subscribers = Subscribers::default();
-        let sink = Arc::clone(&sent);
+    #[test]
+    fn rows_that_left_the_listing_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let roots = ["one", "two"].map(|n| lib.add_root(&dir.path().join(n)).unwrap());
+        let paths = [
+            "top.wav",
+            "Kicks/a.wav",
+            "Kicks/Deep/b.wav",
+            "Kicks Extra/c.wav",
+            "Snares/d.wav",
+        ];
+        let mut all = Vec::new();
+        for root in roots {
+            for path in paths {
+                lib.observe(&engine::db::Observation {
+                    root,
+                    rel_path: path,
+                    hash: engine::hash::content_hash_bytes(format!("{root:?}{path}").as_bytes()),
+                    mtime: 0,
+                })
+                .unwrap();
+                all.push(format!("{}/{path}", root.0));
+            }
+        }
+        let [one, two] = roots;
+        let id = lib.sample_id_by_path(one, "Kicks/a.wav").unwrap().unwrap();
+        lib.set_category(id, "kick", 0.9).unwrap();
+        let missing = "Kicks/Deep/b.wav";
+        lib.mark_path_missing(one, missing).unwrap();
+
+        // Whatever is asked for, a few keys or all, the answer has to agree
+        // with the listing.
+        let check = || {
+            let kicks = Filter {
+                categories: vec!["kick".into()],
+                ..Default::default()
+            };
+            for scope in [
+                Scope::Library,
+                Scope::root(one),
+                Scope::folder(one, "kicks"),
+                Scope::folder(two, "Kicks/Deep"),
+            ] {
+                for filter in [&Filter::default(), &kicks] {
+                    let listing =
+                        listing_paths(&lib, &scope, filter, Sort::default(), 0, ALL_ROWS).unwrap();
+                    let listed: Vec<String> =
+                        listing.iter().map(|(r, p)| format!("{r}/{p}")).collect();
+                    let gone = |keys: &[String]| {
+                        gone_from_listing(&lib, &scope, filter, keys.to_vec()).unwrap()
+                    };
+                    let expected: Vec<String> = all
+                        .iter()
+                        .filter(|k| !listed.contains(k))
+                        .cloned()
+                        .collect();
+                    assert_eq!(gone(&all), expected, "{scope:?}");
+                    for key in &all {
+                        let one = std::slice::from_ref(key);
+                        assert_eq!(gone(one).len(), usize::from(!listed.contains(key)), "{key}");
+                    }
+                }
+            }
+        };
+        check();
+        lib.set_root_state(two, RootState::Offline).unwrap();
+        check();
+        let gone = |key: &str| {
+            let keys = vec![key.to_string()];
+            gone_from_listing(&lib, &Scope::Library, &Filter::default(), keys).unwrap()
+        };
+        assert!(gone(&all[1]).is_empty());
+        assert_eq!(gone(&all[2]).len(), 1); // missing
+        assert_eq!(gone(&all[6]).len(), 1); // offline
+        assert_eq!(gone("nonsense").len(), 1);
+    }
+
+    /// What the frontend gets on the progress channel, scanner events only.
+    fn listen(subscribers: &Subscribers) -> mpsc::Receiver<serde_json::Value> {
+        let (tx, rx) = mpsc::channel();
         subscribers.add(Channel::new(move |body| {
             let tauri::ipc::InvokeResponseBody::Json(json) = body else {
                 panic!("expected JSON");
             };
             let event: serde_json::Value = serde_json::from_str(&json).unwrap();
-            assert_eq!(event["kind"], "scan");
-            assert_eq!(event["events"][0]["type"], "error");
-            let message = event["events"][0]["message"].as_str().unwrap().to_string();
-            sink.lock().unwrap().push(message);
+            for e in event["events"].as_array().unwrap() {
+                let _ = tx.send(e.clone());
+            }
             Ok(())
         }));
-        reconcile_and_report(lib, &subscribers, id, scan);
-        let sent = sent.lock().unwrap().clone();
-        sent
+        rx
     }
 
-    #[test]
-    fn a_failed_scan_is_shown_unless_the_root_was_removed() {
-        let dir = tempfile::tempdir().unwrap();
-        let lib = Library::open(&dir.path().join("library.db")).unwrap();
-        let id = lib.add_root(dir.path()).unwrap();
-        let fail = || Err(engine::scan::Error::Stopped);
-
-        assert!(reported(&lib, id, || Ok(())).is_empty());
-        let shown = reported(&lib, id, fail);
-        assert_eq!(shown.len(), 1);
-        assert!(
-            shown[0].contains(&*dir.path().to_string_lossy()),
-            "{shown:?}"
-        );
-
-        lib.remove_root(id).unwrap();
-        assert!(reported(&lib, id, fail).is_empty());
+    /// The error messages up to the next finished scan.
+    fn errors_until_scanned(events: &mpsc::Receiver<serde_json::Value>) -> Vec<String> {
+        let mut errors = Vec::new();
+        loop {
+            let e = events.recv_timeout(Duration::from_secs(20)).unwrap();
+            match e["type"].as_str().unwrap() {
+                "rootReconciled" => return errors,
+                "error" => errors.push(e["message"].as_str().unwrap().to_string()),
+                _ => {}
+            }
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn an_unreadable_root_is_reported() {
+    fn a_failed_scan_is_shown_exactly_once() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let samples = dir.path().join("samples");
         std::fs::create_dir(&samples).unwrap();
         let lib = Arc::new(Library::open(&dir.path().join("library.db")).unwrap());
         let id = lib.add_root(&samples).unwrap();
-        let (watcher, _events) = Watcher::start(Arc::clone(&lib)).unwrap();
+        let (watcher, scan) = Watcher::start(Arc::clone(&lib)).unwrap();
+        let subscribers = Arc::new(Subscribers::default());
+        let (_progress, progress) = mpsc::channel();
+        spawn_forwarder(Arc::clone(&subscribers), progress, scan);
         let deny = |mode| {
             std::fs::set_permissions(&samples, std::fs::Permissions::from_mode(mode)).unwrap()
         };
         deny(0o000);
-        // Root (as in the Linux container) can read it anyway.
-        let readable = std::fs::read_dir(&samples).is_ok();
-        let shown = reported(&lib, id, || scan_and_watch(&watcher, id));
+        if std::fs::read_dir(&samples).is_ok() {
+            deny(0o755);
+            return; // Root, as in the Linux container, can read it anyway.
+        }
+        // At startup, before the window has loaded and listens.
+        watcher.startup().unwrap();
+        let events = listen(&subscribers);
+        let next_error = || {
+            let e = events.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!(e["type"], "error", "{e}");
+            let message = e["message"].as_str().unwrap();
+            assert!(message.contains(&*samples.to_string_lossy()), "{e}");
+        };
+        next_error();
+        // Adding or rescanning a folder.
+        assert!(watcher.reconcile_now(id).is_err());
+        next_error();
+        // In the background.
+        watcher.rescan_all().unwrap();
+        next_error();
         deny(0o755);
-        assert_eq!(shown.is_empty(), readable, "{shown:?}");
-        assert!(reported(&lib, id, || scan_and_watch(&watcher, id)).is_empty());
+        watcher.reconcile_now(id).unwrap();
+        assert_eq!(errors_until_scanned(&events), Vec::<String>::new());
         assert_eq!(watcher.watched(), vec![id]);
+    }
+
+    #[test]
+    fn a_failure_before_the_window_listens_is_kept_for_it() {
+        let subscribers = Subscribers::default();
+        subscribers.report_error("early".into());
+        let first = listen(&subscribers);
+        let second = listen(&subscribers);
+        subscribers.report_error("late".into());
+        let heard = |events: mpsc::Receiver<serde_json::Value>| {
+            let messages = events.try_iter().map(|e| e["message"].clone());
+            messages.collect::<Vec<_>>()
+        };
+        assert_eq!(heard(first), ["early", "late"]);
+        assert_eq!(heard(second), ["late"]);
+    }
+
+    #[test]
+    fn a_sample_in_an_offline_folder_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let root = lib.add_root(&dir.path().join("drive")).unwrap();
+        lib.observe(&engine::db::Observation {
+            root,
+            rel_path: "a.wav",
+            hash: engine::hash::content_hash_bytes(b"a"),
+            mtime: 0,
+        })
+        .unwrap();
+        let id = lib.samples_in_states(&[AnalysisState::Listed]).unwrap()[0].id;
+        assert!(sample_path(&lib, id).unwrap().ends_with("drive/a.wav"));
+        lib.set_root_state(root, RootState::Offline).unwrap();
+        let e = sample_path(&lib, id).unwrap_err();
+        assert!(e.contains("drive") && e.contains("offline"), "{e}");
+    }
+
+    #[test]
+    fn progress_carries_what_waits_offline() {
+        let dto = progress_dto(&[engine::progress::RootProgress {
+            root: RootId(2),
+            waiting: 0,
+            done: 0,
+            failed: 0,
+            offline_waiting: 120,
+            offline_total: 300,
+        }]);
+        let json = serde_json::to_value(&dto[0]).unwrap();
+        assert_eq!(json["offlineWaiting"], 120);
+        assert_eq!(json["offlineTotal"], 300);
     }
 
     /// The names the filter bar offers are the ones the engine stores.

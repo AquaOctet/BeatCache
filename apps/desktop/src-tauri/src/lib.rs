@@ -59,7 +59,7 @@ fn start_engine(app: &tauri::AppHandle) -> Result<(), String> {
     eprintln!("[app] analysis pipeline started");
 
     let state = Arc::new(AppState::new(library, pipeline, watcher, player));
-    state::spawn_forwarder(Arc::clone(&state), progress_rx, scan_rx);
+    state::spawn_forwarder(Arc::clone(&state.subscribers), progress_rx, scan_rx);
     app.manage(Arc::clone(&state));
 
     // Reconcile every root off the main thread; the tree fills in through
@@ -69,11 +69,15 @@ fn start_engine(app: &tauri::AppHandle) -> Result<(), String> {
         .spawn(move || {
             match state.watcher.startup() {
                 Ok(reports) => eprintln!("[app] startup reconciled {} root(s)", reports.len()),
-                Err(e) => eprintln!("[app] startup reconcile failed: {e}"),
+                Err(e) => state
+                    .subscribers
+                    .report_error(format!("Could not scan the folders: {e}")),
             }
             match state.handle.enqueue_pending() {
                 Ok(n) => eprintln!("[app] queued {n} pending sample(s)"),
-                Err(e) => eprintln!("[app] enqueue_pending failed: {e}"),
+                Err(e) => state
+                    .subscribers
+                    .report_error(format!("Could not queue samples for analysis: {e}")),
             }
         })
         .map_err(|e| e.to_string())?;
@@ -105,6 +109,7 @@ pub fn run() {
             commands::search,
             commands::listing_all,
             commands::listing_range,
+            commands::listing_gone,
             commands::scope_summary,
             commands::similar,
             commands::sample_detail,

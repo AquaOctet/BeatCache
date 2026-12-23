@@ -109,6 +109,11 @@ export interface RootProgress {
   waiting: number;
   done: number;
   failed: number;
+  /** Samples waiting for this offline root to return; the counts above are
+   * zero meanwhile. */
+  offlineWaiting: number;
+  /** All samples in this offline root, analyzed ones included. */
+  offlineTotal: number;
 }
 
 export type ScanEvent =
@@ -260,6 +265,10 @@ export const api = {
     });
     return paths && toKeys(paths);
   },
+
+  /** Those of `keys` that are not in the listing (any more). */
+  listingGone: ({ scope, filter }: ListingQuery, keys: string[]) =>
+    invoke<string[]>("listing_gone", { scope, filter: toEngineFilter(filter), keys }),
 
   scopeSummary: (scope: Scope) => invoke<ScopeSummary>("scope_summary", { scope }),
 
