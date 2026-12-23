@@ -23,8 +23,36 @@ pub struct AppState {
     pub handle: PipelineHandle,
     pub watcher: Watcher,
     pub player: engine::player::Player,
-    /// Live progress subscribers (one per mounted frontend listener).
-    subscribers: Mutex<Vec<Channel<ProgressEvent>>>,
+    pub subscribers: Subscribers,
+}
+
+/// Live progress subscribers (one per mounted frontend listener).
+#[derive(Default)]
+pub struct Subscribers(Mutex<Vec<Channel<ProgressEvent>>>);
+
+impl Subscribers {
+    pub fn add(&self, channel: Channel<ProgressEvent>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(channel);
+    }
+
+    fn broadcast(&self, event: ProgressEvent) {
+        let mut subs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|c| c.send(event.clone()).is_ok());
+    }
+
+    /// Shows a failure of background work in the app.
+    pub fn report_error(&self, root: RootId, message: String) {
+        eprintln!("[app] root {}: {message}", root.0);
+        self.broadcast(ProgressEvent::Scan {
+            events: vec![ScanEventDto::Error {
+                root: Some(root.0),
+                message,
+            }],
+        });
+    }
 }
 
 /// One event on the progress channel: either a pipeline progress snapshot or
@@ -99,7 +127,7 @@ impl AppState {
             pipeline: Mutex::new(Some(pipeline)),
             watcher,
             player,
-            subscribers: Mutex::new(Vec::new()),
+            subscribers: Subscribers::default(),
         }
     }
 
@@ -112,15 +140,7 @@ impl AppState {
                 predictions: self.handle.predictions(),
             });
         }
-        self.subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(channel);
-    }
-
-    fn broadcast(&self, event: ProgressEvent) {
-        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        subs.retain(|c| c.send(event.clone()).is_ok());
+        self.subscribers.add(channel);
     }
 
     /// Stops the pipeline (joining its threads) on exit.
@@ -155,7 +175,7 @@ pub fn spawn_forwarder(
             while scan_open || progress_open {
                 if progress_open {
                     match progress.recv_timeout(Duration::from_millis(50)) {
-                        Ok(p) => state.broadcast(ProgressEvent::Progress {
+                        Ok(p) => state.subscribers.broadcast(ProgressEvent::Progress {
                             roots: progress_dto(&p.roots),
                             predictions: p.predictions,
                         }),
@@ -211,7 +231,7 @@ pub fn spawn_forwarder(
                             files: std::mem::take(&mut changed_files),
                         });
                     }
-                    state.broadcast(ProgressEvent::Scan {
+                    state.subscribers.broadcast(ProgressEvent::Scan {
                         events: std::mem::take(&mut pending),
                     });
                     last_flush = Instant::now();

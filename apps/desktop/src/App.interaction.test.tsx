@@ -357,6 +357,15 @@ describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
   });
 });
 
+describe("scan failures (DESKTOP-10)", () => {
+  it("shows an error event", async () => {
+    render(<App />);
+    await screen.findByText("Drums");
+    emit({ kind: "scan", events: [{ type: "error", root: 1, message: "/lib: permission denied" }] });
+    expect(await screen.findByText(/permission denied/)).toBeInTheDocument();
+  });
+});
+
 describe("pressing a row of a multi-selection (DESKTOP-11)", () => {
   const selectAll = async () => {
     listing = [sample(1, "a.wav"), sample(2, "b.wav"), sample(3, "c.wav")];

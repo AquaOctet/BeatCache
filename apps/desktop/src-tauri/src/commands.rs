@@ -10,13 +10,14 @@ use std::sync::Arc;
 
 use engine::analyze::category::{self, CONFIDENCE_FLOOR};
 use engine::analyze::taxonomy::Category;
-use engine::db::{AnalysisState, Library, PathEntry, RootId, Sample, SampleId};
+use engine::db::{AnalysisState, Library, PathEntry, RootId, RootState, Sample, SampleId};
+use engine::scan::Watcher;
 use engine::search::{Filter, Scope, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
 
-use crate::state::{AppState, ProgressEvent};
+use crate::state::{AppState, ProgressEvent, Subscribers};
 
 type AppStateRef<'a> = State<'a, Arc<AppState>>;
 
@@ -332,14 +333,42 @@ fn spawn_reconcile(st: Arc<AppState>, id: RootId) {
     std::thread::Builder::new()
         .name(format!("app-reconcile-{}", id.0))
         .spawn(move || {
-            if let Err(e) = st.watcher.reconcile_now(id) {
-                eprintln!("[app] reconcile of root {} failed: {e}", id.0);
-            }
+            reconcile_and_report(&st.library, &st.subscribers, id, || {
+                scan_and_watch(&st.watcher, id)
+            });
             if let Err(e) = st.handle.enqueue_pending() {
-                eprintln!("[app] enqueue after reconcile failed: {e}");
+                st.subscribers
+                    .report_error(id, format!("Could not queue new samples: {e}"));
             }
         })
         .expect("spawn reconcile thread");
+}
+
+/// `reconcile_now` starts watching the root but drops a failure to do so;
+/// asking again returns it, and is free when the root is already watched.
+fn scan_and_watch(watcher: &Watcher, id: RootId) -> engine::scan::Result<()> {
+    let report = watcher.reconcile_now(id)?;
+    if report.state == RootState::Available {
+        watcher.watch(id)?;
+    }
+    Ok(())
+}
+
+/// Runs a scan of one root and shows a failure in the app, unless the root was
+/// removed in the meantime.
+fn reconcile_and_report(
+    lib: &Library,
+    subscribers: &Subscribers,
+    id: RootId,
+    scan: impl FnOnce() -> engine::scan::Result<()>,
+) {
+    let Err(e) = scan() else { return };
+    let path = match lib.get_root(id) {
+        Ok(None) => return,
+        Ok(Some(root)) => root.path.display().to_string(),
+        Err(_) => format!("root {}", id.0),
+    };
+    subscribers.report_error(id, format!("Could not scan or watch {path}: {e}"));
 }
 
 #[tauri::command]
@@ -834,6 +863,73 @@ mod tests {
         assert_eq!(range(down, &b, &a).unwrap(), reversed);
 
         assert!(range(path, &a, &pos(450, "gone.wav")).is_err());
+    }
+
+    /// Runs `scan` for a new root and returns the messages the frontend gets.
+    fn reported(
+        lib: &Library,
+        id: RootId,
+        scan: impl FnOnce() -> engine::scan::Result<()>,
+    ) -> Vec<String> {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscribers = Subscribers::default();
+        let sink = Arc::clone(&sent);
+        subscribers.add(Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(json) = body else {
+                panic!("expected JSON");
+            };
+            let event: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(event["kind"], "scan");
+            assert_eq!(event["events"][0]["type"], "error");
+            let message = event["events"][0]["message"].as_str().unwrap().to_string();
+            sink.lock().unwrap().push(message);
+            Ok(())
+        }));
+        reconcile_and_report(lib, &subscribers, id, scan);
+        let sent = sent.lock().unwrap().clone();
+        sent
+    }
+
+    #[test]
+    fn a_failed_scan_is_shown_unless_the_root_was_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let id = lib.add_root(dir.path()).unwrap();
+        let fail = || Err(engine::scan::Error::Stopped);
+
+        assert!(reported(&lib, id, || Ok(())).is_empty());
+        let shown = reported(&lib, id, fail);
+        assert_eq!(shown.len(), 1);
+        assert!(
+            shown[0].contains(&*dir.path().to_string_lossy()),
+            "{shown:?}"
+        );
+
+        lib.remove_root(id).unwrap();
+        assert!(reported(&lib, id, fail).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_root_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let samples = dir.path().join("samples");
+        std::fs::create_dir(&samples).unwrap();
+        let lib = Arc::new(Library::open(&dir.path().join("library.db")).unwrap());
+        let id = lib.add_root(&samples).unwrap();
+        let (watcher, _events) = Watcher::start(Arc::clone(&lib)).unwrap();
+        let deny = |mode| {
+            std::fs::set_permissions(&samples, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        deny(0o000);
+        // Root (as in the Linux container) can read it anyway.
+        let readable = std::fs::read_dir(&samples).is_ok();
+        let shown = reported(&lib, id, || scan_and_watch(&watcher, id));
+        deny(0o755);
+        assert_eq!(shown.is_empty(), readable, "{shown:?}");
+        assert!(reported(&lib, id, || scan_and_watch(&watcher, id)).is_empty());
+        assert_eq!(watcher.watched(), vec![id]);
     }
 
     #[test]
