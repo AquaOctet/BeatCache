@@ -471,21 +471,10 @@ fn path_from_row(r: &Row<'_>) -> rusqlite::Result<PathEntry> {
 }
 
 /// Path rows of `scope` itself and of everything below it, with their
-/// sample's size (scanner reconcile input). Both arms use the unique index on
-/// (root_id, rel_path_key), so one changed file costs one lookup and not a
-/// read of the whole root; `0` is the character after `/`.
+/// sample's size (scanner reconcile input).
 pub fn paths_in_scope(conn: &Connection, root: RootId, scope: &str) -> Result<Vec<StoredPath>> {
     let key = RelPath::new(scope).key();
-    let filter = if key.is_empty() {
-        "?2 = ''"
-    } else {
-        "(p.rel_path_key = ?2 OR (p.rel_path_key > ?2 || '/' AND p.rel_path_key < ?2 || '0'))"
-    };
-    let mut stmt = conn.prepare(&format!(
-        "SELECT p.sample_id, p.rel_path, p.mtime, s.size, p.present \
-         FROM paths p JOIN samples s ON s.id = p.sample_id \
-         WHERE p.root_id = ?1 AND {filter} ORDER BY p.rel_path_key",
-    ))?;
+    let mut stmt = conn.prepare(&paths_in_scope_sql(&key))?;
     let rows = stmt.query_map(params![root.0, key], |r| {
         Ok(StoredPath {
             sample_id: SampleId(r.get(0)?),
@@ -496,6 +485,24 @@ pub fn paths_in_scope(conn: &Connection, root: RootId, scope: &str) -> Result<Ve
         })
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// The statement behind [`paths_in_scope`] for a folded scope key. The scope
+/// itself and what is below it are two lookups in the unique index on
+/// (root_id, rel_path_key): written as one `OR`, SQLite reads every index
+/// entry of the root unless the database has planner statistics. `0` is the
+/// character after `/`.
+pub(super) fn paths_in_scope_sql(key: &str) -> String {
+    let select = "SELECT p.sample_id, p.rel_path, p.mtime, s.size, p.present, p.rel_path_key \
+         FROM paths p CROSS JOIN samples s ON s.id = p.sample_id WHERE p.root_id = ?1";
+    if key.is_empty() {
+        return format!("{select} AND ?2 = '' ORDER BY p.rel_path_key");
+    }
+    format!(
+        "{select} AND p.rel_path_key = ?2 UNION ALL \
+         {select} AND p.rel_path_key > ?2 || '/' AND p.rel_path_key < ?2 || '0' \
+         ORDER BY 6"
+    )
 }
 
 /// Present paths in a root whose samples are not missing, optionally limited

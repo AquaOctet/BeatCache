@@ -472,3 +472,57 @@ fn upgrade_relists_samples_failed_by_fixed_decoder_bugs() {
     assert_eq!(state(ids[3]).analysis_state, AnalysisState::Failed);
     assert_eq!(state(ids[3]).failure_reason.as_deref(), Some(reasons[3]));
 }
+
+/// A library of `n` samples in one root, each with a path and a vector.
+fn large_library(f: &Fixture, n: usize) -> RootId {
+    let root = f.lib.add_root(&f.roots.join("Large")).unwrap();
+    let mut conn = rusqlite::Connection::open(&f.db_path).unwrap();
+    let tx = conn.transaction().unwrap();
+    {
+        let mut sample = tx
+            .prepare(
+                "INSERT INTO samples (id, content_hash, size, analysis_state) \
+                 VALUES (?1, ?2, 1, 'categorized')",
+            )
+            .unwrap();
+        let mut path = tx
+            .prepare(
+                "INSERT INTO paths (sample_id, root_id, rel_path, rel_path_key, mtime) \
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+            )
+            .unwrap();
+        let mut vector = tx
+            .prepare("INSERT INTO vec_samples (rowid, embedding) VALUES (?1, ?2)")
+            .unwrap();
+        for i in 1..=n {
+            let hash = engine::hash::content_hash_bytes(&i.to_le_bytes());
+            let rel = format!("Vendor {:03}/Pack/Kick {i:06}.wav", i % 300);
+            let bytes: Vec<u8> = (0..VECTOR_DIM)
+                .flat_map(|d| ((i * 31 + d * 17) as f32 % 97.0).to_ne_bytes())
+                .collect();
+            sample.execute((i as i64, hash.key())).unwrap();
+            path.execute((i as i64, root.0, &rel, fold_key(&rel)))
+                .unwrap();
+            vector.execute((i as i64, bytes)).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    root
+}
+
+/// Timing on a library of real size; run with
+/// `cargo test --release -p engine --test db -- --ignored --nocapture`.
+#[test]
+#[ignore = "writes about 0.6 GB; meaningful in release builds only"]
+fn looking_up_one_file_does_not_depend_on_library_size() {
+    let f = fixture();
+    let root = large_library(&f, 139_000);
+    let started = std::time::Instant::now();
+    for i in 1..=1000 {
+        let rel = format!("Vendor {:03}/Pack/Kick {i:06}.wav", i % 300);
+        assert_eq!(f.lib.paths_in_scope(root, &rel).unwrap().len(), 1);
+    }
+    let each = started.elapsed() / 1000;
+    println!("one-file lookup at 139,000 paths: {each:?}");
+    assert!(each < std::time::Duration::from_millis(1), "{each:?}");
+}

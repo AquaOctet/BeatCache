@@ -5,6 +5,8 @@
 
 mod migrations;
 mod queries;
+#[cfg(test)]
+mod query_plans;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
