@@ -1022,6 +1022,7 @@ impl Drive {
         let (watcher, scan_rx) = Watcher::start(Arc::clone(&fx.lib)).unwrap();
         let (pipeline, _) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
         let events = pipeline.attach_scanner(scan_rx);
+        pipeline.report_unreachable_roots(watcher.root_checker());
         Self {
             fx,
             watcher,
@@ -1053,6 +1054,21 @@ impl Drive {
             self.events.recv_timeout(Duration::from_secs(10)).unwrap(),
             ScanEvent::RootReconciled { .. }
         ) {}
+    }
+
+    /// Waits for the event that announces a new state of the root.
+    fn await_state(&self, wanted: RootState) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(left) {
+                Ok(ScanEvent::RootState { state, .. }) if state == wanted => break,
+                Ok(_) => {}
+                Err(_) => panic!("the root was never announced {wanted:?}"),
+            }
+        }
+        let root = self.fx.lib.get_root(self.fx.root).unwrap().unwrap();
+        assert_eq!(root.state, wanted);
     }
 
     fn await_idle(&self) {
@@ -1131,6 +1147,90 @@ fn unplugging_a_drive_while_it_is_analyzed_fails_nothing() {
     drive.rescan();
     drive.await_categorized(N);
     drive.stop();
+}
+
+/// Nothing is reported to the scanner, no rescan is asked for.
+#[test]
+fn a_brief_outage_ends_by_itself_and_is_announced() {
+    const N: usize = 120;
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, N);
+    let root = fx.root;
+    let drive = Drive::new(fx);
+    drive.rescan();
+    assert!(wait_for(Duration::from_secs(60), || {
+        count(&drive.fx.lib, AnalysisState::Listed) < N - 5
+    }));
+    drive.unplug();
+    drive.await_state(RootState::Offline);
+    drive.await_idle();
+    let listed = |lib: &Library| lib.list_samples(root, None).unwrap().len();
+    assert_eq!(listed(&drive.fx.lib), N, "rows are kept");
+
+    drive.replug();
+    drive.await_state(RootState::Available);
+    drive.await_categorized(N);
+    assert_eq!(drive.watcher.watched(), [root]);
+    drive.stop();
+}
+
+/// The outage was over before the scanner got to look: the samples that were
+/// set aside must be queued again all the same.
+#[test]
+fn a_check_that_finds_the_root_available_queues_its_samples() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 12);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let drive = Drive::new(fx);
+    drive.watcher.root_checker()(drive.fx.root);
+    drive.await_categorized(12);
+    drive.stop();
+}
+
+/// An fstab or NFS mount leaves its empty mount point behind.
+#[test]
+fn unmounting_a_drive_with_a_persistent_mount_point_fails_nothing() {
+    const N: usize = 120;
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, N);
+    let drive = Drive::new(fx);
+    drive.rescan();
+    assert!(wait_for(Duration::from_secs(60), || {
+        count(&drive.fx.lib, AnalysisState::Listed) < N - 5
+    }));
+    drive.unplug();
+    fs::create_dir(&drive.fx.root_dir).unwrap();
+    drive.await_state(RootState::Offline);
+    drive.await_idle();
+    let counts = state_counts(&drive.fx.lib);
+    assert_eq!(counts.get(&AnalysisState::Failed), None, "{counts:?}");
+    assert_eq!(counts.get(&AnalysisState::Missing), None, "{counts:?}");
+
+    fs::remove_dir(&drive.fx.root_dir).unwrap();
+    drive.replug();
+    drive.await_state(RootState::Available);
+    drive.await_categorized(N);
+    drive.stop();
+}
+
+#[test]
+fn samples_of_a_removed_root_are_dropped_from_the_queue() {
+    let fx = fixture();
+    write_seeded_clips(&fx.root_dir, 60);
+    reconcile_root(&fx.lib, fx.root).unwrap();
+    let (pipeline, _rx) = Pipeline::start(Arc::clone(&fx.lib), config(2)).unwrap();
+    pipeline.enqueue_pending().unwrap();
+    // The rows stay: deleting them can take minutes on a large library.
+    fx.lib.mark_root_removed(fx.root).unwrap();
+    assert!(
+        wait_for(Duration::from_secs(20), || pipeline.is_idle()),
+        "the workers spin: {:?}",
+        state_counts(&fx.lib)
+    );
+    let counts = state_counts(&fx.lib);
+    assert_eq!(counts.get(&AnalysisState::Failed), None, "{counts:?}");
+    assert_eq!(pipeline.enqueue_pending().unwrap(), 0, "nor queued again");
+    pipeline.stop();
 }
 
 /// v0.1.0 marked every waiting sample of an unplugged drive as failed.

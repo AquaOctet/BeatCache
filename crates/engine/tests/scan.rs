@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use engine::db::{AnalysisState, Library, ObserveOutcome, RootId, RootState};
 use engine::path::RelPath;
+use engine::scan::reconcile::reconcile_root_with;
 use engine::scan::watcher::{notify, DebouncedEvent};
 use engine::scan::{reconcile_path, reconcile_root, walk, ScanEvent, Watcher};
 use tempfile::TempDir;
@@ -807,4 +808,27 @@ fn of_two_names_that_differ_in_case_the_listed_one_stays() {
     fs::remove_file(f.root_dir.join("kick.wav")).unwrap();
     reconcile_path(&f.lib, root, &RelPath::new("kick.wav"), &mut |_| {}).unwrap();
     assert_eq!(rel_paths(&f.lib, root), ["Kick.wav"]);
+}
+
+/// Whatever wrote the state while the files were compared: they were just
+/// read, so the root is there.
+#[test]
+fn an_offline_mark_set_during_a_reconcile_does_not_outlast_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("Samples");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("a.wav"), b"a").unwrap();
+    let lib = Library::open(&tmp.path().join("library.db")).unwrap();
+    let root = lib.add_root(&dir).unwrap();
+    let mut states = Vec::new();
+    let report = reconcile_root_with(&lib, root, &mut |event| match event {
+        ScanEvent::Observed { .. } => lib.set_root_state(root, RootState::Offline).unwrap(),
+        ScanEvent::RootState { state, .. } => states.push(state),
+        _ => {}
+    })
+    .unwrap();
+    assert_eq!(report.state, RootState::Available);
+    let stored = lib.get_root(root).unwrap().unwrap().state;
+    assert_eq!(stored, RootState::Available);
+    assert_eq!(states, [RootState::Available], "and it is announced");
 }

@@ -78,15 +78,11 @@ pub fn reconcile_root_with(
         path: info.path.clone(),
         source,
     })?;
-    if info.state != RootState::Available {
-        lib.set_root_state(root, RootState::Available)?;
-        emit(ScanEvent::RootState {
-            root,
-            state: RootState::Available,
-        });
-    }
+    set_state(lib, root, RootState::Available, emit)?;
     match reconcile_scope(lib, &info, "", walked, emit) {
         Ok(mut report) => {
+            // Again, in case the state was changed meanwhile.
+            set_state(lib, root, RootState::Available, emit)?;
             report.state = RootState::Available;
             Ok(report)
         }
@@ -113,14 +109,25 @@ pub(crate) fn go_offline(
     emit: &mut dyn FnMut(ScanEvent),
 ) -> Result<ReconcileReport> {
     let state = RootState::Offline;
-    if lib.get_root(root)?.is_some_and(|r| r.state != state) {
-        lib.set_root_state(root, state)?;
-        emit(ScanEvent::RootState { root, state });
-    }
+    set_state(lib, root, state, emit)?;
     Ok(ReconcileReport {
         state,
         ..Default::default()
     })
+}
+
+/// Stores and announces a root's state if it is another one.
+fn set_state(
+    lib: &Library,
+    root: RootId,
+    state: RootState,
+    emit: &mut dyn FnMut(ScanEvent),
+) -> Result<()> {
+    if lib.get_root(root)?.is_some_and(|r| r.state != state) {
+        lib.set_root_state(root, state)?;
+        emit(ScanEvent::RootState { root, state });
+    }
+    Ok(())
 }
 
 /// Reconciles one path inside a root: a folder is walked, a file is

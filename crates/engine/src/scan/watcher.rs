@@ -8,16 +8,21 @@
 //! either in the walk or reported by an event. Only one thread works on a root
 //! at a time: events for a root that is being scanned wait until the scan is
 //! done, while other roots stay live.
+//!
+//! The scans here are the only place that decides whether a root is offline.
+//! Whoever cannot reach its files asks for one ([`Watcher::root_checker`]).
+//! While a root is offline its folder is looked at every [`OFFLINE_POLL`],
+//! because a drive that is mounted again sends no event.
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use notify_debouncer_full::notify;
 pub use notify_debouncer_full::{DebounceEventResult, DebouncedEvent};
@@ -25,7 +30,7 @@ pub use notify_debouncer_full::{DebounceEventResult, DebouncedEvent};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{new_debouncer_opt, Debouncer, NoCache};
 
-use crate::db::{Library, RootId, RootState};
+use crate::db::{Library, Root, RootId, RootState};
 use crate::path::RelPath;
 use crate::scan::reconcile::{
     go_offline, is_offline, reconcile_path_with_metadata, reconcile_root_with, stat,
@@ -36,6 +41,10 @@ use crate::scan::{Error, Result, ScanEvent};
 
 /// Debounce window: bursts of events within it collapse into one batch.
 pub const DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// How often an offline root is checked for its return. Nothing is polled
+/// while every root is available.
+pub const OFFLINE_POLL: Duration = Duration::from_secs(2);
 
 /// Where a watched root is.
 #[derive(Debug, Clone)]
@@ -59,6 +68,8 @@ enum Command {
     Fs(DebounceEventResult),
     Rescan(RootId),
     RescanAll,
+    /// Files of a root could not be reached.
+    Check(RootId),
     /// Another thread finished working on a root.
     Released(RootId),
     Stop,
@@ -111,6 +122,8 @@ impl Drop for OsWatch {
 struct Work {
     /// Everything: `targets` do not matter.
     rescan: bool,
+    /// Whether the rescan replaces the watch; see [`Shared::scan`].
+    renew: bool,
     /// Paths in their exact spelling, in the order they were reported.
     targets: Vec<RelPath>,
     seen: HashSet<String>,
@@ -132,6 +145,7 @@ impl Work {
 
     fn merge(&mut self, other: Work) {
         self.rescan |= other.rescan;
+        self.renew |= other.renew;
         for rel in other.targets {
             self.add(rel);
         }
@@ -304,6 +318,16 @@ impl Watcher {
             .map_err(|_| Error::Stopped)
     }
 
+    /// A function that tells the worker that files of a root could not be
+    /// reached. The worker then finds out whether the root is offline, and
+    /// rescans it when it is not (any more).
+    pub fn root_checker(&self) -> impl Fn(RootId) + Send + Sync + 'static {
+        let commands = self.shared.commands.clone();
+        move |root| {
+            let _ = commands.send(Command::Check(root));
+        }
+    }
+
     /// Reconciles one root synchronously on the caller's thread and, when it
     /// is available, (re)starts watching it. Failures are also reported as
     /// [`ScanEvent::Error`].
@@ -470,7 +494,23 @@ fn cleanup_loop(
 fn worker_loop(shared: &Shared, commands: Receiver<Command>) {
     // Work on roots that another thread has claimed.
     let mut deferred: BTreeMap<RootId, Work> = BTreeMap::new();
-    while let Ok(command) = commands.recv() {
+    // When to look for offline roots again, while there are any.
+    let mut poll_at: Option<Instant> = None;
+    loop {
+        let command = match poll_at {
+            None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(at) if at <= Instant::now() => Err(RecvTimeoutError::Timeout),
+            Some(at) => commands.recv_timeout(at.saturating_duration_since(Instant::now())),
+        };
+        let command = match command {
+            Ok(command) => command,
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                apply(shared, returned_roots(shared), true, &mut deferred);
+                poll_at = next_poll(shared, None);
+                continue;
+            }
+        };
         match command {
             Command::Stop => break,
             Command::Rescan(root) => {
@@ -478,6 +518,12 @@ fn worker_loop(shared: &Shared, commands: Receiver<Command>) {
             }
             Command::RescanAll => {
                 apply(shared, rescan_everything(shared), true, &mut deferred);
+            }
+            Command::Check(root) => {
+                // One that is offline already is polled.
+                if !offline_roots(shared).iter().any(|r| r.id == root) {
+                    apply(shared, [(root, Work::rescan())].into(), true, &mut deferred);
+                }
             }
             Command::Released(root) => {
                 if let Some(work) = deferred.remove(&root) {
@@ -505,7 +551,34 @@ fn worker_loop(shared: &Shared, commands: Receiver<Command>) {
                 }
             }
         }
+        poll_at = next_poll(shared, poll_at);
     }
+}
+
+fn offline_roots(shared: &Shared) -> Vec<Root> {
+    let mut roots = shared.lib.list_roots().unwrap_or_default();
+    roots.retain(|r| r.state == RootState::Offline);
+    roots
+}
+
+/// When to call [`returned_roots`], keeping a time already `planned`.
+fn next_poll(shared: &Shared, planned: Option<Instant>) -> Option<Instant> {
+    if offline_roots(shared).is_empty() {
+        return None;
+    }
+    planned.or_else(|| Some(Instant::now() + OFFLINE_POLL))
+}
+
+/// Rescans for the offline roots that can be read again, except those that
+/// are being scanned already.
+fn returned_roots(shared: &Shared) -> BTreeMap<RootId, Work> {
+    let mut roots = offline_roots(shared);
+    roots.retain(|r| {
+        !lock(&shared.busy).contains(&r.id)
+            && matches!(is_offline(&shared.lib, r), Ok(false))
+            && std::fs::read_dir(&r.path).is_ok()
+    });
+    roots.iter().map(|r| (r.id, Work::rescan())).collect()
 }
 
 fn rescan_everything(shared: &Shared) -> BTreeMap<RootId, Work> {
@@ -572,14 +645,15 @@ fn apply(
 ) {
     let mut claims = Vec::new();
     let (mut gone, mut present) = (Vec::new(), Vec::new());
-    for (root, work) in work {
+    for (root, mut work) in work {
+        work.renew |= renew;
         let Some(claim) = shared.try_claim(root) else {
             deferred.entry(root).or_default().merge(work);
             continue;
         };
         if work.rescan {
             // Reports its own outcome.
-            let _ = shared.scan(root, renew);
+            let _ = shared.scan(root, work.renew);
             continue;
         }
         claims.push(claim);

@@ -55,6 +55,7 @@ fn start_engine(app: &tauri::AppHandle) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     let scan_rx = pipeline.attach_scanner(scan_rx);
+    pipeline.report_unreachable_roots(watcher.root_checker());
     eprintln!("[app] analysis pipeline started");
 
     let state = Arc::new(AppState::new(library, pipeline, watcher, player));

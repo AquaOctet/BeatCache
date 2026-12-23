@@ -16,9 +16,10 @@
 //!   sample only when its size or mtime changes, and the scanner then
 //!   reports it again through [`Pipeline::notify`].
 //! - An unreachable root is not a failure: its samples keep their state and
-//!   leave the queue, the root goes offline, and they are queued again when
-//!   the scanner finds the root back. Samples that failed because their file
-//!   could not be read are retried at that point too.
+//!   leave the queue, the scanner is told to look at the root
+//!   ([`Pipeline::report_unreachable_roots`]), and they are queued again when
+//!   it finds the root back. Samples that failed because their file could not
+//!   be read are retried at that point too.
 //! - Libraries from v0.1.0 have no loudness for clips under 400 ms. A
 //!   backfill thread measures those of each root the scanner reports
 //!   available; nothing else about them is analyzed again.
@@ -31,11 +32,12 @@
 //! The stage functions themselves (`analyze_descriptors`, `Embedder`,
 //! `CategoryHead`) are unchanged; this module only orchestrates them.
 
+use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -47,9 +49,9 @@ use super::queue::{Queue, Stage, Work};
 use super::taxonomy::Category;
 use super::train::TrainConfig;
 use super::AnalyzeError;
-use crate::db::{self, AnalysisState, Library, ObserveOutcome, RootId, RootState, SampleId};
+use crate::db::{self, AnalysisState, Library, ObserveOutcome, Root, RootId, RootState, SampleId};
 use crate::progress::{Progress, DEFAULT_PROGRESS_INTERVAL};
-use crate::scan::ScanEvent;
+use crate::scan::{is_offline, ScanEvent};
 
 /// A category head is seeded from the library once at least this many
 /// labeled (corrected or keyword-seeded) embedded samples exist. Until then
@@ -119,6 +121,12 @@ impl Default for PipelineConfig {
     }
 }
 
+type RootChecker = Box<dyn Fn(RootId) + Send>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// State shared by every pipeline thread and handle.
 struct Shared {
     lib: Arc<Library>,
@@ -131,6 +139,12 @@ struct Shared {
     trainer_wake: Sender<()>,
     /// Asks the backfill thread to go over a root; `None` wakes it to stop.
     backfill: Sender<Option<RootId>>,
+    /// Samples being processed that turned out to be out of reach.
+    set_aside: Mutex<HashSet<SampleId>>,
+    /// See [`Pipeline::report_unreachable_roots`].
+    root_checker: Mutex<Option<RootChecker>>,
+    /// Roots passed to it that were not reconciled since.
+    reported: Mutex<HashSet<RootId>>,
     /// Samples that reached `Embedded` since the last seeding attempt.
     embedded_since_attempt: AtomicUsize,
     /// Set whenever a sample changed state; the reporter clears it.
@@ -236,11 +250,15 @@ impl PipelineHandle {
                     let _ = sh.lib.retry_read_failures(*root, None);
                     let _ = sh.backfill.send(Some(*root));
                 }
+                // First, so that a sample found out of reach from here on
+                // reports its root again.
+                lock(&sh.reported).remove(root);
                 let _ = self.enqueue_pending();
-                // Samples of offline roots do not count as waiting.
                 sh.dirty.store(true, Ordering::Release);
             }
-            ScanEvent::RootState { .. } | ScanEvent::Missing { .. } | ScanEvent::Error { .. } => {}
+            // Offline roots are counted apart.
+            ScanEvent::RootState { .. } => sh.dirty.store(true, Ordering::Release),
+            ScanEvent::Missing { .. } | ScanEvent::Error { .. } => {}
         }
     }
 }
@@ -292,6 +310,9 @@ impl Pipeline {
             training: Mutex::new(()),
             trainer_wake,
             backfill,
+            set_aside: Mutex::default(),
+            root_checker: Mutex::default(),
+            reported: Mutex::default(),
             embedded_since_attempt: AtomicUsize::new(0),
             dirty: AtomicBool::new(false),
             predictions: AtomicU64::new(0),
@@ -402,6 +423,14 @@ impl Pipeline {
         rx
     }
 
+    /// Has `check` called with a root whose files are out of reach, so that
+    /// the scanner decides whether it is offline; see
+    /// [`Watcher::root_checker`](crate::scan::Watcher::root_checker). Without
+    /// it, the samples wait for the next reconcile.
+    pub fn report_unreachable_roots(&self, check: impl Fn(RootId) + Send + 'static) {
+        *lock(&self.handle.0.root_checker) = Some(Box::new(check));
+    }
+
     /// Cancels between stages and joins every thread. The current stage of
     /// each busy thread finishes and commits first, so the database is left
     /// consistent; a final progress event follows.
@@ -472,7 +501,7 @@ fn worker_loop(sh: &Shared) {
             Stage::Category => categorize(sh, id),
             Stage::Embedding => route_by_state(sh, id),
         });
-        sh.queue.finish(id, next);
+        finish(sh, id, next);
         sh.dirty.store(true, Ordering::Release);
     }
 }
@@ -497,18 +526,12 @@ fn embed_loop(sh: &Shared, mut model: impl EmbedModel) {
         for id in batch {
             let mut clip = None;
             let next = contained(sh, id, Stage::Embedding, || {
-                let (root, path) = match locate(sh, id) {
-                    Location::File { root, path } => (root, path),
-                    Location::Offline => return None,
-                    Location::Gone => return route_by_state(sh, id),
-                };
+                let (root, path) = locate_or_set_aside(sh, id)?;
                 match decode_mono(&path, Some(WINDOW_SECS)) {
-                    Ok(c) => {
-                        clip = Some(c);
-                        None
-                    }
+                    Ok(c) => clip = Some(c),
                     Err(e) => fail_unless_offline(sh, id, &root, &e),
                 }
+                None
             });
             match clip {
                 Some(clip) => {
@@ -542,7 +565,7 @@ fn embed_loop(sh: &Shared, mut model: impl EmbedModel) {
             results.push((id, next));
         }
         for (id, next) in results {
-            sh.queue.finish(id, next);
+            finish(sh, id, next);
         }
         sh.dirty.store(true, Ordering::Release);
     }
@@ -710,83 +733,94 @@ fn fail(sh: &Shared, id: SampleId, reason: &str) {
     }
 }
 
-/// Fails a sample whose file, under the folder `root`, could not be
-/// analyzed. When that folder is no longer there the drive went away
-/// mid-read and the file is not to blame, so the sample runs the stage again:
-/// that finds another copy or sets it aside.
-fn fail_unless_offline(
-    sh: &Shared,
-    id: SampleId,
-    root: &Path,
-    error: &AnalyzeError,
-) -> Option<Stage> {
-    if root.is_dir() {
-        fail(sh, id, &error.to_string());
-        None
+/// Fails a sample whose file in `root` could not be analyzed, unless the root
+/// is offline: then the drive went away and the file is not to blame.
+fn fail_unless_offline(sh: &Shared, id: SampleId, root: &Root, error: &AnalyzeError) {
+    if is_offline(&sh.lib, root).unwrap_or(false) {
+        set_aside(sh, id);
     } else {
-        route_by_state(sh, id)
+        fail(sh, id, &error.to_string());
     }
 }
 
 /// Where a sample's audio can be read.
 enum Location {
-    /// A file and the folder of the root it is in. The file may turn out to
-    /// be missing or unreadable.
-    File { root: PathBuf, path: PathBuf },
-    /// Every root that holds a copy is unreachable.
-    Offline,
-    /// No path is present.
-    Gone,
+    /// A file, which may turn out to be missing or unreadable, and its root.
+    File { root: Root, path: PathBuf },
+    /// No copy is within reach; these offline roots have one.
+    Unreachable(Vec<RootId>),
 }
 
-/// Finds a copy of the sample in a reachable root, preferring one that is on
-/// disk. Roots found unreachable are marked offline when no copy is left, so
-/// their samples stop counting as waiting; the next reconcile that reaches
-/// such a root makes it available and queues them again.
+/// Finds a copy of the sample, preferring one that is on disk. Only looks;
+/// whether a root is offline for everyone is up to the scanner.
 fn locate(sh: &Shared, id: SampleId) -> Location {
     let paths = sh.lib.paths_for_sample(id).unwrap_or_default();
     let mut found = None;
-    let mut unreachable = Vec::new();
+    let mut offline = Vec::new();
     for p in paths.into_iter().filter(|p| p.present) {
+        // A root that is being removed is unknown.
         let Ok(Some(root)) = sh.lib.get_root(p.root_id) else {
             continue;
         };
-        if !root.path.is_dir() {
-            unreachable.push(root);
-            continue;
-        }
         let path = root.path.join(&p.rel_path);
-        let on_disk = path.is_file();
-        if on_disk || found.is_none() {
-            found = Some(Location::File {
-                root: root.path,
-                path,
-            });
+        if path.is_file() {
+            return Location::File { root, path };
         }
-        if on_disk {
-            break;
+        if is_offline(&sh.lib, &root).unwrap_or(true) {
+            offline.push(root.id);
+        } else if found.is_none() {
+            found = Some(Location::File { root, path });
         }
     }
-    if let Some(file) = found {
-        return file;
-    }
-    if unreachable.is_empty() {
-        return Location::Gone;
-    }
-    for root in unreachable {
-        if root.state != RootState::Offline {
-            let _ = sh.lib.set_root_state(root.id, RootState::Offline);
+    found.unwrap_or(Location::Unreachable(offline))
+}
+
+/// [`locate`], setting the sample aside when there is no file to read.
+fn locate_or_set_aside(sh: &Shared, id: SampleId) -> Option<(Root, PathBuf)> {
+    match locate(sh, id) {
+        Location::File { root, path } => Some((root, path)),
+        Location::Unreachable(_) => {
+            set_aside(sh, id);
+            None
         }
     }
-    Location::Offline
+}
+
+/// Notes that the sample leaves the queue with its stage undone.
+fn set_aside(sh: &Shared, id: SampleId) {
+    lock(&sh.set_aside).insert(id);
+}
+
+/// Releases a sample to its next stage or out of the queue. One that was set
+/// aside keeps its state and is queued again by the next event that brings it
+/// within reach. It could have come before the sample was released and so
+/// been missed, hence the second look.
+fn finish(sh: &Shared, id: SampleId, next: Option<Stage>) {
+    sh.queue.finish(id, next);
+    if !lock(&sh.set_aside).remove(&id) {
+        return;
+    }
+    match locate(sh, id) {
+        Location::File { .. } => {
+            if let Some(stage) = route_by_state(sh, id) {
+                sh.queue.push(stage, id);
+            }
+        }
+        Location::Unreachable(roots) => {
+            for root in roots {
+                // Once per root, until the scanner has looked at it.
+                if lock(&sh.reported).insert(root) {
+                    if let Some(check) = &*lock(&sh.root_checker) {
+                        check(root);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn describe(sh: &Shared, id: SampleId) -> Option<Stage> {
-    let (root, path) = match locate(sh, id) {
-        Location::File { root, path } => (root, path),
-        Location::Offline => return None,
-        Location::Gone => return route_by_state(sh, id),
-    };
+    let (root, path) = locate_or_set_aside(sh, id)?;
     match analyze_descriptors(&path) {
         Ok(d) => match sh
             .lib
@@ -799,7 +833,10 @@ fn describe(sh: &Shared, id: SampleId) -> Option<Stage> {
                 None
             }
         },
-        Err(e) => fail_unless_offline(sh, id, &root, &e),
+        Err(e) => {
+            fail_unless_offline(sh, id, &root, &e);
+            None
+        }
     }
 }
 

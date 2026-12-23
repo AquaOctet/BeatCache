@@ -18,6 +18,7 @@ pub mod watcher;
 
 use crate::db::{ObserveOutcome, RootId, RootState};
 
+pub(crate) use reconcile::is_offline;
 pub use reconcile::{reconcile_path, reconcile_root, ReconcileReport};
 pub use walker::{is_audio_extension, walk, WalkedFile, AUDIO_EXTENSIONS};
 pub use watcher::{Watcher, DEBOUNCE};
