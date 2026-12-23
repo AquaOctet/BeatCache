@@ -10,10 +10,12 @@ mod query_plans;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
+use std::time::Duration;
 
 use rusqlite::Connection;
 
 use crate::hash::ContentHash;
+use crate::path::RelPath;
 
 pub use migrations::CURRENT_VERSION as SCHEMA_VERSION;
 
@@ -61,9 +63,8 @@ pub struct RootId(pub i64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SampleId(pub i64);
 
-/// Per-root availability (KTD12). `Removed` is part of the state model; the
-/// store drops removed roots' rows rather than keeping them, so it is never
-/// read back from the database.
+/// Per-root availability (KTD12). `Removed` marks a root whose rows are still
+/// being deleted; the store never returns such a root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RootState {
     Available,
@@ -255,6 +256,13 @@ fn register_sqlite_vec() {
 /// and summary queries plus the pipeline's own lookups to overlap.
 const READERS: usize = 4;
 
+/// How long one transaction of a bulk deletion may hold the write connection.
+const PURGE_SLICE: Duration = Duration::from_millis(25);
+
+/// The pause between two of them. A mutex is not fair: without it the next
+/// slice would usually start before a waiting writer wakes up.
+const PURGE_PAUSE: Duration = Duration::from_millis(5);
+
 /// Handle to the library database. One write connection plus a small pool
 /// of read connections on the same file (WAL), each guarded by a mutex so
 /// the handle is `Send + Sync`. Reads never wait behind a write, and a
@@ -353,8 +361,40 @@ impl Library {
     }
 
     /// Removes a root, its path rows, and any samples left without a path.
+    /// The root is gone at once; deleting its rows can take minutes on a
+    /// large library, during which other writes get through.
     pub fn remove_root(&self, id: RootId) -> Result<()> {
-        self.with(|c| queries::remove_root(c, id))
+        self.mark_root_removed(id)?;
+        self.purge_removed_roots(|| true)
+    }
+
+    /// The first half of [`remove_root`](Self::remove_root): the root and its
+    /// files disappear from every listing, and its folder can be added again.
+    pub fn mark_root_removed(&self, id: RootId) -> Result<()> {
+        self.with(|c| queries::mark_root_removed(c, id))
+    }
+
+    /// Deletes what removed roots left behind, including those of an earlier
+    /// session that was closed before it finished. `keep_going` is asked
+    /// between two short transactions; stopping loses nothing.
+    pub fn purge_removed_roots(&self, keep_going: impl Fn() -> bool) -> Result<()> {
+        let roots = self.read(|c| queries::removed_roots(c))?;
+        if roots.is_empty() {
+            return Ok(());
+        }
+        for root in &roots {
+            while self.with(|c| queries::purge_removed_root(c, *root, PURGE_SLICE))? {
+                if !keep_going() {
+                    return Ok(());
+                }
+                std::thread::sleep(PURGE_PAUSE);
+            }
+        }
+        self.purge_orphans()?;
+        for root in &roots {
+            self.with(|c| queries::delete_removed_root(c, *root))?;
+        }
+        Ok(())
     }
 
     pub fn list_roots(&self) -> Result<Vec<Root>> {
@@ -369,10 +409,13 @@ impl Library {
         self.with(|c| queries::set_root_state(c, id, state))
     }
 
-    /// Joins a root's path with a stored relative path.
+    /// Joins a root's path with a stored relative path. Also works for a root
+    /// being removed, so analysis of its files under way ends normally.
     pub fn full_path(&self, root: RootId, rel_path: &str) -> Result<PathBuf> {
-        let root = self.get_root(root)?.ok_or(Error::UnknownRoot(root.0))?;
-        Ok(root.path.join(rel_path))
+        let path = self
+            .read(|c| queries::root_path(c, root))?
+            .ok_or(Error::UnknownRoot(root.0))?;
+        Ok(PathBuf::from(path).join(rel_path))
     }
 
     // -- identity -----------------------------------------------------------
@@ -391,7 +434,16 @@ impl Library {
     /// Deletes samples that have no path rows at all (with their vectors and
     /// corrections). Returns how many were removed.
     pub fn purge_orphans(&self) -> Result<usize> {
-        self.with(queries::purge_orphans)
+        let ids = self.read(|c| queries::orphans(c))?;
+        let (mut next, mut total) = (0, 0);
+        while next < ids.len() {
+            let (seen, deleted) =
+                self.with(|c| queries::purge_orphans(c, &ids[next..], PURGE_SLICE))?;
+            next += seen;
+            total += deleted;
+            std::thread::sleep(PURGE_PAUSE);
+        }
+        Ok(total)
     }
 
     // -- samples ------------------------------------------------------------
@@ -447,6 +499,16 @@ impl Library {
     /// sizes, ordered by path; the scanner's reconcile input.
     pub fn paths_in_scope(&self, root: RootId, scope: &str) -> Result<Vec<StoredPath>> {
         self.read(|c| queries::paths_in_scope(c, root, scope))
+    }
+
+    /// Whether any path in a root was on disk when last looked at.
+    pub fn has_present_paths(&self, root: RootId) -> Result<bool> {
+        self.read(|c| queries::has_present_paths(c, root))
+    }
+
+    /// Stores new spellings (case or Unicode form) of paths already known.
+    pub fn respell_paths(&self, root: RootId, paths: &[&RelPath]) -> Result<()> {
+        self.with(|c| queries::respell_paths(c, root, paths))
     }
 
     /// Present, non-missing samples under a root, optionally filtered by a
@@ -623,7 +685,7 @@ impl Library {
         self.with(|c| queries::set_predictions(c, predictions))
     }
 
-    /// Every present path as `(sample id, relative path)`.
+    /// Every present path outside removed roots as `(sample id, relative path)`.
     pub fn present_paths(&self) -> Result<Vec<(SampleId, String)>> {
         self.read(|c| queries::present_paths(c))
     }
