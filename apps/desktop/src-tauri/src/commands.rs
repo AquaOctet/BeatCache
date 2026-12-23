@@ -10,13 +10,14 @@ use std::sync::Arc;
 
 use engine::analyze::category::{self, CONFIDENCE_FLOOR};
 use engine::analyze::taxonomy::Category;
-use engine::db::{AnalysisState, Library, PathEntry, RootId, Sample, SampleId};
+use engine::db::{AnalysisState, Library, PathEntry, RootId, RootState, Sample, SampleId};
+use engine::scan::Watcher;
 use engine::search::{Filter, Scope, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
 
-use crate::state::{AppState, ProgressEvent};
+use crate::state::{AppState, ProgressEvent, Subscribers};
 
 type AppStateRef<'a> = State<'a, Arc<AppState>>;
 
@@ -332,14 +333,42 @@ fn spawn_reconcile(st: Arc<AppState>, id: RootId) {
     std::thread::Builder::new()
         .name(format!("app-reconcile-{}", id.0))
         .spawn(move || {
-            if let Err(e) = st.watcher.reconcile_now(id) {
-                eprintln!("[app] reconcile of root {} failed: {e}", id.0);
-            }
+            reconcile_and_report(&st.library, &st.subscribers, id, || {
+                scan_and_watch(&st.watcher, id)
+            });
             if let Err(e) = st.handle.enqueue_pending() {
-                eprintln!("[app] enqueue after reconcile failed: {e}");
+                st.subscribers
+                    .report_error(id, format!("Could not queue new samples: {e}"));
             }
         })
         .expect("spawn reconcile thread");
+}
+
+/// `reconcile_now` starts watching the root but drops a failure to do so;
+/// asking again returns it, and is free when the root is already watched.
+fn scan_and_watch(watcher: &Watcher, id: RootId) -> engine::scan::Result<()> {
+    let report = watcher.reconcile_now(id)?;
+    if report.state == RootState::Available {
+        watcher.watch(id)?;
+    }
+    Ok(())
+}
+
+/// Runs a scan of one root and shows a failure in the app, unless the root was
+/// removed in the meantime.
+fn reconcile_and_report(
+    lib: &Library,
+    subscribers: &Subscribers,
+    id: RootId,
+    scan: impl FnOnce() -> engine::scan::Result<()>,
+) {
+    let Err(e) = scan() else { return };
+    let path = match lib.get_root(id) {
+        Ok(None) => return,
+        Ok(Some(root)) => root.path.display().to_string(),
+        Err(_) => format!("root {}", id.0),
+    };
+    subscribers.report_error(id, format!("Could not scan or watch {path}: {e}"));
 }
 
 #[tauri::command]
@@ -434,6 +463,100 @@ pub async fn search(
         })
     })
     .await
+}
+
+/// A row and the index the frontend shows it at.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ListingPosDto {
+    pub index: usize,
+    pub root: i64,
+    pub rel_path: String,
+}
+
+/// Root id and relative path of a listing row.
+type RowPath = (i64, String);
+
+/// Every row of a listing, for a select-all over rows the frontend has not
+/// loaded.
+#[tauri::command]
+pub async fn listing_all(
+    state: AppStateRef<'_>,
+    scope: ScopeDto,
+    filter: FilterDto,
+    sort: SortDto,
+) -> Result<Vec<RowPath>, String> {
+    blocking(&state, move |s| {
+        let (scope, filter) = (scope.to_scope(), filter.to_filter());
+        listing_paths(&s.library, &scope, &filter, sort.to_sort(), 0, ALL_ROWS)
+    })
+    .await
+}
+
+/// Every row between two rows of a listing, both included, for a Shift
+/// selection. `None` when one of the two is no longer in the listing.
+#[tauri::command]
+pub async fn listing_range(
+    state: AppStateRef<'_>,
+    scope: ScopeDto,
+    filter: FilterDto,
+    sort: SortDto,
+    from: ListingPosDto,
+    to: ListingPosDto,
+) -> Result<Option<Vec<RowPath>>, String> {
+    blocking(&state, move |s| {
+        let (scope, filter) = (scope.to_scope(), filter.to_filter());
+        range_paths(&s.library, &scope, &filter, sort.to_sort(), &from, &to)
+    })
+    .await
+}
+
+const ALL_ROWS: usize = i64::MAX as usize;
+
+fn listing_paths(
+    lib: &Library,
+    scope: &Scope,
+    filter: &Filter,
+    sort: Sort,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<RowPath>, String> {
+    let page = lib
+        .search(scope, filter, sort, offset, limit)
+        .map_err(err)?;
+    let paths = page.rows.into_iter().map(|r| (r.root_id.0, r.rel_path));
+    Ok(paths.collect())
+}
+
+fn range_paths(
+    lib: &Library,
+    scope: &Scope,
+    filter: &Filter,
+    sort: Sort,
+    from: &ListingPosDto,
+    to: &ListingPosDto,
+) -> Result<Option<Vec<RowPath>>, String> {
+    let is = |row: Option<&RowPath>, pos: &ListingPosDto| {
+        row.is_some_and(|(root, path)| *root == pos.root && *path == pos.rel_path)
+    };
+    let (first, last) = if from.index <= to.index {
+        (from, to)
+    } else {
+        (to, from)
+    };
+    let count = last.index - first.index + 1;
+    let rows = listing_paths(lib, scope, filter, sort, first.index, count)?;
+    if is(rows.first(), first) && is(rows.last(), last) {
+        return Ok(Some(rows));
+    }
+    // A scan moved the rows since they were shown: find both ends again.
+    let mut all = listing_paths(lib, scope, filter, sort, 0, ALL_ROWS)?;
+    let find = |pos| all.iter().position(|row| is(Some(row), pos));
+    let (Some(a), Some(b)) = (find(first), find(last)) else {
+        return Ok(None);
+    };
+    all.truncate(a.max(b) + 1);
+    Ok(Some(all.split_off(a.min(b))))
 }
 
 /// "N of M analyzed in this scope" (missing samples excluded).
@@ -711,6 +834,144 @@ mod tests {
         assert_eq!(filter.text, None);
         let f: FilterDto = serde_json::from_str(r#"{"showMissing":true}"#).unwrap();
         assert!(f.to_filter().includes_missing());
+    }
+
+    fn pos(index: usize, rel_path: &str) -> ListingPosDto {
+        ListingPosDto {
+            index,
+            root: 1,
+            rel_path: rel_path.into(),
+        }
+    }
+
+    #[test]
+    fn listing_range_returns_every_row_between_two_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let root = lib.add_root(dir.path()).unwrap();
+        let add = |name: &str| {
+            lib.observe(&engine::db::Observation {
+                root,
+                rel_path: name,
+                hash: engine::hash::content_hash_bytes(name.as_bytes()),
+                mtime: 0,
+            })
+            .unwrap();
+        };
+        let names: Vec<String> = (0..500).map(|i| format!("s-{i:03}.wav")).collect();
+        names.iter().for_each(|n| add(n));
+        let range = |sort, from: &ListingPosDto, to: &ListingPosDto| {
+            range_paths(&lib, &Scope::Library, &Filter::default(), sort, from, to)
+        };
+        let path = Sort::default();
+        let expected: Vec<(i64, String)> = names[10..=450]
+            .iter()
+            .map(|n| (root.0, n.clone()))
+            .collect();
+        assert_eq!(root.0, 1);
+
+        let (a, b) = (pos(10, "s-010.wav"), pos(450, "s-450.wav"));
+        assert_eq!(range(path, &a, &b).unwrap().unwrap(), expected);
+        assert_eq!(range(path, &b, &a).unwrap().unwrap(), expected);
+
+        // Rows were added ahead after the frontend loaded the listing.
+        add("a.wav");
+        assert_eq!(range(path, &a, &b).unwrap().unwrap(), expected);
+        // The same rows under another order.
+        let down = Sort::new(SortKey::Path, true);
+        let mut reversed = expected.clone();
+        reversed.reverse();
+        assert_eq!(range(down, &b, &a).unwrap().unwrap(), reversed);
+
+        assert_eq!(range(path, &a, &pos(450, "gone.wav")).unwrap(), None);
+
+        let all = |filter: &Filter| {
+            listing_paths(&lib, &Scope::Library, filter, path, 0, ALL_ROWS).unwrap()
+        };
+        assert_eq!(all(&Filter::default()).len(), 501);
+        let filter = Filter {
+            text: Some("s-01".into()),
+            ..Default::default()
+        };
+        assert_eq!(all(&filter), expected[..10]);
+    }
+
+    /// Runs `scan` for a new root and returns the messages the frontend gets.
+    fn reported(
+        lib: &Library,
+        id: RootId,
+        scan: impl FnOnce() -> engine::scan::Result<()>,
+    ) -> Vec<String> {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscribers = Subscribers::default();
+        let sink = Arc::clone(&sent);
+        subscribers.add(Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(json) = body else {
+                panic!("expected JSON");
+            };
+            let event: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(event["kind"], "scan");
+            assert_eq!(event["events"][0]["type"], "error");
+            let message = event["events"][0]["message"].as_str().unwrap().to_string();
+            sink.lock().unwrap().push(message);
+            Ok(())
+        }));
+        reconcile_and_report(lib, &subscribers, id, scan);
+        let sent = sent.lock().unwrap().clone();
+        sent
+    }
+
+    #[test]
+    fn a_failed_scan_is_shown_unless_the_root_was_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let id = lib.add_root(dir.path()).unwrap();
+        let fail = || Err(engine::scan::Error::Stopped);
+
+        assert!(reported(&lib, id, || Ok(())).is_empty());
+        let shown = reported(&lib, id, fail);
+        assert_eq!(shown.len(), 1);
+        assert!(
+            shown[0].contains(&*dir.path().to_string_lossy()),
+            "{shown:?}"
+        );
+
+        lib.remove_root(id).unwrap();
+        assert!(reported(&lib, id, fail).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_root_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let samples = dir.path().join("samples");
+        std::fs::create_dir(&samples).unwrap();
+        let lib = Arc::new(Library::open(&dir.path().join("library.db")).unwrap());
+        let id = lib.add_root(&samples).unwrap();
+        let (watcher, _events) = Watcher::start(Arc::clone(&lib)).unwrap();
+        let deny = |mode| {
+            std::fs::set_permissions(&samples, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        deny(0o000);
+        // Root (as in the Linux container) can read it anyway.
+        let readable = std::fs::read_dir(&samples).is_ok();
+        let shown = reported(&lib, id, || scan_and_watch(&watcher, id));
+        deny(0o755);
+        assert_eq!(shown.is_empty(), readable, "{shown:?}");
+        assert!(reported(&lib, id, || scan_and_watch(&watcher, id)).is_empty());
+        assert_eq!(watcher.watched(), vec![id]);
+    }
+
+    /// The names the filter bar offers are the ones the engine stores.
+    #[test]
+    fn key_filter_names_match_the_engine() {
+        use stratum_dsp::analysis::result::Key;
+        let offered: HashMap<String, Vec<String>> =
+            serde_json::from_str(include_str!("../../src/lib/keys.json")).unwrap();
+        let stored = |key: fn(u32) -> Key| (0..12).map(|i| key(i).name()).collect::<Vec<_>>();
+        assert_eq!(offered["major"], stored(Key::Major));
+        assert_eq!(offered["minor"], stored(Key::Minor));
     }
 
     #[test]

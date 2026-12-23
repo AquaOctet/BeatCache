@@ -36,11 +36,15 @@ const noop = () => {};
 const baseProps = {
   categories: [{ id: "kick", name: "Kick" }, { id: "snare", name: "Snare" }],
   roots: new Map([[1, { id: 1, path: "/tmp/lib", state: "available" as const }]]),
-  selected: new Set<number>(),
-  focusedId: null,
+  selected: new Set<string>(),
+  focusedKey: null,
   sort: { key: "path" as const, descending: false },
   onSortChange: noop,
   onSelect: noop,
+  onSelectRange: noop,
+  onSelectAll: noop,
+  currentSelection: () => new Set<string>(),
+  onDrag: () => Promise.resolve(),
   onCorrect: noop,
   onAnalyzeNow: noop,
   onRetrain: noop,
@@ -88,7 +92,7 @@ describe("SampleList", () => {
 
   it("starts a drag only after the pointer moves, never on a plain click", () => {
     const rows = makeRows(5);
-    const onDrag = vi.fn();
+    const onDrag = vi.fn(() => Promise.resolve());
     const onSelect = vi.fn();
     render(
       <SampleList
@@ -115,7 +119,7 @@ describe("SampleList", () => {
     expect(onDrag).not.toHaveBeenCalled();
     fireEvent.pointerMove(window, { buttons: 1, clientX: 120, clientY: 60 });
     expect(onDrag).toHaveBeenCalledTimes(1);
-    expect(onDrag).toHaveBeenCalledWith(["/tmp/lib/Drums/sample-1.wav"]);
+    expect(onDrag).toHaveBeenCalledWith(["/tmp/lib/Drums/sample-1.wav"], expect.any(Number));
     // One drag per press.
     fireEvent.pointerMove(window, { buttons: 1, clientX: 140, clientY: 70 });
     expect(onDrag).toHaveBeenCalledTimes(1);

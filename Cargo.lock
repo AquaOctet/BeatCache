@@ -904,13 +904,16 @@ dependencies = [
  "drag",
  "engine",
  "gtk",
+ "objc2-app-kit",
  "serde",
  "serde_json",
+ "stratum-dsp",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-drag",
  "tauri-plugin-opener",
+ "tempfile",
  "windows 0.52.0",
 ]
 

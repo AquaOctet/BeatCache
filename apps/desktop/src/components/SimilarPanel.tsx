@@ -1,21 +1,26 @@
-// Similar sounds (R14, AE10): ranked neighbors of the focused sample within
-// the current folder scope or the whole library. When the reference has no
-// vector yet the query is unavailable and "analyze now" moves it to the
+// Similar sounds (R14, AE10): ranked neighbors of the reference within the
+// current folder scope or the whole library. Previewing a neighbor keeps the
+// reference and its ranking (F3). When the reference has no vector yet the query is unavailable and "analyze now" moves it to the
 // front of the queue.
 
 import { useEffect, useState } from "react";
 import { api, type Root, type SampleDetail, type SampleRow, type Scope, type SimilarResult } from "../lib/api";
 import { absolutePath } from "../lib/api";
-import { useFileDrag } from "../lib/useFileDrag";
+import { useFileDrag, type OnDrag } from "../lib/useFileDrag";
 import { formatDuration } from "./SampleList";
 
 export interface SimilarPanelProps {
   reference: SampleRow | null;
+  /** The sample shown in the waveform; highlighted if it is a neighbor. */
+  currentId: number | null;
   scope: Scope;
   roots: Map<number, Root>;
   /** Bumped when analysis progress arrives so a pending reference refreshes. */
   refreshTick: number;
   onPreview: (row: SampleRow) => void;
+  /** Ranks against this neighbor from now on. */
+  onUseAsReference: (row: SampleRow) => void;
+  onDrag: OnDrag;
   onAnalyzeNow: (sampleId: number) => void;
 }
 
@@ -24,8 +29,18 @@ const K = 50;
  * keys does not run a library-wide search for every sample passed. */
 const SETTLE_MS = 200;
 
-export default function SimilarPanel({ reference, scope, roots, refreshTick, onPreview, onAnalyzeNow }: SimilarPanelProps) {
-  const armDrag = useFileDrag();
+export default function SimilarPanel({
+  reference,
+  currentId,
+  scope,
+  roots,
+  refreshTick,
+  onPreview,
+  onUseAsReference,
+  onDrag,
+  onAnalyzeNow,
+}: SimilarPanelProps) {
+  const { arm: armDrag } = useFileDrag(onDrag);
   const [wholeLibrary, setWholeLibrary] = useState(false);
   const [detail, setDetail] = useState<SampleDetail | null>(null);
   const [result, setResult] = useState<SimilarResult | null>(null);
@@ -133,12 +148,13 @@ export default function SimilarPanel({ reference, scope, roots, refreshTick, onP
               {result.neighbors.map(({ row, distance }) => (
                 <li
                   key={row.sampleId}
-                  className="similar-row"
+                  className={`similar-row${row.sampleId === currentId ? " current" : ""}`}
+                  aria-current={row.sampleId === currentId}
                   onPointerDown={(e) => {
-                    if (e.button !== 0) return;
+                    if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
                     onPreview(row);
                     const p = absolutePath(roots, row);
-                    if (p) armDrag(e, [p]);
+                    if (p) armDrag(e, () => [p]);
                   }}
                   title={row.relPath}
                 >
@@ -146,6 +162,15 @@ export default function SimilarPanel({ reference, scope, roots, refreshTick, onP
                   <span className="muted">{row.category ?? ""}</span>
                   <span className="muted">{formatDuration(row.duration)}</span>
                   <span className="muted distance">{distance.toFixed(3)}</span>
+                  <button
+                    type="button"
+                    className="mini"
+                    title="Find sounds similar to this one"
+                    aria-label={`Use ${row.name} as the reference`}
+                    onClick={() => onUseAsReference(row)}
+                  >
+                    ≈
+                  </button>
                 </li>
               ))}
             </ul>

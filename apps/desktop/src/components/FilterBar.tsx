@@ -2,6 +2,8 @@
 // flag, BPM / key / duration / loudness ranges, and the show-missing toggle.
 // The state lives in App so it survives folder and root changes.
 
+import { useState } from "react";
+import KEYS from "../lib/keys.json";
 import { emptyFilter, isFilterActive, type Category, type FilterState, type Range, type ScopeSummary } from "../lib/api";
 
 export interface FilterBarProps {
@@ -11,7 +13,7 @@ export interface FilterBarProps {
   onChange: (filter: FilterState) => void;
 }
 
-const KEYS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const MODES = ["major", "minor"] as const;
 
 function RangeInput({
   label,
@@ -50,6 +52,8 @@ function RangeInput({
 }
 
 export default function FilterBar({ filter, categories, summary, onChange }: FilterBarProps) {
+  /** Which twelve keys are shown; keys of both modes can be on at once. */
+  const [mode, setMode] = useState<(typeof MODES)[number]>("major");
   const set = (patch: Partial<FilterState>) => onChange({ ...filter, ...patch });
   const toggleIn = (list: string[], id: string) =>
     list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
@@ -98,7 +102,24 @@ export default function FilterBar({ filter, categories, summary, onChange }: Fil
         <RangeInput label="Duration (s)" value={filter.duration} step={0.1} onChange={(duration) => set({ duration })} />
         <RangeInput label="LUFS" value={filter.loudness} step={1} onChange={(loudness) => set({ loudness })} />
         <div className="chips keys" role="group" aria-label="Keys">
-          {KEYS.map((k) => (
+          <span className="key-modes">
+            {MODES.map((m) => {
+              const on = KEYS[m].filter((k) => filter.keys.includes(k));
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  className={`mini${m === mode ? " active" : ""}${on.length > 0 ? " has-keys" : ""}`}
+                  aria-pressed={m === mode}
+                  title={on.length > 0 ? `Show ${m} keys (filtering by ${on.join(", ")})` : `Show ${m} keys`}
+                  onClick={() => setMode(m)}
+                >
+                  {m}
+                </button>
+              );
+            })}
+          </span>
+          {KEYS[mode].map((k) => (
             <button
               key={k}
               type="button"

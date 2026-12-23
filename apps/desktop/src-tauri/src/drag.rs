@@ -13,7 +13,14 @@
 //! (drag-rs issue #94 describes the wedge this guards against). Linux uses
 //! its own GTK drag, see [`crate::drag_linux`].
 
-use std::{path::PathBuf, sync::mpsc, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::Instant,
+};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Runtime, Window};
@@ -33,7 +40,92 @@ struct DragResult {
     elapsed_ms: u128,
 }
 
-/// Starts a native file drag for `paths` (one or many). Must be invoked
+/// Most files one drag may carry. macOS prepares every file on the main
+/// thread, about 0.15 ms each, and the window stands still meanwhile. Same as
+/// MAX_DRAG_FILES in the frontend's api.ts.
+const MAX_FILES: usize = 2000;
+
+/// What [`start_drag`] tells the frontend.
+#[derive(Serialize, Debug)]
+pub struct DragStarted {
+    /// Files being dragged; 0 when the press ended before the start.
+    count: usize,
+    /// Requested files that are not on disk and were left out.
+    skipped: Vec<String>,
+}
+
+/// Splits `paths` into the files that can be dragged and the ones that are
+/// gone (deleted since they were listed, or on an unplugged drive). An error
+/// when nothing is left to drag, or for more than [`MAX_FILES`].
+fn split_existing(paths: Vec<String>) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+    if paths.len() > MAX_FILES {
+        return Err(format!(
+            "{} files are selected, and at most {MAX_FILES} can be dragged at once",
+            paths.len()
+        ));
+    }
+    let (found, skipped): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| {
+        let p = Path::new(p);
+        p.is_absolute() && p.is_file()
+    });
+    if found.is_empty() {
+        return Err(match skipped.as_slice() {
+            [] => "no files to drag".into(),
+            [one] => format!("file not found: {one}"),
+            [first, ..] => format!("none of the {} files was found: {first}, …", skipped.len()),
+        });
+    }
+    Ok((found.into_iter().map(PathBuf::from).collect(), skipped))
+}
+
+/// The highest press that has ended. The frontend numbers its presses upwards,
+/// so a drag request of this press or an earlier one is out of date, in
+/// whichever order the two commands arrive.
+#[derive(Default)]
+struct EndedPresses(AtomicU64);
+
+impl EndedPresses {
+    fn end(&self, press: u64) {
+        self.0.fetch_max(press, Ordering::SeqCst);
+    }
+
+    fn has_ended(&self, press: u64) -> bool {
+        press <= self.0.load(Ordering::SeqCst)
+    }
+}
+
+static ENDED: EndedPresses = EndedPresses(AtomicU64::new(0));
+
+/// Calls off the drag of a press that has ended, if it has not started yet:
+/// checking the files can take long on a sleeping drive, and the drag must not
+/// start under a later press.
+#[tauri::command]
+pub fn cancel_drag(press: u64) {
+    ENDED.end(press);
+}
+
+/// Whether the primary mouse button is down now. The user may have let go
+/// while the files were checked, and a drag started then would hang on the
+/// pointer until the next click. Must run on the main thread.
+#[cfg(target_os = "macos")]
+fn button_held<R: Runtime>(_: &Window<R>) -> bool {
+    objc2_app_kit::NSEvent::pressedMouseButtons() & 1 != 0
+}
+
+#[cfg(target_os = "linux")]
+fn button_held<R: Runtime>(window: &Window<R>) -> bool {
+    window
+        .gtk_window()
+        .map_or(true, |w| crate::drag_linux::button_held(&w))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn button_held<R: Runtime>(_: &Window<R>) -> bool {
+    true
+}
+
+/// Starts a native file drag for `paths` (one or many), without the files
+/// that are not on disk. Must be invoked
 /// while the mouse button is held (from a pointer-down or pointer-move
 /// handler); macOS needs the live mouse session to attach the dragging
 /// session to.
@@ -42,16 +134,9 @@ pub async fn start_drag<R: Runtime>(
     app: AppHandle<R>,
     window: Window<R>,
     paths: Vec<String>,
-) -> Result<usize, String> {
-    if paths.is_empty() {
-        return Err("no paths given".into());
-    }
-    let files: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    for f in &files {
-        if !f.is_absolute() || !f.is_file() {
-            return Err(format!("not an absolute existing file: {}", f.display()));
-        }
-    }
+    press: u64,
+) -> Result<DragStarted, String> {
+    let (files, skipped) = split_existing(paths)?;
     let count = files.len();
     let started = Instant::now();
     eprintln!("[drag] starting drag of {count} file(s)");
@@ -64,9 +149,13 @@ pub async fn start_drag<R: Runtime>(
     #[cfg(not(windows))]
     drop(end_rx);
 
-    let (started_tx, started_rx) = mpsc::channel::<Result<(), String>>();
+    let (started_tx, started_rx) = mpsc::channel::<Result<bool, String>>();
     let emitter = window.clone();
     app.run_on_main_thread(move || {
+        if ENDED.has_ended(press) || !button_held(&window) {
+            let _ = started_tx.send(Ok(false));
+            return;
+        }
         let on_end = move |result: String, x: i32, y: i32| {
             let _ = end_tx.send(());
             let payload = DragResult {
@@ -97,14 +186,21 @@ pub async fn start_drag<R: Runtime>(
             drag::Options::default(),
         )
         .map_err(|e| e.to_string());
-        let _ = started_tx.send(r);
+        let _ = started_tx.send(r.map(|()| true));
     })
     .map_err(|e| e.to_string())?;
 
-    started_rx
+    let dragging = started_rx
         .recv()
         .map_err(|_| "main thread dropped the drag request".to_string())??;
-    Ok(count)
+    if !dragging {
+        eprintln!("[drag] the press ended before the drag could start");
+        return Ok(DragStarted {
+            count: 0,
+            skipped: Vec::new(),
+        });
+    }
+    Ok(DragStarted { count, skipped })
 }
 
 /// Windows-only watchdog for the modal `DoDragDrop` loop (drag-rs #94): if the
@@ -159,5 +255,54 @@ mod watchdog {
                 inputs.len()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drag_ends_with_its_press_in_either_order() {
+        let ended = EndedPresses::default();
+        assert!(!ended.has_ended(7));
+        ended.end(7);
+        assert!(ended.has_ended(7) && ended.has_ended(6));
+        // The next press is not affected, also by a late end of an older one.
+        ended.end(5);
+        assert!(!ended.has_ended(8) && ended.has_ended(7));
+    }
+
+    #[test]
+    fn missing_files_are_left_out_and_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        // Names that need care elsewhere in the drag must pass unchanged.
+        let (a, b, gone) = (path("a kick.wav"), path("bass C#.wav"), path("gone.wav"));
+        std::fs::write(&a, b"").unwrap();
+        std::fs::write(&b, b"").unwrap();
+
+        let (files, skipped) = split_existing(vec![
+            a.clone(),
+            gone.clone(),
+            b.clone(),
+            "a kick.wav".into(),
+        ])
+        .unwrap();
+        assert_eq!(files, [PathBuf::from(a), PathBuf::from(b)]);
+        assert_eq!(skipped, [gone.clone(), "a kick.wav".into()]);
+
+        assert!(split_existing(vec![gone.clone()])
+            .unwrap_err()
+            .contains(&gone));
+        assert!(split_existing(Vec::new()).is_err());
+
+        let too_many = split_existing(vec![path("a kick.wav"); MAX_FILES + 1]).unwrap_err();
+        assert!(
+            too_many.contains("2001") && too_many.contains("2000"),
+            "{too_many}"
+        );
+        let (files, _) = split_existing(vec![path("a kick.wav"); MAX_FILES]).unwrap();
+        assert_eq!(files.len(), MAX_FILES);
     }
 }

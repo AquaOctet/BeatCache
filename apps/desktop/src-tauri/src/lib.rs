@@ -87,6 +87,10 @@ pub fn run() {
         .plugin(tauri_plugin_drag::init())
         .setup(|app| {
             start_engine(app.handle())?;
+            #[cfg(target_os = "linux")]
+            for window in app.webview_windows().values() {
+                drag_linux::watch_presses(&window.gtk_window()?);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -98,6 +102,8 @@ pub fn run() {
             commands::rescan_all,
             commands::folder_tree,
             commands::search,
+            commands::listing_all,
+            commands::listing_range,
             commands::scope_summary,
             commands::similar,
             commands::sample_detail,
@@ -111,7 +117,8 @@ pub fn run() {
             commands::retrain,
             commands::analyze_now,
             commands::subscribe_progress,
-            drag::start_drag
+            drag::start_drag,
+            drag::cancel_drag
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

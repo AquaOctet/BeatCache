@@ -8,11 +8,12 @@ import { api, type FailedSample, type Root, type RootProgress } from "../lib/api
 export interface ProgressBarProps {
   progress: RootProgress[];
   roots: Map<number, Root>;
-  /** Last scanner error, if any. */
+  /** Last error or notice from anywhere in the app, if any. */
   lastError: string | null;
+  onDismissError: () => void;
 }
 
-export default function ProgressBar({ progress, roots, lastError }: ProgressBarProps) {
+export default function ProgressBar({ progress, roots, lastError, onDismissError }: ProgressBarProps) {
   const [showFailed, setShowFailed] = useState(false);
   const [failed, setFailed] = useState<FailedSample[]>([]);
 
@@ -69,7 +70,14 @@ export default function ProgressBar({ progress, roots, lastError }: ProgressBarP
             ))}
           </span>
         )}
-        {lastError && <span className="error-text">{lastError}</span>}
+        {lastError && (
+          <span className="error-text">
+            {lastError}{" "}
+            <button type="button" className="mini" onClick={onDismissError} aria-label="Dismiss message">
+              ✕
+            </button>
+          </span>
+        )}
       </div>
       {showFailed && (
         <ul className="failed-list">
