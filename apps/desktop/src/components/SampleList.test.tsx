@@ -42,6 +42,8 @@ const baseProps = {
   onSortChange: noop,
   onSelect: noop,
   onSelectRange: noop,
+  onSelectAll: noop,
+  settledSelection: () => Promise.resolve(null),
   onDrag: noop,
   onCorrect: noop,
   onAnalyzeNow: noop,

@@ -8,17 +8,20 @@ import { useCallback, useEffect, useRef } from "react";
 /** Pointer travel, in pixels, before a press on a row becomes a drag. */
 const DRAG_THRESHOLD = 5;
 
+/** Files to drag, once they are known; `null` starts no drag. */
+export type DragPaths = string[] | null | Promise<string[] | null>;
+
 interface Press {
   x: number;
   y: number;
   /** Called once if the press becomes a drag. */
-  paths: () => string[];
+  paths: () => DragPaths;
   /** Called if the button is released first. */
   onClick?: () => void;
 }
 
 /** Returns a function that arms a drag from a pointer-down. */
-export function useFileDrag(onDrag: (paths: string[]) => void) {
+export function useFileDrag(onDrag: (paths: DragPaths) => void) {
   const pending = useRef<Press | null>(null);
 
   useEffect(() => {
@@ -52,7 +55,7 @@ export function useFileDrag(onDrag: (paths: string[]) => void) {
     };
   }, [onDrag]);
 
-  return useCallback((e: { clientX: number; clientY: number }, paths: () => string[], onClick?: () => void) => {
+  return useCallback((e: { clientX: number; clientY: number }, paths: () => DragPaths, onClick?: () => void) => {
     pending.current = { x: e.clientX, y: e.clientY, paths, onClick };
   }, []);
 }

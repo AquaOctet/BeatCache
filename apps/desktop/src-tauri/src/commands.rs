@@ -474,8 +474,27 @@ pub struct ListingPosDto {
     pub rel_path: String,
 }
 
-/// Root and relative path of every row between two rows of a listing, both
-/// included, for a Shift selection over rows the frontend has not loaded.
+/// Root id and relative path of a listing row.
+type RowPath = (i64, String);
+
+/// Every row of a listing, for a select-all over rows the frontend has not
+/// loaded.
+#[tauri::command]
+pub async fn listing_all(
+    state: AppStateRef<'_>,
+    scope: ScopeDto,
+    filter: FilterDto,
+    sort: SortDto,
+) -> Result<Vec<RowPath>, String> {
+    blocking(&state, move |s| {
+        let (scope, filter) = (scope.to_scope(), filter.to_filter());
+        listing_paths(&s.library, &scope, &filter, sort.to_sort(), 0, ALL_ROWS)
+    })
+    .await
+}
+
+/// Every row between two rows of a listing, both included, for a Shift
+/// selection. `None` when one of the two is no longer in the listing.
 #[tauri::command]
 pub async fn listing_range(
     state: AppStateRef<'_>,
@@ -484,18 +503,29 @@ pub async fn listing_range(
     sort: SortDto,
     from: ListingPosDto,
     to: ListingPosDto,
-) -> Result<Vec<(i64, String)>, String> {
+) -> Result<Option<Vec<RowPath>>, String> {
     blocking(&state, move |s| {
-        range_paths(
-            &s.library,
-            &scope.to_scope(),
-            &filter.to_filter(),
-            sort.to_sort(),
-            &from,
-            &to,
-        )
+        let (scope, filter) = (scope.to_scope(), filter.to_filter());
+        range_paths(&s.library, &scope, &filter, sort.to_sort(), &from, &to)
     })
     .await
+}
+
+const ALL_ROWS: usize = i64::MAX as usize;
+
+fn listing_paths(
+    lib: &Library,
+    scope: &Scope,
+    filter: &Filter,
+    sort: Sort,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<RowPath>, String> {
+    let page = lib
+        .search(scope, filter, sort, offset, limit)
+        .map_err(err)?;
+    let paths = page.rows.into_iter().map(|r| (r.root_id.0, r.rel_path));
+    Ok(paths.collect())
 }
 
 fn range_paths(
@@ -505,18 +535,8 @@ fn range_paths(
     sort: Sort,
     from: &ListingPosDto,
     to: &ListingPosDto,
-) -> Result<Vec<(i64, String)>, String> {
-    let paths = |offset: usize, limit: usize| -> Result<Vec<(i64, String)>, String> {
-        let page = lib
-            .search(scope, filter, sort, offset, limit)
-            .map_err(err)?;
-        Ok(page
-            .rows
-            .into_iter()
-            .map(|r| (r.root_id.0, r.rel_path))
-            .collect())
-    };
-    let is = |row: Option<&(i64, String)>, pos: &ListingPosDto| {
+) -> Result<Option<Vec<RowPath>>, String> {
+    let is = |row: Option<&RowPath>, pos: &ListingPosDto| {
         row.is_some_and(|(root, path)| *root == pos.root && *path == pos.rel_path)
     };
     let (first, last) = if from.index <= to.index {
@@ -524,18 +544,19 @@ fn range_paths(
     } else {
         (to, from)
     };
-    let rows = paths(first.index, last.index - first.index + 1)?;
+    let count = last.index - first.index + 1;
+    let rows = listing_paths(lib, scope, filter, sort, first.index, count)?;
     if is(rows.first(), first) && is(rows.last(), last) {
-        return Ok(rows);
+        return Ok(Some(rows));
     }
     // A scan moved the rows since they were shown: find both ends again.
-    let mut all = paths(0, i64::MAX as usize)?;
+    let mut all = listing_paths(lib, scope, filter, sort, 0, ALL_ROWS)?;
     let find = |pos| all.iter().position(|row| is(Some(row), pos));
     let (Some(a), Some(b)) = (find(first), find(last)) else {
-        return Err("The list changed while selecting. Please select the range again.".into());
+        return Ok(None);
     };
     all.truncate(a.max(b) + 1);
-    Ok(all.split_off(a.min(b)))
+    Ok(Some(all.split_off(a.min(b))))
 }
 
 /// "N of M analyzed in this scope" (missing samples excluded).
@@ -850,19 +871,29 @@ mod tests {
         assert_eq!(root.0, 1);
 
         let (a, b) = (pos(10, "s-010.wav"), pos(450, "s-450.wav"));
-        assert_eq!(range(path, &a, &b).unwrap(), expected);
-        assert_eq!(range(path, &b, &a).unwrap(), expected);
+        assert_eq!(range(path, &a, &b).unwrap().unwrap(), expected);
+        assert_eq!(range(path, &b, &a).unwrap().unwrap(), expected);
 
         // Rows were added ahead after the frontend loaded the listing.
         add("a.wav");
-        assert_eq!(range(path, &a, &b).unwrap(), expected);
+        assert_eq!(range(path, &a, &b).unwrap().unwrap(), expected);
         // The same rows under another order.
         let down = Sort::new(SortKey::Path, true);
         let mut reversed = expected.clone();
         reversed.reverse();
-        assert_eq!(range(down, &b, &a).unwrap(), reversed);
+        assert_eq!(range(down, &b, &a).unwrap().unwrap(), reversed);
 
-        assert!(range(path, &a, &pos(450, "gone.wav")).is_err());
+        assert_eq!(range(path, &a, &pos(450, "gone.wav")).unwrap(), None);
+
+        let all = |filter: &Filter| {
+            listing_paths(&lib, &Scope::Library, filter, path, 0, ALL_ROWS).unwrap()
+        };
+        assert_eq!(all(&Filter::default()).len(), 501);
+        let filter = Filter {
+            text: Some("s-01".into()),
+            ..Default::default()
+        };
+        assert_eq!(all(&filter), expected[..10]);
     }
 
     /// Runs `scan` for a new root and returns the messages the frontend gets.

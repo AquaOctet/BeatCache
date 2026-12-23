@@ -44,6 +44,12 @@ export interface Page {
   total: number;
 }
 
+export interface ListingQuery {
+  scope: Scope;
+  filter: FilterState;
+  sort: Sort;
+}
+
 /** A row and where it stands in the listing. */
 export interface ListingPos {
   index: number;
@@ -218,6 +224,8 @@ export function isFilterActive(f: FilterState): boolean {
   );
 }
 
+const toKeys = (paths: [number, string][]) => paths.map(([rootId, relPath]) => rowKey({ rootId, relPath }));
+
 export const api = {
   engineVersion: () => invoke<string>("engine_version"),
 
@@ -233,17 +241,21 @@ export const api = {
   search: (scope: Scope, filter: FilterState, sort: Sort, offset: number, limit: number) =>
     invoke<Page>("search", { scope, filter: toEngineFilter(filter), sort, offset, limit }),
 
-  /** Keys (see `rowKey`) of every row from `from` to `to`, loaded or not. */
-  listingRange: async (scope: Scope, filter: FilterState, sort: Sort, from: ListingPos, to: ListingPos) => {
+  /** Keys (see `rowKey`) of every row of the listing. */
+  listingAll: async ({ scope, filter, sort }: ListingQuery) =>
+    toKeys(await invoke<[number, string][]>("listing_all", { scope, filter: toEngineFilter(filter), sort })),
+
+  /** Keys of every row from `from` to `to`; null when one of them is gone. */
+  listingRange: async ({ scope, filter, sort }: ListingQuery, from: ListingPos, to: ListingPos) => {
     const pos = ({ index, row }: ListingPos) => ({ index, root: row.rootId, relPath: row.relPath });
-    const paths = await invoke<[number, string][]>("listing_range", {
+    const paths = await invoke<[number, string][] | null>("listing_range", {
       scope,
       filter: toEngineFilter(filter),
       sort,
       from: pos(from),
       to: pos(to),
     });
-    return paths.map(([rootId, relPath]) => rowKey({ rootId, relPath }));
+    return paths && toKeys(paths);
   },
 
   scopeSummary: (scope: Scope) => invoke<ScopeSummary>("scope_summary", { scope }),

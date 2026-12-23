@@ -98,6 +98,7 @@ pub fn run() {
             commands::rescan_all,
             commands::folder_tree,
             commands::search,
+            commands::listing_all,
             commands::listing_range,
             commands::scope_summary,
             commands::similar,

@@ -6,7 +6,7 @@
 import { useEffect, useState } from "react";
 import { api, type Root, type SampleDetail, type SampleRow, type Scope, type SimilarResult } from "../lib/api";
 import { absolutePath } from "../lib/api";
-import { useFileDrag } from "../lib/useFileDrag";
+import { useFileDrag, type DragPaths } from "../lib/useFileDrag";
 import { formatDuration } from "./SampleList";
 
 export interface SimilarPanelProps {
@@ -20,7 +20,7 @@ export interface SimilarPanelProps {
   onPreview: (row: SampleRow) => void;
   /** Ranks against this neighbor from now on. */
   onUseAsReference: (row: SampleRow) => void;
-  onDrag: (paths: string[]) => void;
+  onDrag: (paths: DragPaths) => void;
   onAnalyzeNow: (sampleId: number) => void;
 }
 

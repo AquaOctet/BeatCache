@@ -15,7 +15,7 @@ import {
   type Sort,
   type SortKey,
 } from "../lib/api";
-import { useFileDrag } from "../lib/useFileDrag";
+import { useFileDrag, type DragPaths } from "../lib/useFileDrag";
 
 export interface SampleListProps {
   /**
@@ -29,7 +29,7 @@ export interface SampleListProps {
   /** Keys of the selected rows and of the focused one, see `rowKey`. */
   selected: Set<string>;
   focusedKey: string | null;
-  /** A range selection is waiting for rows that are not loaded. */
+  /** A range or the whole listing is being looked up by the engine. */
   selecting?: boolean;
   sort: Sort;
   loading?: boolean;
@@ -37,8 +37,18 @@ export interface SampleListProps {
   /** New selection; `focused === null` leaves the focus where it is, and
    * `autoPlay` asks the app to preview the focused sample. */
   onSelect: (selected: Set<string>, focused: SampleRow | null, autoPlay: boolean) => void;
-  /** Adds a range that contains rows not loaded yet to `selected`. */
-  onSelectRange: (selected: Set<string>, from: ListingPos, to: ListingPos, autoPlay: boolean) => void;
+  /** Adds the rows from `from` to `to` to `selected`. If `from` is no longer
+   * in the listing only `to` is selected, and `onRestart` is called. */
+  onSelectRange: (
+    selected: Set<string>,
+    from: ListingPos,
+    to: ListingPos,
+    autoPlay: boolean,
+    onRestart: () => void,
+  ) => void;
+  onSelectAll: () => void;
+  /** The selection once no lookup is running; null if the lookup failed. */
+  settledSelection: () => Promise<Set<string> | null>;
   /** First and last row index currently rendered; the app loads those rows. */
   onVisibleRange?: (start: number, end: number) => void;
   onCorrect: (sampleId: number, category: string | null) => void;
@@ -48,7 +58,7 @@ export interface SampleListProps {
   retraining?: boolean;
   onStop: () => void;
   /** Starts the native drag; the pointer is moving with the button held. */
-  onDrag: (paths: string[]) => void;
+  onDrag: (paths: DragPaths) => void;
   /** Scroll viewport size before layout; used by tests under jsdom. */
   initialRect?: { width: number; height: number };
 }
@@ -88,6 +98,8 @@ export default function SampleList(props: SampleListProps) {
     onSortChange,
     onSelect,
     onSelectRange,
+    onSelectAll,
+    settledSelection,
     onVisibleRange,
     onCorrect,
     onAnalyzeNow,
@@ -150,24 +162,10 @@ export default function SampleList(props: SampleListProps) {
         else next.add(key);
         anchorRef.current = { index, row };
       } else if (mode === "range" && anchorRef.current !== null) {
-        // A refresh may have moved the anchor row since it was clicked.
-        const anchorKey = rowKey(anchorRef.current.row);
-        const at = rows[anchorRef.current.index];
-        if (!at || rowKey(at) !== anchorKey) {
-          const moved = rows.findIndex((r) => r && rowKey(r) === anchorKey);
-          if (moved >= 0) anchorRef.current = { ...anchorRef.current, index: moved };
-        }
-        const from = anchorRef.current;
-        const [a, b] = [from.index, index].sort((x, y) => x - y);
-        next = new Set(selected);
-        for (let i = a; i <= b; i++) {
-          const r = rows[i];
-          if (!r) {
-            onSelectRange(selected, from, { index, row }, autoPlay);
-            return;
-          }
-          next.add(rowKey(r));
-        }
+        onSelectRange(selected, anchorRef.current, { index, row }, autoPlay, () => {
+          anchorRef.current = { index, row };
+        });
+        return;
       } else {
         next = new Set([key]);
         anchorRef.current = { index, row };
@@ -186,28 +184,58 @@ export default function SampleList(props: SampleListProps) {
     const toggle = e.metaKey || e.ctrlKey;
     const range = e.shiftKey;
     const key = rowKey(row);
-    const alreadySelected = selected.has(key);
-    const inMultiSelection = alreadySelected && selected.size > 1 && !toggle && !range;
-    // Selection first so a drag that swallows the click still leaves the
-    // row selected and previewed.
-    if (toggle) selectIndex(index, "toggle", false);
-    else if (range) selectIndex(index, "range", false);
-    else if (!inMultiSelection) selectIndex(index, "single", true);
-    else onSelect(selected, row, true);
+    const toPaths = (keys: Iterable<string>) =>
+      [...keys].map((k) => keyPath(roots, k)).filter((p): p is string => p !== null);
+    const selectOnly = (autoPlay: boolean) => {
+      anchorRef.current = { index, row };
+      onSelect(new Set([key]), row, autoPlay);
+    };
 
     // KTD8: the native drag needs the button held, so it is armed here and
     // started from the first pointer move past the threshold.
-    const paths = () =>
-      (alreadySelected && !toggle ? [...selected] : [key])
-        .map((k) => keyPath(roots, k))
-        .filter((p): p is string => p !== null);
+    if (range) {
+      selectIndex(index, "range", false);
+      // Part of the range may still be on its way.
+      armDrag(e, async () => {
+        const settled = await settledSelection();
+        return settled && toPaths(settled);
+      });
+      return;
+    }
+    if (selecting) {
+      if (toggle) {
+        selectIndex(index, "toggle", false);
+        return;
+      }
+      // Whether this row belongs to the selection is not known yet, so a drag
+      // waits for the answer and only a click replaces the selection.
+      armDrag(
+        e,
+        async () => {
+          const settled = await settledSelection();
+          if (settled === null || settled.has(key)) return settled && toPaths(settled);
+          selectOnly(false);
+          return toPaths([key]);
+        },
+        () => selectOnly(true),
+      );
+      return;
+    }
+
+    const alreadySelected = selected.has(key);
+    const inMultiSelection = alreadySelected && selected.size > 1 && !toggle;
+    // Selection first so a drag that swallows the click still leaves the
+    // row selected and previewed.
+    if (toggle) selectIndex(index, "toggle", false);
+    else if (!inMultiSelection) selectIndex(index, "single", true);
+    else onSelect(selected, row, true);
     // A press inside a multi-selection may start a drag of all of it, so the
     // selection is only reduced to this row once the button is released.
-    const reduce = () => {
-      anchorRef.current = { index, row };
-      onSelect(new Set([key]), row, false);
-    };
-    armDrag(e, paths, inMultiSelection ? reduce : undefined);
+    armDrag(
+      e,
+      () => toPaths(alreadySelected && !toggle ? selected : [key]),
+      inMultiSelection ? () => selectOnly(false) : undefined,
+    );
   };
 
   /** Selects a row from the keyboard. Only this scrolls the list: the focused
@@ -238,10 +266,7 @@ export default function SampleList(props: SampleListProps) {
       navigate(rows.length - 1, "single");
     } else if (e.key === "a" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      // Selects what is loaded; rows never scrolled to are not in memory.
-      const loaded = new Set<string>();
-      rows.forEach((r) => r && loaded.add(rowKey(r)));
-      onSelect(loaded, null, false);
+      onSelectAll();
     }
   };
 
