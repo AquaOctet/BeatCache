@@ -4,15 +4,14 @@
 //! as plain `i64`; analysis states are collapsed to the four the producer
 //! sees (waiting, analyzed, failed, missing; R22).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use engine::analyze::category::{self, CONFIDENCE_FLOOR};
 use engine::analyze::taxonomy::Category;
 use engine::db::{AnalysisState, Library, PathEntry, RootId, RootState, Sample, SampleId};
-use engine::path::RelPath;
-use engine::search::{Filter, Scope, Sort, SortKey};
+use engine::search::{self, Filter, Scope, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
@@ -501,9 +500,6 @@ pub async fn listing_gone(
     .await
 }
 
-/// Up to this many folders are listed one by one instead of the whole scope.
-const FEW_FOLDERS: usize = 3;
-
 fn gone_from_listing(
     lib: &Library,
     scope: &Scope,
@@ -512,53 +508,12 @@ fn gone_from_listing(
 ) -> Result<Vec<String>, String> {
     let split = |key: &str| {
         let (root, path) = key.split_once('/')?;
-        Some((root.parse::<i64>().ok()?, path.to_string()))
+        Some((RootId(root.parse().ok()?), path.to_string()))
     };
-    let mut folders = HashSet::new();
-    for (root, path) in keys.iter().filter_map(|k| split(k)) {
-        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        folders.insert((root, folder.to_string()));
-        if folders.len() > FEW_FOLDERS {
-            break;
-        }
-    }
-    let scopes: Vec<Scope> = if folders.len() > FEW_FOLDERS {
-        vec![scope.clone()]
-    } else {
-        let inside = folders
-            .iter()
-            .filter(|(root, folder)| contains(scope, *root, folder));
-        inside
-            .map(|(root, folder)| Scope::folder(RootId(*root), folder))
-            .collect()
-    };
-    let mut listed: HashSet<RowPath> = HashSet::new();
-    for scope in &scopes {
-        listed.extend(listing_paths(
-            lib,
-            scope,
-            filter,
-            Sort::default(),
-            0,
-            ALL_ROWS,
-        )?);
-    }
+    let rows: Vec<(RootId, String)> = keys.iter().filter_map(|k| split(k)).collect();
+    let listed = search::listed(lib, scope, filter, &rows).map_err(err)?;
     let gone = |key: &String| split(key).is_none_or(|row| !listed.contains(&row));
     Ok(keys.into_iter().filter(gone).collect())
-}
-
-/// Whether the files directly in a folder are in the scope.
-fn contains(scope: &Scope, root: i64, folder: &str) -> bool {
-    match scope {
-        Scope::Library => true,
-        Scope::Folder { root: r, prefix } => {
-            r.0 == root
-                && prefix.as_ref().is_none_or(|prefix| {
-                    format!("{}/", RelPath::new(folder).key())
-                        .starts_with(&format!("{}/", prefix.key()))
-                })
-        }
-    }
 }
 
 const ALL_ROWS: usize = i64::MAX as usize;

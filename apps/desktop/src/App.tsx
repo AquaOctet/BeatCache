@@ -240,7 +240,7 @@ export default function App() {
   // The selection is always part of the current listing. A row can leave that
   // for many reasons (a correction, new analysis, a deleted file, an offline
   // folder), so nobody has to say why: whenever the listing may have changed
-  // this asks what is left, and a drag asks again.
+  // this asks what is left, and a drag asks again about rows not loaded.
   const deselect = useCallback((gone: string[]) => {
     const next = new Set(latestSelection.current);
     for (const key of gone) next.delete(key);
@@ -555,9 +555,13 @@ export default function App() {
   const onDragRows = useCallback<OnDrag>(
     async (keys, press) => {
       let gone: string[] = [];
-      if (keys.length <= MAX_DRAG_FILES) {
+      // Rows the list has loaded go as the user sees them, without waiting. Too
+      // many files are refused below.
+      const unseen = new Set(keys.length <= MAX_DRAG_FILES ? keys : []);
+      if (unseen.size > 0) latestRows.current.forEach((row) => unseen.delete(rowKey(row)));
+      if (unseen.size > 0) {
         try {
-          gone = await api.listingGone(query.current, keys);
+          gone = await api.listingGone(query.current, [...unseen]);
         } catch (e) {
           setLastError(`Drag failed: ${String(e)}`);
           return;

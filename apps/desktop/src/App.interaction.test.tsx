@@ -610,20 +610,56 @@ describe("a selected file that leaves the listing", () => {
     await waitFor(() => expect(drags()).toEqual([["/lib/a.wav", "/lib/c.wav", "/lib/d.wav"]]));
   });
 
-  it("is not dragged even before the list has refreshed", async () => {
+  it("does not hold up a drag of rows that are on screen", async () => {
+    answers.listing_gone = () => new Promise(() => {});
     listing = [sample(1, "a.wav"), sample(2, "b.wav"), sample(3, "c.wav")];
     await selectRange("a.wav", "c.wav");
-    drop("b.wav");
     dragOut(await row("a.wav"));
-    await waitFor(() => expect(drags()).toEqual([["/lib/a.wav", "/lib/c.wav"]]));
-    expect(screen.getByText(/1 selected file was not dragged/)).toBeInTheDocument();
-    expect(footer()).toMatch(/2 selected/);
+    // At once: nothing was awaited since the pointer moved.
+    expect(drags()).toEqual([["/lib/a.wav", "/lib/b.wav", "/lib/c.wav"]]);
     release();
-    drop("a.wav");
-    click(await row("a.wav"));
-    dragOut(await row("a.wav"));
-    await act(async () => {});
-    expect(drags()).toHaveLength(1);
+    // What the user sees counts, also when a scan has just changed it.
+    changed();
+    dragOut(await row("b.wav"));
+    expect(drags()).toHaveLength(2);
+    expect(callsOf("listing_gone")).toEqual([]);
+  });
+
+  describe("in a selection that is partly not loaded", () => {
+    const selectAll = async () => {
+      listing = many(1500);
+      render(<App />);
+      await row(name(0));
+      fireEvent.keyDown(list(), { key: "a", ctrlKey: true });
+      await waitFor(() => expect(footer()).toMatch(/1,500 selected/));
+    };
+
+    it("is not dragged, and only what is not loaded is looked up", async () => {
+      await selectAll();
+      drop(name(1200));
+      dragOut(await row(name(0)));
+      await waitFor(() => expect(drags().map((d) => d.length)).toEqual([1499]));
+      expect(drags()[0]).not.toContain(`/lib/${name(1200)}`);
+      const [{ keys }] = callsOf("listing_gone");
+      expect(keys).toContain(`1/${name(1200)}`);
+      expect(keys).not.toContain(`1/${name(0)}`);
+      expect(screen.getByText(/1 selected file was not dragged/)).toBeInTheDocument();
+      expect(footer()).toMatch(/1,499 selected/);
+    });
+
+    it("calls the drag off when the button is released before the answer", async () => {
+      await selectAll();
+      let answer = () => {};
+      answers.listing_gone = () => new Promise((done) => (answer = () => done([])));
+      dragOut(await row(name(0)));
+      await waitFor(() => expect(callsOf("listing_gone")).toHaveLength(1));
+      expect(drags()).toEqual([]);
+      release();
+      await act(async () => answer());
+      // The backend refuses a press that has ended.
+      const [{ press: ended }] = callsOf("cancel_drag");
+      expect(callsOf("start_drag").filter((c) => c.press !== ended)).toEqual([]);
+    });
   });
 
   it("is found out by the engine when its row is not loaded", async () => {
