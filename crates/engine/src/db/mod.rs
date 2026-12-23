@@ -438,10 +438,11 @@ impl Library {
         self.read(|c| queries::paths_for_sample(c, id))
     }
 
-    /// Every path row in a root (present or not) with its sample's size,
-    /// ordered by path; the scanner's reconcile input.
-    pub fn paths_in_root(&self, root: RootId) -> Result<Vec<StoredPath>> {
-        self.read(|c| queries::paths_in_root(c, root))
+    /// The path rows (present or not) at or below `scope`, a file or folder
+    /// relative to the root (empty for the whole root), with their samples'
+    /// sizes, ordered by path; the scanner's reconcile input.
+    pub fn paths_in_scope(&self, root: RootId, scope: &str) -> Result<Vec<StoredPath>> {
+        self.read(|c| queries::paths_in_scope(c, root, scope))
     }
 
     /// Present, non-missing samples under a root, optionally filtered by a

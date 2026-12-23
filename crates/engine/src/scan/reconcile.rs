@@ -157,11 +157,9 @@ fn reconcile_scope(
         seen: on_disk.len(),
         ..Default::default()
     };
-    let scope_key = RelPath::new(scope).key();
     let stored: HashMap<String, StoredPath> = lib
-        .paths_in_root(root.id)?
+        .paths_in_scope(root.id, scope)?
         .into_iter()
-        .filter(|p| in_scope(&RelPath::new(&p.rel_path).key(), &scope_key))
         .map(|p| (RelPath::new(&p.rel_path).key(), p))
         .collect();
     let disk_keys: std::collections::HashSet<String> =
@@ -212,15 +210,6 @@ fn reconcile_scope(
         }
     }
     Ok(report)
-}
-
-/// True when `key` equals `scope_key` or lies under it (`""` is everything).
-fn in_scope(key: &str, scope_key: &str) -> bool {
-    scope_key.is_empty()
-        || key == scope_key
-        || (key.len() > scope_key.len()
-            && key.starts_with(scope_key)
-            && key.as_bytes()[scope_key.len()] == b'/')
 }
 
 fn observe_file(lib: &Library, root: RootId, file: &WalkedFile) -> Result<ObserveOutcome> {
