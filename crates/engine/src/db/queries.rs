@@ -451,11 +451,17 @@ pub fn correct_category(conn: &mut Connection, id: SampleId, category: Option<&s
 // Paths
 // ---------------------------------------------------------------------------
 
+/// Orders path rows so that copies in available roots come first: the first
+/// present path is then one that opens, if there is any.
+const REACHABLE_FIRST: &str =
+    "(SELECT r.state != 'available' FROM roots r WHERE r.id = root_id), root_id, rel_path_key";
+
+/// Every path row of a sample, those in available roots first.
 pub fn paths_for_sample(conn: &Connection, id: SampleId) -> Result<Vec<PathEntry>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT sample_id, root_id, rel_path, mtime, present FROM paths \
-         WHERE sample_id = ?1 ORDER BY root_id, rel_path_key",
-    )?;
+         WHERE sample_id = ?1 ORDER BY {REACHABLE_FIRST}",
+    ))?;
     let rows = stmt.query_map([id.0], path_from_row)?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
@@ -506,7 +512,8 @@ pub(super) fn paths_in_scope_sql(key: &str) -> String {
 }
 
 /// Present paths in a root whose samples are not missing, optionally limited
-/// to a case-insensitive relative-path prefix.
+/// to a case-insensitive relative-path prefix. What the index holds, also
+/// for an offline root; [`search`] is what the producer browses.
 pub fn list_samples(
     conn: &Connection,
     root: RootId,
@@ -643,7 +650,7 @@ use crate::search::{
 
 /// SQL conditions and their bound values, built up clause by clause.
 #[derive(Default)]
-struct Where {
+pub(super) struct Where {
     clauses: Vec<String>,
     values: Vec<Value>,
 }
@@ -688,9 +695,16 @@ fn scope_conditions(w: &mut Where, scope: &Scope) {
     }
 }
 
+/// Excludes the paths of offline and removed roots, whose rows are kept.
+/// `NOT IN`, so that it stays a filter and the listing keeps walking its
+/// index in order.
+const IN_AVAILABLE_ROOT: &str =
+    "p.root_id NOT IN (SELECT id FROM roots WHERE state != 'available')";
+
 /// Presence conditions: present paths of non-missing samples, unless the
-/// caller asked for missing samples (AE8).
+/// caller asked for missing samples (AE8), in available roots only (AE9).
 fn presence_conditions(w: &mut Where, include_missing: bool) {
+    w.push(IN_AVAILABLE_ROOT, []);
     if include_missing {
         w.push("(p.present = 1 OR s.analysis_state = 'missing')", []);
     } else {
@@ -772,6 +786,24 @@ fn order_by(sort: Sort) -> String {
 
 const LISTING_FROM: &str = "FROM paths p JOIN samples s ON s.id = p.sample_id";
 
+pub(super) fn listing_conditions(scope: &Scope, filter: &Filter) -> Where {
+    let mut w = Where::default();
+    scope_conditions(&mut w, scope);
+    filter_conditions(&mut w, filter);
+    w
+}
+
+/// One page of the listing; takes the values of `w`, a limit, and an offset.
+pub(super) fn listing_sql(w: &Where, sort: Sort) -> String {
+    format!(
+        "SELECT p.sample_id, p.root_id, p.rel_path, s.analysis_state, {EFFECTIVE_CATEGORY}, \
+         s.duration, s.bpm, s.key, s.loudness_lufs, s.brightness, s.is_loop \
+         {LISTING_FROM} WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
+        w.sql(),
+        order_by(sort)
+    )
+}
+
 pub fn search(
     conn: &Connection,
     scope: &Scope,
@@ -780,23 +812,14 @@ pub fn search(
     offset: usize,
     limit: usize,
 ) -> Result<Page> {
-    let mut w = Where::default();
-    scope_conditions(&mut w, scope);
-    filter_conditions(&mut w, filter);
-    let where_sql = w.sql();
-
+    let w = listing_conditions(scope, filter);
     let total: i64 = conn.query_row(
-        &format!("SELECT COUNT(*) {LISTING_FROM} WHERE {where_sql}"),
+        &format!("SELECT COUNT(*) {LISTING_FROM} WHERE {}", w.sql()),
         rusqlite::params_from_iter(w.values.iter()),
         |r| r.get(0),
     )?;
 
-    let sql = format!(
-        "SELECT p.sample_id, p.root_id, p.rel_path, s.analysis_state, {EFFECTIVE_CATEGORY}, \
-         s.duration, s.bpm, s.key, s.loudness_lufs, s.brightness, s.is_loop \
-         {LISTING_FROM} WHERE {where_sql} ORDER BY {} LIMIT ? OFFSET ?",
-        order_by(sort)
-    );
+    let sql = listing_sql(&w, sort);
     let mut values = w.values;
     values.push(Value::Integer(limit as i64));
     values.push(Value::Integer(offset as i64));
@@ -823,7 +846,8 @@ pub fn search(
 }
 
 /// KNN from `reference`'s stored vector, pre-filtered (before the k cut) to
-/// present, non-missing samples in `scope` other than the reference.
+/// present, non-missing samples in `scope` other than the reference, in
+/// available roots.
 /// `None` when the reference has no vector.
 pub fn similar(
     conn: &Connection,
@@ -931,13 +955,13 @@ pub fn samples_by_ids(conn: &Connection, ids: &[SampleId]) -> Result<Vec<Sample>
 }
 
 /// Every path row of the given samples, ordered by sample id and then as
-/// [`paths_for_sample`] orders them (root, then path key).
+/// [`paths_for_sample`] orders them.
 pub fn paths_for_samples(conn: &Connection, ids: &[SampleId]) -> Result<Vec<PathEntry>> {
     let mut out = Vec::with_capacity(ids.len());
     for chunk in sorted_ids(ids).chunks(ID_CHUNK) {
         let mut stmt = conn.prepare(&format!(
             "SELECT sample_id, root_id, rel_path, mtime, present FROM paths \
-             WHERE sample_id IN ({}) ORDER BY sample_id, root_id, rel_path_key",
+             WHERE sample_id IN ({}) ORDER BY sample_id, {REACHABLE_FIRST}",
             placeholders(chunk.len())
         ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), path_from_row)?;
@@ -1244,7 +1268,8 @@ pub fn commit_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Res
 
 /// Per-root analysis counts over present paths (R22): waiting covers
 /// `Listed`, `Described`, and `Embedded`; done is `Categorized`; failed is
-/// `Failed`. Roots without present paths are still listed with zeros.
+/// `Failed`. Roots without present paths are still listed with zeros, and so
+/// are offline roots: nothing in them can be analyzed or browsed.
 pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
     let mut by_root: std::collections::BTreeMap<i64, RootProgress> = list_roots(conn)?
         .into_iter()
@@ -1260,11 +1285,11 @@ pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
             )
         })
         .collect();
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT p.root_id, s.analysis_state, COUNT(DISTINCT s.id) \
          FROM paths p JOIN samples s ON s.id = p.sample_id \
-         WHERE p.present = 1 GROUP BY p.root_id, s.analysis_state",
-    )?;
+         WHERE p.present = 1 AND {IN_AVAILABLE_ROOT} GROUP BY p.root_id, s.analysis_state",
+    ))?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,

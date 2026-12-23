@@ -436,6 +436,8 @@ impl Library {
         self.with(|c| queries::correct_category(c, id, category))
     }
 
+    /// Every path row of a sample, those in available roots first, so the
+    /// first present one is a copy that opens if there is any.
     pub fn paths_for_sample(&self, id: SampleId) -> Result<Vec<PathEntry>> {
         self.read(|c| queries::paths_for_sample(c, id))
     }
@@ -448,7 +450,8 @@ impl Library {
     }
 
     /// Present, non-missing samples under a root, optionally filtered by a
-    /// case-insensitive relative-path prefix, ordered by path.
+    /// case-insensitive relative-path prefix, ordered by path. Includes
+    /// offline roots, whose rows are kept.
     pub fn list_samples(&self, root: RootId, prefix: Option<&str>) -> Result<Vec<SampleEntry>> {
         self.read(|c| queries::list_samples(c, root, prefix))
     }
@@ -499,7 +502,8 @@ use crate::search::{Filter, FolderNode, Page, Scope, SimilarResult, Sort};
 
 impl Library {
     /// Lists the paths in `scope` that match `filter`, sorted and paged.
-    /// Missing samples are hidden unless the filter asks for them (AE8).
+    /// Missing samples are hidden unless the filter asks for them (AE8), and
+    /// so are paths in offline roots until the root returns (AE9).
     pub fn search(
         &self,
         scope: &Scope,
@@ -512,7 +516,8 @@ impl Library {
     }
 
     /// The `k` samples in `scope` nearest to `reference`'s vector, nearest
-    /// first, excluding the reference and missing samples; identical files
+    /// first, excluding the reference, missing samples, and samples with no
+    /// copy in an available root; identical files
     /// share one sample row and so appear once. `None` when the reference
     /// has no vector (or does not exist).
     pub fn similar(
@@ -662,7 +667,8 @@ impl Library {
         self.with(|c| queries::commit_vector(c, id, vector))
     }
 
-    /// Per-root waiting / done / failed counts over present paths (R22).
+    /// Per-root waiting / done / failed counts over present paths (R22);
+    /// zeros for an offline root.
     pub fn analysis_progress(&self) -> Result<Vec<crate::progress::RootProgress>> {
         self.read(|c| queries::analysis_progress(c))
     }
