@@ -121,11 +121,19 @@ describe("removing a root (DESKTOP-01)", () => {
   it("asks what will be lost, with keeping as the default button", async () => {
     answers["plugin:dialog|message"] = () => "Keep folder";
     const question = await remove();
-    expect(question.message).toContain("/lib");
+    expect(question.title).toContain("/lib");
     expect(question.message).toMatch(/analysis.*category corrections.*will be deleted/);
     expect(question.message).toMatch(/audio files stay/);
     // The first button is the one Return presses.
     expect(question.buttons).toEqual({ YesNoCancelCustom: ["Keep folder", "Remove folder", "Cancel"] });
+  });
+
+  it("keeps the folder name out of the body, which GTK reads as a format string", async () => {
+    answers.list_roots = () => [{ id: 1, path: "/home/u/100% dub %s", state: "available" }];
+    answers["plugin:dialog|message"] = () => "Keep folder";
+    const question = await remove();
+    expect(question.title).toContain("/home/u/100% dub %s");
+    expect(question.message).not.toContain("%");
   });
 
   it.each([

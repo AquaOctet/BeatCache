@@ -26,14 +26,17 @@ const REMOVE = "Remove folder";
  * function, whose promise is always truthy. `ask` and `confirm` of the plugin
  * make their first button the default, so Return would remove. Here that is
  * "Keep folder", and closing the dialog counts as "Cancel".
+ *
+ * The path goes in the title: on Linux the plugin's dialog library passes the
+ * body to GTK as a printf format, so a "%" in it would garble it or crash.
  */
 async function confirmRemoval(path: string): Promise<boolean> {
   try {
     const answer = await message(
-      `${path}\n\nThe analysis of the samples in this folder and your category corrections for them will be deleted. ` +
+      "The analysis of the samples in this folder and your category corrections for them will be deleted. " +
         "This cannot be undone. The audio files stay on disk.",
       {
-        title: "Remove this folder from the library?",
+        title: `Remove “${path}” from the library?`,
         kind: "warning",
         buttons: { yes: "Keep folder", no: REMOVE, cancel: "Cancel" },
       },
