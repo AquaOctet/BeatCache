@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use super::{PlayerError, Result, SourceMode};
 
-/// Mono `f32` samples pulled by the output; `None` ends the voice.
+/// Interleaved `f32` samples pulled by the output; `None` ends the voice.
 pub type SampleIter = Box<dyn Iterator<Item = f32> + Send>;
 
 /// One decoded (or streaming) sound handed to the output.
@@ -23,9 +23,11 @@ pub struct Voice {
     pub mode: SourceMode,
     /// Native sample rate of `samples` in Hz.
     pub sample_rate: u32,
+    /// Channels interleaved in `samples`: 1 or 2.
+    pub channels: u16,
     /// Frame count when the container declared it.
     pub total_frames: Option<u64>,
-    /// The mono samples.
+    /// The samples, in whole frames.
     pub samples: SampleIter,
 }
 
@@ -67,19 +69,8 @@ impl AudioOutput for RodioOutput {
         // Dropping the previous rodio::Player stops it; a fresh one per voice
         // avoids `append` blocking on a stopped-but-not-yet-drained queue.
         self.voice.take();
-        let rate = NonZero::new(voice.sample_rate)
-            .ok_or_else(|| PlayerError::Output("zero sample rate".into()))?;
-        let total = voice
-            .total_frames
-            .map(|frames| Duration::from_secs_f64(frames as f64 / voice.sample_rate as f64));
-        let source = RodioVoice {
-            samples: voice.samples,
-            rate,
-            total,
-        };
-        let player = rodio::Player::connect_new(self.sink.mixer());
-        player.append(source);
-        self.voice = Some(player);
+        let speakers = self.sink.config().channel_count();
+        self.voice = Some(start_voice(self.sink.mixer(), speakers, voice)?);
         Ok(())
     }
 
@@ -90,6 +81,37 @@ impl AudioOutput for RodioOutput {
     fn is_playing(&self) -> bool {
         self.voice.as_ref().is_some_and(|p| !p.empty())
     }
+}
+
+/// Plays `voice` on a mixer with `speakers` channels.
+fn start_voice(
+    mixer: &rodio::mixer::Mixer,
+    speakers: rodio::ChannelCount,
+    voice: Voice,
+) -> Result<rodio::Player> {
+    let rate = NonZero::new(voice.sample_rate)
+        .ok_or_else(|| PlayerError::Output("zero sample rate".into()))?;
+    let channels = NonZero::new(voice.channels)
+        .ok_or_else(|| PlayerError::Output("no audio channels".into()))?;
+    let total = voice
+        .total_frames
+        .map(|frames| Duration::from_secs_f64(frames as f64 / voice.sample_rate as f64));
+    let source = RodioVoice {
+        samples: voice.samples,
+        rate,
+        channels,
+        // rodio would play only the left channel on a single speaker. It
+        // does copy a mono voice to both speakers.
+        fold: speakers.get() == 1 && voice.channels == 2,
+        total,
+    };
+    // The voice goes in before the mixer sees the player: the mixer settles
+    // the format of the first 512 samples when a player is added, and an
+    // empty one claims to be mono at 48 kHz.
+    let (player, queue) = rodio::Player::new();
+    player.append(source);
+    mixer.add(queue);
+    Ok(player)
 }
 
 /// An output that is opened when first needed and retried while it fails, so
@@ -134,10 +156,13 @@ impl<F: FnMut() -> Result<Box<dyn AudioOutput>>> AudioOutput for RetryOutput<F> 
     }
 }
 
-/// Adapts a mono sample iterator to `rodio::Source`.
+/// Adapts a voice's samples to `rodio::Source`.
 struct RodioVoice {
     samples: SampleIter,
     rate: NonZero<u32>,
+    channels: rodio::ChannelCount,
+    /// Average each stereo frame into one sample.
+    fold: bool,
     total: Option<Duration>,
 }
 
@@ -145,7 +170,11 @@ impl Iterator for RodioVoice {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        self.samples.next()
+        let first = self.samples.next()?;
+        if self.fold {
+            return Some((first + self.samples.next()?) * 0.5);
+        }
+        Some(first)
     }
 }
 
@@ -155,7 +184,11 @@ impl rodio::Source for RodioVoice {
     }
 
     fn channels(&self) -> rodio::ChannelCount {
-        NonZero::new(1).expect("one channel")
+        if self.fold {
+            NonZero::<u16>::MIN
+        } else {
+            self.channels
+        }
     }
 
     fn sample_rate(&self) -> rodio::SampleRate {
@@ -177,6 +210,7 @@ pub struct PlayedVoice {
     pub path: PathBuf,
     pub mode: SourceMode,
     pub sample_rate: u32,
+    pub channels: u16,
     pub total_frames: Option<u64>,
 }
 
@@ -240,6 +274,7 @@ impl AudioOutput for NullOutput {
             path: voice.path,
             mode: voice.mode,
             sample_rate: voice.sample_rate,
+            channels: voice.channels,
             total_frames: voice.total_frames,
         });
         state.current = Some(voice.samples);
@@ -260,5 +295,61 @@ impl AudioOutput for NullOutput {
             .expect("null output poisoned")
             .current
             .is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `speakers` speakers at `rate` get from a 44.1 kHz voice.
+    fn heard(speakers: u16, rate: u32, channels: u16, samples: Vec<f32>, take: usize) -> Vec<f32> {
+        let speakers = NonZero::new(speakers).unwrap();
+        let (mixer, out) = rodio::mixer::mixer(speakers, NonZero::new(rate).unwrap());
+        let voice = Voice {
+            path: PathBuf::new(),
+            mode: SourceMode::Memory,
+            sample_rate: 44_100,
+            channels,
+            total_frames: None,
+            samples: Box::new(samples.into_iter()),
+        };
+        let _player = start_voice(&mixer, speakers, voice).unwrap();
+        out.take(take).collect()
+    }
+
+    /// Frames with the left channel rising and the right at a constant.
+    fn stereo(frames: usize) -> Vec<f32> {
+        (0..frames)
+            .flat_map(|i| [i as f32 / frames as f32, -0.5])
+            .collect()
+    }
+
+    #[test]
+    fn stereo_speakers_get_both_channels_from_the_first_sample_on() {
+        let voice = stereo(3000);
+        assert_eq!(heard(2, 44_100, 2, voice.clone(), 6000), voice);
+
+        // Resampled, the channels must still be apart everywhere.
+        let out = heard(2, 48_000, 2, voice, 6400);
+        for (i, frame) in out.chunks_exact(2).enumerate() {
+            let left = i as f32 * 44_100.0 / 48_000.0 / 3000.0;
+            assert!((frame[0] - left).abs() < 2e-3, "frame {i}: {frame:?}");
+            assert_eq!(frame[1], -0.5, "frame {i}");
+        }
+    }
+
+    #[test]
+    fn a_mono_voice_plays_on_both_speakers() {
+        let voice: Vec<f32> = (0..2000).map(|i| i as f32 / 2000.0).collect();
+        let expected: Vec<f32> = voice.iter().flat_map(|s| [*s; 2]).collect();
+        assert_eq!(heard(2, 44_100, 1, voice, 4000), expected);
+    }
+
+    #[test]
+    fn a_single_speaker_gets_both_channels_of_a_stereo_voice() {
+        let voice = stereo(2000);
+        let expected: Vec<f32> = voice.chunks(2).map(|f| (f[0] + f[1]) * 0.5).collect();
+        assert_eq!(heard(1, 44_100, 2, voice, 2000), expected);
     }
 }

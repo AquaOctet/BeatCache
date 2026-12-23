@@ -7,8 +7,8 @@
 //! heuristic.
 //!
 //! [`decode`] is the single decoding entry point for the whole engine; the
-//! embedding and playback units reuse [`decode_mono`] rather than opening
-//! files themselves.
+//! embedding and playback units use its decoders rather than opening files
+//! themselves.
 
 pub mod category; // U7
 pub mod decode;
@@ -24,7 +24,7 @@ pub mod train; // U7
 
 use std::path::PathBuf;
 
-pub use decode::{decode_mono, resample, Mono, MonoDecoder};
+pub use decode::{decode_mono, resample, Mono, MonoDecoder, PlaybackDecoder};
 pub use descriptors::{analyze_descriptors, Descriptors, ANALYSIS_RATE, ANALYSIS_WINDOW_SECS};
 pub use loopness::{classify, LoopFeatures, LoopVerdict};
 
