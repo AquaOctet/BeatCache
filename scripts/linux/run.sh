@@ -24,9 +24,20 @@ check)
   ;;
 build)
   rm -rf "$CARGO_TARGET_DIR/release/bundle"
-  # linuxdeploy is itself an AppImage and containers have no FUSE.
-  APPIMAGE_EXTRACT_AND_RUN=1 $app tauri build
-  cp -v "$CARGO_TARGET_DIR"/release/bundle/deb/*.deb \
-    "$CARGO_TARGET_DIR"/release/bundle/appimage/*.AppImage /out/
+  bundles=$CARGO_TARGET_DIR/release/bundle
+  $app tauri build --bundles deb
+  cp -v "$bundles"/deb/*.deb /out/
+
+  # The AppImage tools are AppImages themselves; containers have no FUSE.
+  export APPIMAGE_EXTRACT_AND_RUN=1
+  if ! $app tauri build --bundles appimage; then
+    # Under emulation (x86-64 on an ARM Mac) the "AI" magic in an AppImage's
+    # ELF header stops the kernel from recognising it. Clear it in the tools
+    # the first attempt downloaded, and try again.
+    find "$HOME/.cache/tauri" -name '*.AppImage' -exec \
+      dd if=/dev/zero of={} bs=1 seek=8 count=3 conv=notrunc status=none \;
+    $app tauri build --bundles appimage
+  fi
+  cp -v "$bundles"/appimage/*.AppImage /out/
   ;;
 esac
