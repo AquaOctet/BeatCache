@@ -4,6 +4,7 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import capability from "../src-tauri/capabilities/default.json";
 import App from "./App";
 import type { ProgressEvent, SampleRow } from "./lib/api";
 
@@ -108,6 +109,53 @@ const dragOut = (el: HTMLElement) => {
 };
 const similarPanel = () => screen.getByRole("complementary", { name: "Similar sounds" });
 const waveformName = () => document.querySelector(".waveform-name")?.textContent;
+
+describe("removing a root (DESKTOP-01)", () => {
+  const remove = async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "remove" }));
+    await waitFor(() => expect(callsOf("plugin:dialog|message")).toHaveLength(1));
+    return callsOf("plugin:dialog|message")[0];
+  };
+
+  it("asks what will be lost, with keeping as the default button", async () => {
+    answers["plugin:dialog|message"] = () => "Keep folder";
+    const question = await remove();
+    expect(question.message).toContain("/lib");
+    expect(question.message).toMatch(/analysis.*category corrections.*will be deleted/);
+    expect(question.message).toMatch(/audio files stay/);
+    // The first button is the one Return presses.
+    expect(question.buttons).toEqual({ YesNoCancelCustom: ["Keep folder", "Remove folder", "Cancel"] });
+  });
+
+  it.each([
+    ["the default button", () => "Keep folder"],
+    ["closing the dialog", () => "Cancel"],
+    ["a failed dialog", () => Promise.reject("not allowed")],
+  ])("removes nothing on %s", async (_, answer) => {
+    answers["plugin:dialog|message"] = answer;
+    await remove();
+    await act(async () => {});
+    expect(callsOf("remove_root")).toEqual([]);
+  });
+
+  it("removes the root, and what was picked from it, once confirmed", async () => {
+    listing = [sample(1, "a.wav")];
+    answers["plugin:dialog|message"] = () => "Remove folder";
+    answers.remove_root = () => void (listing = []);
+    render(<App />);
+    click(await row("a.wav"));
+    expect(waveformName()).toBe("a.wav");
+    fireEvent.click(screen.getByRole("button", { name: "remove" }));
+    await waitFor(() => expect(callsOf("remove_root")).toEqual([{ root: 1 }]));
+    await waitFor(() => expect(waveformName()).toBe("Select a sample to preview"));
+    expect(within(similarPanel()).queryByText(/Reference/)).toBeNull();
+  });
+
+  it("is allowed to show every dialog the frontend uses", () => {
+    expect(capability.permissions).toEqual(expect.arrayContaining(["dialog:allow-open", "dialog:allow-message"]));
+  });
+});
 
 describe("identical files in two folders (DESKTOP-02)", () => {
   beforeEach(() => {

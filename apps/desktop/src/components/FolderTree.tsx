@@ -2,9 +2,9 @@
 // rescan controls, lazily expanded folders with sample and state counts, and
 // an offline banner when any root is unreachable (AE9).
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { homeDir } from "@tauri-apps/api/path";
-import { open } from "@tauri-apps/plugin-dialog";
+import { message, open } from "@tauri-apps/plugin-dialog";
 import { api, type FolderNode, type Root, type Scope } from "../lib/api";
 
 export interface FolderTreeProps {
@@ -16,6 +16,33 @@ export interface FolderTreeProps {
   onAddRoot: (path: string) => Promise<void>;
   onRemoveRoot: (root: number) => Promise<void>;
   onRescanRoot: (root: number) => Promise<void>;
+}
+
+const REMOVE = "Remove folder";
+
+/**
+ * Asks before a root is removed; anything but the Remove button means no.
+ * `window.confirm` cannot be used: the dialog plugin replaces it with an async
+ * function, whose promise is always truthy. `ask` and `confirm` of the plugin
+ * make their first button the default, so Return would remove. Here that is
+ * "Keep folder", and closing the dialog counts as "Cancel".
+ */
+async function confirmRemoval(path: string): Promise<boolean> {
+  try {
+    const answer = await message(
+      `${path}\n\nThe analysis of the samples in this folder and your category corrections for them will be deleted. ` +
+        "This cannot be undone. The audio files stay on disk.",
+      {
+        title: "Remove this folder from the library?",
+        kind: "warning",
+        buttons: { yes: "Keep folder", no: REMOVE, cancel: "Cancel" },
+      },
+    );
+    return answer === REMOVE;
+  } catch (e) {
+    console.warn("could not ask before removing a folder", e);
+    return false;
+  }
 }
 
 function Counts({ n }: { n: { sampleCount: number; waiting: number; failed: number; missing: number } }) {
@@ -133,6 +160,15 @@ export default function FolderTree({
 }: FolderTreeProps) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const asking = useRef(false);
+
+  const removeRoot = async (root: Root) => {
+    if (asking.current) return;
+    asking.current = true;
+    const yes = await confirmRemoval(root.path);
+    asking.current = false;
+    if (yes) await onRemoveRoot(root.id);
+  };
 
   const pickRoot = useCallback(async () => {
     setError(null);
@@ -190,11 +226,7 @@ export default function FolderTree({
                     type="button"
                     className="mini danger"
                     title="Remove this root from the library"
-                    onClick={() => {
-                      if (window.confirm(`Remove ${r.path} from the library? Files on disk are untouched.`)) {
-                        void onRemoveRoot(r.id);
-                      }
-                    }}
+                    onClick={() => void removeRoot(r)}
                   >
                     remove
                   </button>
