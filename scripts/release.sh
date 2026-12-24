@@ -23,7 +23,7 @@ project=void-realm-solutions%2Faudio-organzer
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 tag=v$version
 out=dist-release
-name=sample-organizer_$version
+name=beatcache_$version
 notes=docs/releases/$tag.md
 # The public project, which holds installers and release notes and nothing else.
 # The app asks it for new versions, see apps/desktop/src/lib/updates.ts.
@@ -127,7 +127,7 @@ build() {
 upload() { # project, file
   echo "uploading $2"
   glab api --method PUT --input "$2" --header "Content-Type: application/octet-stream" \
-    "projects/$1/packages/generic/sample-organizer/$version/$(basename "$2")" >/dev/null
+    "projects/$1/packages/generic/beatcache/$version/$(basename "$2")" >/dev/null
 }
 
 publish() {
@@ -135,13 +135,13 @@ publish() {
   [ "$(cat "$out/commit" 2>/dev/null)" = "$(git rev-parse HEAD)" ] ||
     die "$out/ was not built from this commit; run: scripts/release.sh build"
   (cd "$out" && shasum -a 256 --check SHA256SUMS)
-  [ "$(glab api "projects/$project/packages?package_name=sample-organizer&package_version=$version" | jq length)" = 0 ] ||
+  [ "$(glab api "projects/$project/packages?package_name=beatcache&package_version=$version" | jq length)" = 0 ] ||
     die "package $version was already uploaded; delete it in GitLab to start over"
   local file
   for file in "$out/$name"_* "$out/SHA256SUMS"; do
     upload "$project" "$file"
   done
-  git tag -a "$tag" -m "Sample Organizer $version"
+  git tag -a "$tag" -m "BeatCache $version"
   # Not with ci.skip: this pipeline is the point of the tag.
   git push origin "refs/tags/$tag"
   echo "tag $tag pushed; its pipeline publishes the release"
@@ -156,7 +156,7 @@ fetch_public() { # path in the downloads project, target; prints the HTTP status
 
 is_public() { # file: whether anyone can download it; stops if that is not our file
   local code
-  code=$(fetch_public "/packages/generic/sample-organizer/$version/$1" "$out/download") || exit 1
+  code=$(fetch_public "/packages/generic/beatcache/$version/$1" "$out/download") || exit 1
   case $code in
   200)
     cmp -s "$out/$1" "$out/download" ||
@@ -194,7 +194,7 @@ $found" ;;
 
 readme() {
   cat <<EOF
-# Sample Organizer
+# BeatCache
 
 A desktop app for Mac and Linux that finds audio samples by what they sound
 like. Preview them and drag them into your DAW. Your files are only read, never
@@ -264,8 +264,8 @@ publish_downloads() {
   fi
 
   # Last, and in one request: tag, notes and links appear together.
-  printf '%s\n' "${files[@]}" | jq -nR --arg tag "$tag" --arg name "Sample Organizer $version" \
-    --rawfile description "$notes" --arg url "$downloads_api/packages/generic/sample-organizer/$version" \
+  printf '%s\n' "${files[@]}" | jq -nR --arg tag "$tag" --arg name "BeatCache $version" \
+    --rawfile description "$notes" --arg url "$downloads_api/packages/generic/beatcache/$version" \
     '{tag_name: $tag, ref: "main", $name, $description,
       assets: {links: [inputs | {name: ., url: "\($url)/\(.)", link_type: "package"}]}}' |
     glab api --method POST --input - --header "Content-Type: application/json" \

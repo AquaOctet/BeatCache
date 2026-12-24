@@ -134,7 +134,7 @@ case "$*" in
   ;;
 "status --porcelain -- docs/releases/v9.9.9.md") cat "$STATE/dirty" ;;
 "ls-files -z") printf '%s\0' Cargo.toml src/lib.rs ;;
-"tag -a v9.9.9 -m Sample Organizer 9.9.9" | "push origin refs/tags/v9.9.9")
+"tag -a v9.9.9 -m BeatCache 9.9.9" | "push origin refs/tags/v9.9.9")
   echo "$*" >>"$STATE/published"
   # An annotated tag has an object of its own; the second line is the commit.
   printf '%s\trefs/tags/v9.9.9%s\n' tag-object "" "$(cat "$STATE/head")" "^{}" >"$STATE/tag"
@@ -155,7 +155,7 @@ case "$*" in
   ;;
 esac
 case "$*" in
-"api --method PUT --input "*" $to/packages/generic/sample-organizer/9.9.9/"*)
+"api --method PUT --input "*" $to/packages/generic/beatcache/9.9.9/"*)
   file=${!#}
   file=${file##*/}
   fail_if "upload $file"
@@ -212,7 +212,7 @@ case "$path" in
   exit
   ;;
 /releases/v9.9.9) file=release.json ;;
-/packages/generic/sample-organizer/9.9.9/*) file=files/${path##*/} ;;
+/packages/generic/beatcache/9.9.9/*) file=files/${path##*/} ;;
 *) unexpected "$@" ;;
 esac
 if [ -e "$public/$file" ]; then
@@ -296,7 +296,7 @@ check "pushes the tag" says "tag v9.9.9 pushed"
 echo "publish with a damaged installer"
 fresh
 release build
-echo damaged >>"$work/dist-release/sample-organizer_9.9.9_linux_amd64.deb"
+echo damaged >>"$work/dist-release/beatcache_9.9.9_linux_amd64.deb"
 release publish
 check "publish fails" failed
 check "nothing is uploaded or tagged" nothing_published
@@ -358,11 +358,11 @@ check "publish fails" failed
 check "nothing is uploaded or tagged" nothing_published
 
 public=$state/public
-installers="sample-organizer_9.9.9_linux_amd64.AppImage
-sample-organizer_9.9.9_linux_amd64.deb
-sample-organizer_9.9.9_linux_arm64.AppImage
-sample-organizer_9.9.9_linux_arm64.deb
-sample-organizer_9.9.9_macos_arm64.dmg"
+installers="beatcache_9.9.9_linux_amd64.AppImage
+beatcache_9.9.9_linux_amd64.deb
+beatcache_9.9.9_linux_arm64.AppImage
+beatcache_9.9.9_linux_arm64.deb
+beatcache_9.9.9_macos_arm64.dmg"
 released() { [ -e "$public/release.json" ]; }
 not_released() { ! released; }
 nothing_public() { [ ! -e "$public/uploads" ] && [ ! -e "$public/README.md" ] && not_released; }
@@ -383,7 +383,7 @@ check "releases" released
 check "uploads the installers and SHA256SUMS, nothing else, before the release" \
   [ "$(LC_ALL=C sort "$public/files-at-release")" = "$all_files" ]
 check "links to each file" \
-  [ "$(jq -r '.assets.links[] | select(.url == "https://gitlab.com/api/v4/projects/90696613/packages/generic/sample-organizer/9.9.9/" + .name) | .name' "$public/release.json" | LC_ALL=C sort)" = "$all_files" ]
+  [ "$(jq -r '.assets.links[] | select(.url == "https://gitlab.com/api/v4/projects/90696613/packages/generic/beatcache/9.9.9/" + .name) | .name' "$public/release.json" | LC_ALL=C sort)" = "$all_files" ]
 check "sets the tag and the notes" \
   [ "$(jq -r '.tag_name, .ref, .description' "$public/release.json")" = "$(printf 'v9.9.9\nmain\nnotes')" ]
 check "adds a README" grep -q "sample-organizer-downloads/-/releases" "$public/README.md"
@@ -413,7 +413,7 @@ release publish-downloads
 check "succeeds" succeeded
 check "leaves the README alone" [ "$(cat "$public/README.md")" = mine ]
 
-for step in "upload sample-organizer_9.9.9_linux_arm64.deb" "upload SHA256SUMS" branches readme release; do
+for step in "upload beatcache_9.9.9_linux_arm64.deb" "upload SHA256SUMS" branches readme release; do
   echo "publish-downloads fails in the middle: $step"
   published
   FAIL=$step release publish-downloads
@@ -425,7 +425,7 @@ for step in "upload sample-organizer_9.9.9_linux_arm64.deb" "upload SHA256SUMS" 
   check "uploads no file twice" uploaded_once
 done
 
-for file in sample-organizer_9.9.9_macos_arm64.dmg SHA256SUMS; do
+for file in beatcache_9.9.9_macos_arm64.dmg SHA256SUMS; do
   echo "a public download differs: $file"
   published
   DAMAGE=$file release publish-downloads
@@ -439,7 +439,7 @@ done
 
 echo "GitLab cannot be reached, or gives an error"
 for fail in curl "status " "status /releases/v9.9.9" \
-  "status /packages/generic/sample-organizer/9.9.9/SHA256SUMS"; do
+  "status /packages/generic/beatcache/9.9.9/SHA256SUMS"; do
   published
   FAIL=$fail release publish-downloads
   check "fails ($fail)" failed
@@ -474,7 +474,7 @@ FAIL=ls-remote release publish-downloads
 check "refuses when origin cannot be asked" failed
 check "nothing is made public" nothing_public
 published
-echo damaged >>"$work/dist-release/sample-organizer_9.9.9_linux_amd64.deb"
+echo damaged >>"$work/dist-release/beatcache_9.9.9_linux_amd64.deb"
 release publish-downloads
 check "refuses a damaged installer" failed
 check "nothing is made public" nothing_public

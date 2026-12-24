@@ -22,7 +22,8 @@ pub use migrations::CURRENT_VERSION as SCHEMA_VERSION;
 /// Dimension of the embedding vectors stored in `vec_samples`.
 pub const VECTOR_DIM: usize = 960;
 
-/// Application name used for the platform app-data directory.
+/// Names the app-data directory. This was the app's name before BeatCache; with
+/// another one, a library that took hours to analyze would seem to be gone.
 pub const APP_NAME: &str = "SampleOrganizer";
 
 /// File name of the database inside the app-data directory.

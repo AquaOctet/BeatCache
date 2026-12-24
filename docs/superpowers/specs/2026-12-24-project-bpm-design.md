@@ -18,7 +18,7 @@ Controls in the player: `Project BPM [128] [on]`, `Original | Re-pitch`, `Loop`.
 - **Player:** says what it does, for example `130 → 128 BPM`. Waveform, grid, snap and seeking stay as they are; the playhead moves at the speed heard. A new BPM or mode applies to what is playing, from the same musical position.
 - **Loop** repeats the sample without a gap, in every mode, also from a position in the middle. One-shots do not repeat (own call).
 - **Dragging:** the DAW gets a 32-bit float WAV at the original's sample rate, named like `Break 130bpm [128 BPM].wav`. Mixed selections give rendered loops and original one-shots together. At most 200 rendered files in one drag (own call); beyond that nothing is dragged and the app says why.
-- **Where the files go** (own call): `Sample Organizer Loops` in the user's music folder, which is created if it is missing. Some DAWs keep using a dragged file where it lies, so the app never deletes or changes one there. The same loop at the same BPM uses the same file again. Scanning skips this folder.
+- **Where the files go** (own call): `BeatCache Loops` in the user's music folder, which is created if it is missing. Some DAWs keep using a dragged file where it lies, so the app never deletes or changes one there. The same loop at the same BPM uses the same file again. Scanning skips this folder.
 - Originals are only read.
 
 ## Later parts

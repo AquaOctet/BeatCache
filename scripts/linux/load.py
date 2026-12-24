@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 
-APP = "/usr/bin/sample-organizer"
+APP = "/usr/bin/beatcache"
 LOG = "/tmp/app.log"
 DROPS = "/tmp/drops"
 EVERYTHING = {"root": None, "folder": None}
@@ -38,7 +38,7 @@ def xdo(*args):
 def app_window():
     for _ in range(120):
         out = subprocess.run(
-            ["xdotool", "search", "--name", "^Sample Organizer$"], capture_output=True, text=True
+            ["xdotool", "search", "--name", "^BeatCache$"], capture_output=True, text=True
         ).stdout.split()
         if out:
             return out[-1]

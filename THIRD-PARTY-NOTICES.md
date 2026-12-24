@@ -1,6 +1,6 @@
 # Third-party notices
 
-Sample Organizer includes this work by others, besides the open source libraries
+BeatCache includes this work by others, besides the open source libraries
 listed in `Cargo.lock` and `apps/desktop/pnpm-lock.yaml`:
 
 ## EfficientAT

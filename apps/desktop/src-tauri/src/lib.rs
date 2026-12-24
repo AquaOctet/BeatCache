@@ -1,4 +1,4 @@
-//! Tauri 2 shell for the sample organizer. All domain logic lives in the
+//! Tauri 2 shell for BeatCache. All domain logic lives in the
 //! `engine` crate; this crate only exposes commands to the React frontend.
 //!
 //! Startup opens the library at its default path, starts the preview player

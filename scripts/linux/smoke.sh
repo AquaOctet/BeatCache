@@ -26,7 +26,7 @@ sleep 1
 openbox >/dev/null 2>&1 &
 db=/root/.local/share/sampleorganizer/library.db
 start() {
-  sample-organizer >/tmp/app.log 2>&1 &
+  beatcache >/tmp/app.log 2>&1 &
   app=$!
 }
 fail() {
@@ -53,7 +53,7 @@ python3 /s/drop_target.py >/tmp/drops &
 start
 wait_for 60 "samples were not analyzed" \
   query "select count(*) from samples where analysis_state in ('embedded', 'categorized')" 3
-win=$(xdotool search --name '^Sample Organizer$' | tail -1)
+win=$(xdotool search --name '^BeatCache$' | tail -1)
 xdotool windowmove "$win" 0 0 sleep 3
 
 # Twice round, because a missed button release loses every second drag.
