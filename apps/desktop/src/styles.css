@@ -31,10 +31,11 @@ button {
   padding: 2px 8px;
   cursor: pointer;
 }
-button:hover:not(:disabled) {
+button:hover:not(:disabled, [aria-disabled="true"]) {
   border-color: var(--accent);
 }
-button:disabled {
+button:disabled,
+button[aria-disabled="true"] {
   opacity: 0.5;
   cursor: default;
 }
@@ -65,7 +66,8 @@ select {
 
 .app {
   display: grid;
-  grid-template-columns: 260px 1fr 280px;
+  /* The side panels give way between 1200 and 900 px. */
+  grid-template-columns: clamp(170px, 30vw - 100px, 260px) minmax(0, 1fr) clamp(210px, 23.333vw, 280px);
   grid-template-rows: 1fr auto;
   grid-template-areas:
     "tree center similar"
@@ -444,25 +446,61 @@ select {
   border-top: 1px solid var(--border);
   background: var(--panel);
   padding: 6px 8px;
+  container-type: inline-size;
 }
+/* The name and an error give way, nothing else does. If the rest does not fit,
+   the timing controls go to a second line as a whole. What the row shows
+   depends on its own width; without container queries it stays short. */
 .waveform-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   margin-bottom: 4px;
 }
-/* One line at any width: the name and an error give way, nothing else does. */
 .waveform-controls > * {
   flex: none;
   white-space: nowrap;
 }
-.waveform-controls > .waveform-name {
-  flex: 1 1 0;
-  min-width: 0;
-}
+.waveform-controls > .waveform-name,
 .waveform-controls > .error-text {
-  flex: 1 1 0;
-  min-width: 0;
+  flex: 1 1 48px;
+  min-width: 48px;
+}
+.timing-controls {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  margin-left: auto;
+}
+.waveform-controls .wide-only,
+.waveform-controls .tempo-source,
+.waveform-controls .reset-text {
+  display: none;
+}
+/* Always two lines here, so that nothing jumps from one sample to the next. */
+@container (max-width: 470px) {
+  .timing-controls {
+    flex-basis: 100%;
+    justify-content: flex-end;
+  }
+}
+@container (min-width: 640px) {
+  .waveform-controls {
+    gap: 8px;
+  }
+  .waveform-controls .tempo-source,
+  .waveform-controls .reset-text {
+    display: inline;
+  }
+  .waveform-controls .reset-icon {
+    display: none;
+  }
+}
+@container (min-width: 740px) {
+  .waveform-controls .wide-only {
+    display: inline;
+  }
 }
 .waveform-info {
   font-size: 12px;
@@ -531,19 +569,8 @@ select {
   pointer-events: none;
 }
 
-/* Room for the player's controls on one line, with some of the name left. */
-.narrow-only {
-  display: none;
-}
-@media (max-width: 1300px) {
-  .waveform-controls .wide-only {
-    display: none;
-  }
-}
-@media (max-width: 1000px) {
-  .app {
-    grid-template-columns: 170px 1fr 210px;
-  }
+/* The side panels are narrower here. */
+@media (max-width: 1150px) {
   /* Counts go below a folder's name rather than push it out. */
   .tree-row.folder {
     flex-wrap: wrap;
@@ -553,16 +580,6 @@ select {
   }
   .tree-row.folder .counts {
     margin-left: auto;
-  }
-  .waveform-controls {
-    gap: 4px;
-  }
-  .waveform-controls .tempo-source,
-  .waveform-controls .reset-text {
-    display: none;
-  }
-  .narrow-only {
-    display: inline;
   }
 }
 

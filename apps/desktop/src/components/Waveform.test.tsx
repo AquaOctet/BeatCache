@@ -156,16 +156,51 @@ describe("timing grid", () => {
   });
 
   it("offers no tempo outside 20 to 500 BPM", () => {
-    const { change } = show(loop({ bpm: 39 }));
-    expect(button("Halve tempo")).toBeDisabled();
-    expect(button("Double tempo")).toBeEnabled();
+    const { change, onCorrectBpm } = show(loop({ bpm: 39 }));
+    const offered = (name: string) => {
+      onCorrectBpm.mockClear();
+      fireEvent.click(button(name));
+      expect(button(name)).toHaveAttribute("aria-disabled", String(!onCorrectBpm.mock.calls.length));
+      return onCorrectBpm.mock.calls.length === 1;
+    };
+    expect([offered("Halve tempo"), offered("Double tempo")]).toEqual([false, true]);
     change(loop({ bpm: 251 }));
-    expect(button("Halve tempo")).toBeEnabled();
-    expect(button("Double tempo")).toBeDisabled();
+    expect([offered("Halve tempo"), offered("Double tempo")]).toEqual([true, false]);
     change(loop({ bpm: 40 }));
-    expect(button("Halve tempo")).toBeEnabled();
+    expect(offered("Halve tempo")).toBe(true);
     change(loop({ bpm: 250 }));
-    expect(button("Double tempo")).toBeEnabled();
+    expect(offered("Double tempo")).toBe(true);
+  });
+
+  it("goes back to the automatic tempo although a stored one came back a bit different", () => {
+    const auto = 130.0108342361863;
+    const { onCorrectBpm, change } = show(loop({ bpm: auto * 2 * (1 + 2 ** -52), source: "you", auto }));
+    fireEvent.click(button("Halve tempo"));
+    expect(onCorrectBpm).toHaveBeenLastCalledWith(7, null);
+    change(loop({ bpm: 65.05, source: "you", auto: 130 }));
+    fireEvent.click(button("Double tempo"));
+    expect(onCorrectBpm).toHaveBeenLastCalledWith(7, 130.1);
+  });
+
+  it("keeps the keyboard focus after Reset and at the limits", () => {
+    const { change } = show(loop({ bpm: 130, source: "you", auto: 260 }));
+    button("Double tempo").focus();
+    change(loop({ bpm: 260, source: "name", auto: 260 }));
+    expect(button("Double tempo")).toHaveFocus();
+
+    change(loop({ bpm: 60, source: "you" }));
+    button("Reset tempo").focus();
+    fireEvent.click(button("Reset tempo"));
+    change(loop());
+    expect(button("Halve tempo")).toHaveFocus();
+  });
+
+  it("leaves out a number that would not fit at the right edge", () => {
+    width = 100;
+    show(loop({}, 4.25));
+    fireEvent.change(menu(), { target: { value: "1" } });
+    expect(lines("bar")).toBe(3);
+    expect(labels()).toEqual(["1", "2"]);
   });
 
   it("draws the chosen grid and keeps the choice", () => {

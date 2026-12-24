@@ -3,9 +3,9 @@
 // playhead follows the playback. Over it lies a beat grid, or a scale in
 // seconds when the sample has no tempo.
 
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type Ref } from "react";
 import { api, type SampleRow, type Tempo } from "../lib/api";
-import { barsOf, DIVISIONS, gridLines, snap, timeLines, type GridChoice, type GridLine } from "../lib/grid";
+import { barsOf, DIVISIONS, gridLines, snap, timeLines, wholeBars, type GridChoice, type GridLine } from "../lib/grid";
 import { useActiveTheme } from "../lib/theme";
 
 export interface WaveformProps {
@@ -36,6 +36,9 @@ const MAX_BPM = 500;
 
 const SOURCES = { you: "set by you", name: "from name", folder: "from folder", length: "from length" };
 
+/** A tempo read back from the library can differ in its last digits. */
+const isSameBpm = (a: number, b: number) => Math.abs(a - b) <= 1e-6 * b;
+
 /** A number with at most this many decimals, and no trailing zeros. */
 const short = (n: number, digits: number) => String(Number(n.toFixed(digits)));
 
@@ -44,9 +47,7 @@ function lengthText(seconds: number): string {
 }
 
 function barsText(bars: number): string | null {
-  const whole = Math.round(bars);
-  // The engine takes a loop for whole bars within 1%.
-  const text = Math.abs(bars - whole) <= whole * 0.01 ? String(whole) : short(bars, bars < 1 ? 2 : 1);
+  const text = short(wholeBars(bars), bars < 1 ? 2 : 1);
   return text === "0" ? null : `${text} ${text === "1" ? "bar" : "bars"}`;
 }
 
@@ -100,7 +101,7 @@ const Grid = memo(function Grid({ lines, width }: { lines: GridLine[]; width: nu
 function Info({ duration, bars, tempo }: { duration: number | null; bars: number | null; tempo: Tempo | null }) {
   const length = duration !== null && Number.isFinite(duration) && duration > 0 ? lengthText(duration) : null;
   const text = [length, bars && barsText(bars), tempo && `${short(tempo.bpm, 1)} BPM`].filter(Boolean).join(" · ");
-  const source = tempo?.source ? ` (${SOURCES[tempo.source]})` : "";
+  const source = tempo ? ` (${SOURCES[tempo.source]})` : "";
   return (
     <span className="waveform-info" title={text + source}>
       {text}
@@ -120,6 +121,7 @@ export default function Waveform({
 }: WaveformProps) {
   const trackRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const halveRef = useRef<HTMLButtonElement>(null);
   const headRef = useRef<HTMLDivElement>(null);
   const [peaks, setPeaks] = useState<[number, number][] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -226,16 +228,23 @@ export default function Waveform({
     onPlay(sample.sampleId, snapped ? snap(fraction, duration, tempo.bpm, choice, rect.width) : fraction);
   };
 
-  const tempoButton = (text: string, label: string, factor: number) => {
+  const tempoButton = (text: string, label: string, factor: number, ref?: Ref<HTMLButtonElement>) => {
     const next = (bpm ?? NaN) * factor;
+    const allowed = next >= MIN_BPM && next <= MAX_BPM;
+    const auto = tempo?.auto ?? null;
     return (
       <button
+        ref={ref}
         type="button"
         className="mini"
         aria-label={label}
         title={label}
-        disabled={!(next >= MIN_BPM && next <= MAX_BPM)}
-        onClick={() => sample && onCorrectBpm?.(sample.sampleId, next === tempo?.auto ? null : next)}
+        // Not `disabled` at the limits: that would take the keyboard focus away.
+        disabled={bpm === null}
+        aria-disabled={!allowed}
+        onClick={() => {
+          if (sample && allowed) onCorrectBpm?.(sample.sampleId, auto !== null && isSameBpm(next, auto) ? null : next);
+        }}
       >
         {text}
       </button>
@@ -260,42 +269,48 @@ export default function Waveform({
           </span>
         )}
         <Info duration={duration} bars={bars} tempo={tempo} />
-        {/* Left of the others, which must not move under the pointer. */}
-        {tempo?.source === "you" && (
-          <button
-            type="button"
-            className="mini"
-            aria-label="Reset tempo"
-            title="Back to the automatic tempo"
-            onClick={() => sample && onCorrectBpm?.(sample.sampleId, null)}
+        <span className="timing-controls">
+          {/* Left of the others, which must not move under the pointer. */}
+          {tempo?.source === "you" && (
+            <button
+              type="button"
+              className="mini"
+              aria-label="Reset tempo"
+              title="Back to the automatic tempo"
+              onClick={(e) => {
+                // This button goes away.
+                if (document.activeElement === e.currentTarget) halveRef.current?.focus();
+                if (sample) onCorrectBpm?.(sample.sampleId, null);
+              }}
+            >
+              <span className="reset-text">Reset</span>
+              <span className="reset-icon">↺</span>
+            </button>
+          )}
+          <span className="tempo-buttons">
+            {tempoButton("÷2", "Halve tempo", 0.5, halveRef)}
+            {tempoButton("×2", "Double tempo", 2)}
+          </span>
+          <select
+            className="grid-select"
+            aria-label="Grid"
+            title="Grid"
+            value={choice}
+            disabled={bars === null}
+            onChange={(e) => setChoice(parseGrid(e.target.value))}
           >
-            <span className="reset-text">Reset</span>
-            <span className="narrow-only">↺</span>
-          </button>
-        )}
-        <span className="tempo-buttons">
-          {tempoButton("÷2", "Halve tempo", 0.5)}
-          {tempoButton("×2", "Double tempo", 2)}
+            <option value="auto">Auto</option>
+            {DIVISIONS.map((d) => (
+              <option key={d} value={d}>
+                1/{d}
+              </option>
+            ))}
+          </select>
+          <label className="toggle" title="Play from the nearest grid line">
+            <input type="checkbox" checked={snapping} disabled={bars === null} onChange={(e) => setSnapping(e.target.checked)} />
+            Snap
+          </label>
         </span>
-        <select
-          className="grid-select"
-          aria-label="Grid"
-          title="Grid"
-          value={choice}
-          disabled={bars === null}
-          onChange={(e) => setChoice(parseGrid(e.target.value))}
-        >
-          <option value="auto">Auto</option>
-          {DIVISIONS.map((d) => (
-            <option key={d} value={d}>
-              1/{d}
-            </option>
-          ))}
-        </select>
-        <label className="toggle" title="Play from the nearest grid line">
-          <input type="checkbox" checked={snapping} disabled={bars === null} onChange={(e) => setSnapping(e.target.checked)} />
-          Snap
-        </label>
       </div>
       <div
         ref={trackRef}
