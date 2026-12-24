@@ -1,0 +1,148 @@
+/* The colour themes. To add one: copy a block, change its name and colours, and
+   add the name to lib/themeList.ts. themes.test.ts then checks that no variable
+   is missing and that everything is readable.
+
+   bg            sample list and window     panel     side panels and bars
+   raised        buttons                    field     inputs and selects
+   notice        banners                    hover, selection     rows
+   border        lines between areas        control-border       buttons, inputs
+   accent        marks, active text, filled chips; on-accent is text on it
+   meter         empty part of the progress bar
+   grid-*        lines of the timing grid over the waveform, and their labels */
+
+/* Cool charcoal with a sea-green accent. Also used if nothing sets a theme. */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #15191d;
+  --panel: #1c2126;
+  --raised: #272d34;
+  --field: #12161a;
+  --notice: #1f3036;
+  --hover: #222930;
+  --selection: #1d3f4a;
+  --meter: #343c45;
+  --border: #313941;
+  --control-border: #7a8793;
+  --fg: #e4e8eb;
+  --muted: #a3aeb8;
+  --accent: #62c5d6;
+  --on-accent: #08191d;
+  --focus: #9fe3ef;
+  --danger: #ff9088;
+  --warning: #e6b85c;
+  --ok: #7fcf9a;
+  --badge-uncertain: #c9b2f5;
+  --badge-missing: #a9b4be;
+  --badge-loop: #9ec3d8;
+  --waveform-bg: #101417;
+  --waveform: #8b9aa8;
+  --waveform-playing: #2f9db3;
+  --playhead: #ffffff;
+  --grid-bar: #66727d;
+  --grid-beat: #3b444d;
+  --grid-sub: #252c33;
+  --grid-label: #a3aeb8;
+}
+
+/* Lamp light: brown-black, amber accent, cream text. */
+:root[data-theme="warm"] {
+  color-scheme: dark;
+  --bg: #1b1613;
+  --panel: #231d19;
+  --raised: #312822;
+  --field: #171210;
+  --notice: #3a2c1b;
+  --hover: #2b231e;
+  --selection: #4b351d;
+  --meter: #40352d;
+  --border: #3d332b;
+  --control-border: #968474;
+  --fg: #f0e6d9;
+  --muted: #bfae9c;
+  --accent: #eeb05a;
+  --on-accent: #241603;
+  --focus: #ffd699;
+  --danger: #ff9a85;
+  --warning: #f0cf5e;
+  --ok: #a9c97a;
+  --badge-uncertain: #e0b3dc;
+  --badge-missing: #c0b1a1;
+  --badge-loop: #d3bd9f;
+  --waveform-bg: #14100e;
+  --waveform: #a89683;
+  --waveform-playing: #c4691f;
+  --playhead: #fffaf2;
+  --grid-bar: #7c6c5e;
+  --grid-beat: #483d34;
+  --grid-sub: #2d2520;
+  --grid-label: #bfae9c;
+}
+
+/* Mid grey like many DAWs: black ink, yellow selection. */
+:root[data-theme="grey"] {
+  color-scheme: light;
+  --bg: #b9b9b9;
+  --panel: #a9a9a9;
+  --raised: #c8c8c8;
+  --field: #d6d6d6;
+  --notice: #d3c9a8;
+  --hover: #c4c4c4;
+  --selection: #ecd07f;
+  --meter: #d0d0d0;
+  --border: #8a8a8a;
+  --control-border: #4f4f4f;
+  --fg: #111111;
+  --muted: #2f2f2f;
+  --accent: #262626;
+  --on-accent: #ffcf5c;
+  --focus: #0a3a6b;
+  --danger: #7a0f0f;
+  --warning: #523300;
+  --ok: #0f4420;
+  --badge-uncertain: #4b1a78;
+  --badge-missing: #363636;
+  --badge-loop: #1b3d57;
+  --waveform-bg: #cfcfcf;
+  --waveform: #4a4a4a;
+  --waveform-playing: #b84a00;
+  --playhead: #000000;
+  --grid-bar: #6e6e6e;
+  --grid-beat: #a2a2a2;
+  --grid-sub: #b9b9b9;
+  --grid-label: #3a3a3a;
+}
+
+/* Paper white with a deep teal accent, for bright rooms. */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #fcfcfb;
+  --panel: #f1f3f3;
+  --raised: #ffffff;
+  --field: #ffffff;
+  --notice: #e0eef0;
+  --hover: #e8ecec;
+  --selection: #c5e4e9;
+  --meter: #d3dadc;
+  --border: #d3dadc;
+  --control-border: #6c787d;
+  --fg: #16201f;
+  --muted: #4a575b;
+  --accent: #0a5f70;
+  --on-accent: #ffffff;
+  --focus: #004c8c;
+  --danger: #a3171f;
+  --warning: #6f4a00;
+  --ok: #14592f;
+  --badge-uncertain: #5f33a6;
+  --badge-missing: #4a575b;
+  --badge-loop: #2c5266;
+  --waveform-bg: #ffffff;
+  --waveform: #64757c;
+  --waveform-playing: #0e8ba3;
+  --playhead: #0b1214;
+  --grid-bar: #7f8b90;
+  --grid-beat: #bcc5c8;
+  --grid-sub: #dfe4e6;
+  --grid-label: #4a575b;
+}

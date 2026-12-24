@@ -3,6 +3,21 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      // Sets the theme before the first paint; the same rules as lib/theme.ts.
+      (function () {
+        var themes = __THEMES__; // filled in by vite.config.ts
+        var saved = null;
+        try {
+          saved = localStorage.getItem("theme");
+        } catch (e) {}
+        document.documentElement.dataset.theme = themes.includes(saved)
+          ? saved
+          : matchMedia("(prefers-color-scheme: light)").matches
+            ? "light"
+            : "dark";
+      })();
+    </script>
     <title>Sample Organizer</title>
   </head>
   <body>

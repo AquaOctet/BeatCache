@@ -28,6 +28,7 @@ import SampleList from "./components/SampleList";
 import Waveform from "./components/Waveform";
 import SimilarPanel from "./components/SimilarPanel";
 import ProgressBar from "./components/ProgressBar";
+import ThemeMenu from "./components/ThemeMenu";
 
 /** Rows per page; pages load on demand as the list scrolls to them. */
 const PAGE = 200;
@@ -736,6 +737,7 @@ export default function App() {
         onNextMessage={() => setLastError({ drop: "shown" })}
         onDismissMessages={() => setLastError({ drop: "all" })}
       />
+      <ThemeMenu />
     </div>
   );
 }

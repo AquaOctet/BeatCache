@@ -4,6 +4,7 @@
 
 import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { api, type SampleRow } from "../lib/api";
+import { useActiveTheme } from "../lib/theme";
 
 export interface WaveformProps {
   sample: SampleRow | null;
@@ -29,6 +30,7 @@ export default function Waveform({ sample, reachable = true, playing, playback =
   const [peaks, setPeaks] = useState<[number, number][] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const theme = useActiveTheme();
   const sampleId = sample?.sampleId ?? null;
   const duration = sample?.duration ?? null;
   useEffect(() => {
@@ -62,7 +64,7 @@ export default function Waveform({ sample, reachable = true, playing, playback =
     ctx.clearRect(0, 0, width, HEIGHT);
     if (!peaks || peaks.length === 0) return;
     const mid = HEIGHT / 2;
-    ctx.fillStyle = playing ? "#4c8bf5" : "#7a8899";
+    ctx.fillStyle = getComputedStyle(canvas).getPropertyValue(playing ? "--waveform-playing" : "--waveform").trim();
     const step = width / peaks.length;
     for (let i = 0; i < peaks.length; i++) {
       const [min, max] = peaks[i];
@@ -70,7 +72,7 @@ export default function Waveform({ sample, reachable = true, playing, playback =
       const bottom = mid - Math.min(0, min) * mid;
       ctx.fillRect(i * step, top, Math.max(1, step), Math.max(1, bottom - top));
     }
-  }, [peaks, playing]);
+  }, [peaks, playing, theme]);
 
   // The playhead is a positioned element moved on animation frames, so the
   // canvas is not redrawn while audio plays. Its position is estimated from

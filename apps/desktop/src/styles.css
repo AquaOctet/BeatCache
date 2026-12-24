@@ -2,38 +2,6 @@
   font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
   font-size: 13px;
   line-height: 1.4;
-  color-scheme: light dark;
-  --bg: #f6f6f6;
-  --panel: #ffffff;
-  --fg: #0f0f0f;
-  --muted: #6b7280;
-  --border: #dcdfe4;
-  --accent: #4c8bf5;
-  --accent-soft: #e3ecfd;
-  --row-hover: #f0f3f8;
-  --waiting: #b8860b;
-  --failed: #c62828;
-  --missing: #6b7280;
-  --uncertain: #7b3fe4;
-  --offline: #c62828;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #1e1f22;
-    --panel: #26282c;
-    --fg: #ececec;
-    --muted: #9aa3ad;
-    --border: #3a3d42;
-    --accent: #6ea0ff;
-    --accent-soft: #2b3c5e;
-    --row-hover: #2f3238;
-    --waiting: #e0b040;
-    --failed: #ff6b6b;
-    --missing: #9aa3ad;
-    --uncertain: #b48cff;
-    --offline: #ff6b6b;
-  }
 }
 
 * {
@@ -57,8 +25,8 @@ select {
 }
 
 button {
-  background: var(--panel);
-  border: 1px solid var(--border);
+  background: var(--raised);
+  border: 1px solid var(--control-border);
   border-radius: 4px;
   padding: 2px 8px;
   cursor: pointer;
@@ -76,14 +44,23 @@ button.mini {
   line-height: 18px;
 }
 button.mini.danger {
-  color: var(--failed);
+  color: var(--danger);
 }
 input,
 select {
-  background: var(--panel);
-  border: 1px solid var(--border);
+  background: var(--field);
+  border: 1px solid var(--control-border);
   border-radius: 4px;
   padding: 2px 6px;
+  accent-color: var(--accent);
+}
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 
 .app {
@@ -130,10 +107,11 @@ select {
   white-space: nowrap;
 }
 .tree-row:hover {
-  background: var(--row-hover);
+  background: var(--hover);
 }
 .tree-row.active {
-  background: var(--accent-soft);
+  background: var(--selection);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .tree-label {
   cursor: pointer;
@@ -146,6 +124,7 @@ select {
 }
 .tree-label.all.active {
   color: var(--accent);
+  text-decoration: underline;
 }
 .root-row .tree-label {
   font-weight: 600;
@@ -186,24 +165,34 @@ select {
   vertical-align: middle;
 }
 .badge-waiting {
-  color: var(--waiting);
+  color: var(--warning);
 }
 .badge-failed {
-  color: var(--failed);
+  color: var(--danger);
 }
 .badge-missing {
-  color: var(--missing);
+  color: var(--badge-missing);
   border-style: dashed;
 }
 .badge-uncertain {
-  color: var(--uncertain);
+  color: var(--badge-uncertain);
   margin-right: 4px;
 }
+/* Counts in the tree have no word in them, so a sign says what they count. */
+.counts .badge-waiting::before {
+  content: "… ";
+}
+.counts .badge-failed::before {
+  content: "! ";
+}
+.counts .badge-missing::before {
+  content: "? ";
+}
 .badge-offline {
-  color: var(--offline);
+  color: var(--danger);
 }
 .badge-loop {
-  color: var(--muted);
+  color: var(--badge-loop);
   margin-left: 4px;
 }
 
@@ -212,17 +201,17 @@ select {
   padding: 6px 8px;
   border: 1px solid var(--border);
   border-radius: 4px;
-  background: var(--accent-soft);
+  background: var(--notice);
   font-size: 12px;
 }
 .banner.offline {
-  border-color: var(--offline);
+  border-color: var(--danger);
   background: transparent;
-  color: var(--offline);
+  color: var(--danger);
 }
 .banner.error {
-  border-color: var(--failed);
-  color: var(--failed);
+  border-color: var(--danger);
+  color: var(--danger);
   background: transparent;
 }
 .empty {
@@ -234,7 +223,7 @@ select {
   color: var(--muted);
 }
 .error-text {
-  color: var(--failed);
+  color: var(--danger);
   font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -291,7 +280,7 @@ select {
 .chip.on {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .key-modes {
   display: inline-flex;
@@ -300,8 +289,9 @@ select {
   line-height: 14px;
 }
 .key-modes .active {
-  background: var(--accent-soft);
+  background: var(--selection);
   border-color: var(--accent);
+  box-shadow: inset 0 -2px 0 var(--accent);
 }
 /* Some keys of this mode are on, also while the other mode is shown. */
 .key-modes .has-keys {
@@ -387,6 +377,11 @@ select {
   padding: 0 2px;
   font-size: 12px;
 }
+/* One in every row: the text and the arrow say what it is, so the frame stays
+   quiet until it is needed. */
+.col-category select:not(:hover, :focus-visible) {
+  border-color: var(--border);
+}
 .sample-list-head .col-category {
   justify-content: space-between;
 }
@@ -406,7 +401,8 @@ select {
   position: relative;
 }
 .sample-list-body:focus-visible {
-  box-shadow: inset 0 0 0 1px var(--accent);
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 .sample-row {
   user-select: none;
@@ -415,13 +411,14 @@ select {
   white-space: nowrap;
 }
 .sample-row:hover {
-  background: var(--row-hover);
+  background: var(--hover);
 }
 .sample-row.selected {
-  background: var(--accent-soft);
+  background: var(--selection);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .sample-row.focused {
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px var(--accent);
 }
 .sample-row.state-missing {
   color: var(--muted);
@@ -469,7 +466,7 @@ select {
 .waveform-canvas {
   display: block;
   width: 100%;
-  background: var(--bg);
+  background: var(--waveform-bg);
   border-radius: 4px;
 }
 .waveform-playhead {
@@ -477,7 +474,7 @@ select {
   top: 0;
   bottom: 0;
   width: 1px;
-  background: #e8eef7;
+  background: var(--playhead);
   pointer-events: none;
 }
 
@@ -537,10 +534,11 @@ select {
   white-space: nowrap;
 }
 .similar-row:hover {
-  background: var(--row-hover);
+  background: var(--hover);
 }
 .similar-row.current {
-  background: var(--accent-soft);
+  background: var(--selection);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .similar-row .mini {
   line-height: 14px;
@@ -566,12 +564,14 @@ select {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  /* Room for the theme menu. */
+  padding-right: 162px;
 }
 .meter {
   width: 160px;
   height: 8px;
   border-radius: 4px;
-  background: var(--border);
+  background: var(--meter);
   overflow: hidden;
 }
 .meter-fill {
@@ -598,5 +598,24 @@ select {
   border-top: 1px solid var(--border);
 }
 .failed-path {
-  color: var(--failed);
+  color: var(--danger);
+}
+
+/* ---- theme menu ---- */
+/* Stands in the free right end of the progress bar. */
+.theme-menu {
+  grid-area: progress;
+  justify-self: end;
+  align-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.theme-menu select {
+  width: 110px;
+  padding: 0 4px;
+  color: var(--fg);
 }
