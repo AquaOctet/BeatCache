@@ -124,6 +124,50 @@ fn button_held<R: Runtime>(_: &Window<R>) -> bool {
     true
 }
 
+/// Tells the web view that the mouse button is up. The drag session swallowed
+/// the real release, and without one WebKit takes the next press for part of
+/// the old one, so every second drag would be lost.
+#[cfg(target_os = "macos")]
+fn release_button<R: Runtime>(window: &Window<R>) {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSWindow};
+    use objc2_foundation::{NSPoint, NSProcessInfo};
+    use tauri::Manager;
+
+    let released = window
+        .get_webview_window(window.label())
+        .ok_or(tauri::Error::WindowNotFound)
+        .and_then(|w| {
+            w.with_webview(|webview| {
+                // SAFETY: Tauri runs this on the main thread, with pointers to
+                // the live WKWebView, which is an NSResponder, and its NSWindow.
+                let (view, ns_window) = unsafe {
+                    (
+                        &*webview.inner().cast::<NSResponder>(),
+                        &*webview.ns_window().cast::<NSWindow>(),
+                    )
+                };
+                let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                    NSEventType::LeftMouseUp,
+                    // Outside the page, so nothing there counts as clicked.
+                    NSPoint::new(-1.0, -1.0),
+                    NSEventModifierFlags::empty(),
+                    NSProcessInfo::processInfo().systemUptime(),
+                    ns_window.windowNumber(),
+                    None,
+                    0,
+                    1,
+                    0.0,
+                );
+                if let Some(event) = event {
+                    view.mouseUp(&event);
+                }
+            })
+        });
+    if let Err(e) = released {
+        eprintln!("[drag] could not release the button in the page: {e}");
+    }
+}
+
 /// Starts a native file drag for `paths` (one or many), without the files
 /// that are not on disk. Must be invoked
 /// while the mouse button is held (from a pointer-down or pointer-move
@@ -158,6 +202,8 @@ pub async fn start_drag<R: Runtime>(
         }
         let on_end = move |result: String, x: i32, y: i32| {
             let _ = end_tx.send(());
+            #[cfg(target_os = "macos")]
+            release_button(&emitter);
             let payload = DragResult {
                 result,
                 x,

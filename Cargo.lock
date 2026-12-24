@@ -905,6 +905,7 @@ dependencies = [
  "engine",
  "gtk",
  "objc2-app-kit",
+ "objc2-foundation",
  "serde",
  "serde_json",
  "stratum-dsp",
