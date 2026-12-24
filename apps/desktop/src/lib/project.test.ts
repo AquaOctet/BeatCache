@@ -26,9 +26,9 @@ describe("the project's tempo", () => {
   ])("reads %j as %s", (text, bpm) => expect(parseProjectBpm(text)).toBe(bpm));
 
   it("changes everything with a BPM, and only when it is on", () => {
-    expect(loopTempo(loop, on)).toEqual({ bpm: 130, projectBpm: 128, mode: "repitch" });
-    expect(loopTempo({ ...loop, isLoop: false }, on)).toEqual({ bpm: 130, projectBpm: 128, mode: "repitch" });
-    expect(loopTempo(loop, { ...on, mode: "stretch" })).toEqual({ bpm: 130, projectBpm: 128, mode: "stretch" });
+    expect(loopTempo(loop, on)).toEqual({ bpm: 130, projectBpm: 128, mode: "repitch", oneShot: false });
+    expect(loopTempo({ ...loop, isLoop: false }, on)).toEqual({ bpm: 130, projectBpm: 128, mode: "repitch", oneShot: false });
+    expect(loopTempo(loop, { ...on, mode: "stretch" })).toEqual({ bpm: 130, projectBpm: 128, mode: "stretch", oneShot: false });
     expect(loopTempo({ ...loop, tempo: null }, on)).toBeNull();
     expect(loopTempo(loop, { ...on, on: false })).toBeNull();
     expect(loopTempo(loop, { ...on, mode: "original" })).toBeNull();
@@ -41,6 +41,12 @@ describe("the project's tempo", () => {
     expect(heardAs({ ...loop, isLoop: false }, off)).toEqual({ tempo: null, repeat: true });
     expect(heardAs({ ...loop, isLoop: false, tempo: null }, { ...on, repeat: true })).toBeUndefined();
     expect(heardAs(loop, { ...on, on: false })).toBeUndefined();
+  });
+
+  it("knows a one-shot, which has no tempo of its own", () => {
+    const own = { bpm: 70, source: "you", auto: null, autoSource: null } as const;
+    expect(loopTempo({ ...loop, isLoop: false, tempo: own }, on)?.oneShot).toBe(true);
+    expect(loopTempo({ ...loop, tempo: own }, on)?.oneShot).toBe(false);
   });
 
   it("says what happens to a loop", () => {

@@ -56,7 +56,7 @@ export const tempoMode = ({ on, mode }: Project) => (on && mode !== "original" ?
 export function loopTempo(row: SampleRow | null, project: Project): LoopTempo | null {
   const mode = tempoMode(project);
   if (!mode || !row?.tempo) return null;
-  return { bpm: row.tempo.bpm, projectBpm: project.bpm, mode };
+  return { bpm: row.tempo.bpm, projectBpm: project.bpm, mode, oneShot: !row.isLoop && row.tempo.auto === null };
 }
 
 /** How this sample is to be heard; undefined for once through, as it is. */
@@ -68,13 +68,13 @@ export function heardAs(row: SampleRow, project: Project): Heard | undefined {
 
 /** 1, ½ or 2 times the project's tempo, whichever changes the loop least. The
  * engine has the same rule (`Repitch::target_bpm`). */
-function factor({ bpm, projectBpm }: Omit<LoopTempo, "mode">): number {
+function factor({ bpm, projectBpm }: Pick<LoopTempo, "bpm" | "projectBpm">): number {
   const change = (f: number) => Math.abs(Math.log((projectBpm * f) / bpm));
   return [1, 0.5, 2].reduce((best, f) => (change(f) < change(best) ? f : best));
 }
 
 /** What happens to a loop, and in more words; `same` when nothing does. */
-export function describeChange(tempo: LoopTempo): { same: boolean; change: string; counted: string; title: string } {
+export function describeChange(tempo: Omit<LoopTempo, "oneShot">): { same: boolean; change: string; counted: string; title: string } {
   const times = factor(tempo);
   const counted = times === 2 ? " · half time" : times === 0.5 ? " · double time" : "";
   const speed = short(((tempo.projectBpm * times) / tempo.bpm) * 100, 1);

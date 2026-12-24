@@ -76,6 +76,7 @@ pub struct TempoChange {
     loop_bpm: f64,
     project_bpm: f64,
     mode: Mode,
+    one_shot: bool,
 }
 
 impl TempoChange {
@@ -91,7 +92,14 @@ impl TempoChange {
             loop_bpm,
             project_bpm,
             mode,
+            one_shot: false,
         })
+    }
+
+    /// For a sample that is no loop. Stretching spreads a hit over some time,
+    /// and that of its start must not be heard at its end.
+    pub fn of_one_shot(self, one_shot: bool) -> Self {
+        Self { one_shot, ..self }
     }
 
     pub fn repitch(loop_bpm: f64, project_bpm: f64) -> Result<Self> {
@@ -127,6 +135,7 @@ impl TempoChange {
         let bar = BAR / self.loop_bpm * rate;
         let bars = (frames_in / bar).round();
         let off = frames_in - bars * bar;
+        let stretched = self.mode == Mode::Stretch;
         // The rule by which the player shows whole bars.
         if bars >= 1.0 && off.abs() <= bars * bar * 0.01 {
             let out = (bars * BAR / target * rate).round();
@@ -136,13 +145,13 @@ impl TempoChange {
             } else {
                 out / frames_in
             };
-            return Plan::new(out, ratio, cut, !cut);
+            let ends = cut || (stretched && self.one_shot);
+            return Plan::new(out, ratio, cut, !ends);
         }
         let out = (frames_in * self.loop_bpm / target).round();
         let ratio = if frames > 0 { out / frames_in } else { 1.0 };
-        // Stretching spreads a hit over some time: that of the start must not
-        // be heard at the end of a sample that does not go round.
-        Plan::new(out, ratio, false, self.mode == Mode::Repitch)
+        // Without whole bars it does not go round either.
+        Plan::new(out, ratio, false, !stretched)
     }
 }
 
@@ -426,7 +435,7 @@ impl Stage {
     fn new(mode: Mode, plan: &Plan, frames_in: u64, rate: u32, channels: usize) -> Result<Self> {
         // At its own speed nothing has to be stretched.
         Ok(if mode == Mode::Stretch && plan.ratio != 1.0 {
-            Self::Stretching(Box::new(Stretching::new(plan, frames_in, rate, channels)))
+            Self::Stretching(Box::new(Stretching::new(plan, frames_in, rate, channels)?))
         } else {
             Self::Resampling(Box::new(Resampling::new(plan, frames_in, rate, channels)?))
         })
@@ -478,10 +487,7 @@ impl Stage {
     fn feed(&mut self, samples: &[f32], out: &mut Vec<f32>) -> Result<()> {
         match self {
             Self::Resampling(r) => r.feed(samples, out),
-            Self::Stretching(s) => {
-                s.feed(samples, out);
-                Ok(())
-            }
+            Self::Stretching(s) => s.feed(samples, out),
         }
     }
 
@@ -489,10 +495,7 @@ impl Stage {
     fn finish(&mut self, out: &mut Vec<f32>) -> Result<()> {
         match self {
             Self::Resampling(r) => r.finish(out),
-            Self::Stretching(s) => {
-                s.finish(out);
-                Ok(())
-            }
+            Self::Stretching(s) => s.finish(out),
         }
     }
 }
@@ -688,8 +691,11 @@ impl LongRender {
             if from.is_none() {
                 stage.skip_to(plan.frames);
             }
-            if let (Stage::Stretching(stretching), true) = (&mut stage, plan.joined) {
-                stretching.join(&long.tail, &long.head);
+        }
+        if let Stage::Stretching(stretching) = &mut stage {
+            // From the start it finds out by itself.
+            if plan.joined && stretching.at() > 0 {
+                stretching.join(&long.tail, &long.head)?;
             }
         }
         Ok(Self {
@@ -834,5 +840,71 @@ impl Renders {
             })
             .count();
         kept.truncate(fitting.max(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rest of a loop from `start`.
+    fn pass(long: &Arc<Long>, change: &TempoChange, start: f64) -> Vec<f32> {
+        let mut render = LongRender::open(long, change, &|| start, &|| false).unwrap();
+        let mut samples = Vec::new();
+        while let Some(chunk) = render.next_chunk().unwrap() {
+            samples.extend(chunk);
+        }
+        samples
+    }
+
+    #[test]
+    fn a_long_loop_repeats_without_a_click_wherever_it_was_started() {
+        // Low, because the loops have to be long.
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.wav");
+        // The loop's tempo, its bars and the project's tempo. Above twice the
+        // length the library uses random phases.
+        for (bpm, bars, project) in [(120.0, 16.0, 133.0), (200.0, 28.0, 40.0)] {
+            let frames = (bars * BAR / bpm * f64::from(RATE)).round() as usize;
+            let waves = (frames / 100) as f64;
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: RATE,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut wav = hound::WavWriter::create(&path, spec).unwrap();
+            for i in 0..frames {
+                let at = i as f64 / frames as f64 * waves;
+                let value = 0.5 * (std::f64::consts::TAU * at).sin();
+                wav.write_sample(value as f32).unwrap();
+            }
+            wav.finalize().unwrap();
+            let Read::Long(long) = read(&path, &|| false).unwrap() else {
+                panic!("it is long");
+            };
+            let long = Arc::new(long);
+            for change in [
+                TempoChange::stretch(bpm, project).unwrap(),
+                TempoChange::repitch(bpm, project).unwrap(),
+            ] {
+                let whole = pass(&long, &change, 0.0);
+                assert!(whole == pass(&long, &change, 0.0), "the same every time");
+                let step = |a: f32, b: f32| (a - b).abs();
+                let usual = whole.windows(2).map(|w| step(w[0], w[1]));
+                let usual = usual.fold(0.0, f32::max);
+                for start in [0.0, 0.0001, 0.004, 0.018, 0.03, 0.5, 0.99] {
+                    let first = pass(&long, &change, start);
+                    // The end, where it is faded into the start, and beyond.
+                    let end = &first[first.len() - 1000..];
+                    let around: Vec<f32> = end.iter().chain(&whole[..1000]).copied().collect();
+                    let most = around.windows(2).map(|w| step(w[0], w[1]));
+                    let most = most.fold(0.0, f32::max);
+                    let case = format!("{start} of {bpm} at {project}");
+                    assert!(most < usual * 1.4, "{case}: {most}, usually {usual}");
+                }
+            }
+        }
     }
 }

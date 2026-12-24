@@ -536,14 +536,14 @@ export default function App() {
   // The shown loop is the next one to be dragged, most of the time.
   const shownTempo = loopTempo(current, project);
   const shownId = current?.sampleId ?? null;
-  const { bpm: shownBpm = null, projectBpm = null, mode: shownMode = null } = shownTempo ?? {};
+  const { bpm: shownBpm = null, projectBpm = null, mode: shownMode = null, oneShot = false } = shownTempo ?? {};
   useEffect(() => {
     if (shownId === null || shownBpm === null || projectBpm === null || shownMode === null) return;
     let running = false;
     const timer = setTimeout(() => {
       running = true;
       api
-        .prepareLoop(shownId, { bpm: shownBpm, projectBpm, mode: shownMode })
+        .prepareLoop(shownId, { bpm: shownBpm, projectBpm, mode: shownMode, oneShot })
         // Playing or dragging it says what is wrong.
         .catch(() => {})
         .finally(() => (running = false));
@@ -552,7 +552,7 @@ export default function App() {
       clearTimeout(timer);
       if (running) api.cancelPrepare().catch(() => {});
     };
-  }, [shownId, shownBpm, projectBpm, shownMode]);
+  }, [shownId, shownBpm, projectBpm, shownMode, oneShot]);
 
   const pick = useCallback(
     (row: SampleRow, autoPlay: boolean) => {

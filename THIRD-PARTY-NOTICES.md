@@ -31,7 +31,8 @@ SOFTWARE.
 ## Signalsmith Stretch
 
 Stretch keeps the pitch of a loop with Signalsmith Stretch and Signalsmith
-Linear (https://github.com/Signalsmith-Audio/signalsmith-stretch). MIT licence:
+Linear (https://github.com/Signalsmith-Audio/signalsmith-stretch), copied
+unchanged to `crates/signalsmith/vendor`. MIT licence:
 
 Copyright (c) 2022 Geraint Luff / Signalsmith Audio Ltd.
 Copyright (c) 2025 Signalsmith Audio

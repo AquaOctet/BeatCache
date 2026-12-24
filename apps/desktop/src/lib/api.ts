@@ -86,6 +86,8 @@ export interface LoopTempo {
   projectBpm: number;
   /** Whether the pitch goes along with the speed, or stays. */
   mode: "repitch" | "stretch";
+  /** Neither taken for a loop nor whole bars long by its name. */
+  oneShot: boolean;
 }
 
 /** How a sample is played. */

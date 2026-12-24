@@ -812,6 +812,8 @@ pub struct LoopTempoDto {
     pub bpm: f64,
     pub project_bpm: f64,
     pub mode: ModeDto,
+    /// Neither taken for a loop nor whole bars long by its name.
+    pub one_shot: bool,
 }
 
 /// Mirrors [`engine::player::Mode`].
@@ -833,7 +835,9 @@ impl ModeDto {
 
 impl LoopTempoDto {
     fn to_change(self) -> Result<TempoChange, String> {
-        TempoChange::new(self.mode.to_mode(), self.bpm, self.project_bpm).map_err(err)
+        TempoChange::new(self.mode.to_mode(), self.bpm, self.project_bpm)
+            .map(|c| c.of_one_shot(self.one_shot))
+            .map_err(err)
     }
 }
 

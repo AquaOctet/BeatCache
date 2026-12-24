@@ -1,0 +1,11 @@
+[package]
+name = "signalsmith"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The part of Signalsmith Stretch that BeatCache uses"
+
+[build-dependencies]
+cc = "1.2"

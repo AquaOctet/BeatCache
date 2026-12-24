@@ -34,8 +34,8 @@ symphonia = { version = "0.5", default-features = false, features = [
 rodio = { version = "0.22", default-features = false, features = ["playback"] }
 # writes the files that are dragged at the project's tempo
 hound = "3.5"
-# keeps the pitch while the length changes; C++, needs libclang to build
-signalsmith-stretch = "0.1.3"
+# keeps the pitch while the length changes; C++
+signalsmith = { path = "../signalsmith" }
 
 # embedding (U6, KTD3): EfficientAT mn10_as through ONNX Runtime.
 # `download-binaries` fetches a prebuilt libonnxruntime at build time (dev);

@@ -768,6 +768,28 @@ fn a_stretched_one_shot_does_not_hear_its_start_at_its_end() {
     let end = samples[80_000..].iter().fold(0.0f32, |m, s| m.max(s.abs()));
     assert!(end < 1e-3, "{end}");
 
+    // Also when it happens to be whole bars long.
+    let frames = bars(1.0, 120.0);
+    write_wav(&path, 1, frames, |i, _| {
+        (0.9 * (-(i as f64) / 2000.0).exp() * (i as f64 * 0.05).cos()) as f32
+    });
+    for project in [100.0, 130.0] {
+        let change = TempoChange::stretch(120.0, project).unwrap();
+        let end = |one_shot| {
+            let heard = Heard {
+                change: Some(change.of_one_shot(one_shot)),
+                repeat: false,
+            };
+            player.play_as(&path, 0.0, heard).unwrap();
+            let samples = probe.pull(usize::MAX);
+            assert_eq!(samples.len(), bars(1.0, project));
+            let last = &samples[samples.len() - 2000..];
+            last.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        };
+        assert!(end(true) < 1e-3, "{project}: {}", end(true));
+        assert!(end(false) > 0.1, "a loop leads into its start");
+    }
+
     for frames in [0, 1, 50] {
         write_wav(&path, 2, frames, |_, _| 0.5);
         let started = player.play_as(&path, 0.0, stretched(130.0, 104.0, true));
@@ -818,4 +840,78 @@ fn a_long_stretched_loop_is_the_same_streamed_and_dragged() {
             assert!(off < 180, "{start} at {project}: off by {off}");
         }
     }
+}
+
+#[test]
+fn stretching_gives_the_same_file_every_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.wav");
+    write_wav(&path, 1, bars(4.0, 170.0), hits(170.0));
+    let folder = dir.path().join("Out");
+    for _ in 0..2 {
+        // A new player has nothing rendered yet.
+        let (player, _) = null_player();
+        let change = TempoChange::stretch(170.0, 40.0).unwrap();
+        drag(&player, &folder, &path, change);
+    }
+    assert_eq!(names(&folder), ["loop stretched [40 BPM].wav"]);
+}
+
+#[test]
+fn stretching_survives_damaged_and_odd_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.wav");
+    write_wav(&path, 1, 100_000, |i, _| {
+        if i == 30_000 {
+            1e30
+        } else {
+            0.3 * (i as f32 * 0.1).sin()
+        }
+    });
+    let (player, probe) = null_player();
+    player
+        .play_as(&path, 0.0, stretched(120.0, 110.0, false))
+        .unwrap();
+    let samples = probe.pull(usize::MAX);
+    assert!(samples.iter().all(|s| s.is_finite()));
+    assert!(samples[samples.len() - 5000..]
+        .iter()
+        .any(|s| s.abs() > 0.1));
+
+    // What was before a silence is not heard after it, however fast it gets.
+    let second = RATE as usize;
+    write_wav(&path, 1, second * 5, |i, _| {
+        let on = i < second || i >= second * 4;
+        if on {
+            0.5 * (i as f32 * 0.1).sin()
+        } else {
+            0.0
+        }
+    });
+    for project in [170.0, 250.0] {
+        let change = TempoChange::stretch(21.0, project).unwrap();
+        let times = 21.0 / change.target_bpm();
+        player
+            .play_as(&path, 0.0, stretched(21.0, project, false))
+            .unwrap();
+        let samples = probe.pull(usize::MAX);
+        let at = |seconds: f64| (seconds * times * f64::from(RATE)) as usize;
+        let silence = &samples[at(1.0) + 3500..at(4.0) - 3500];
+        let loudest = silence.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(loudest < 0.01, "{project}: {loudest}");
+    }
+
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 30,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(&path, spec).unwrap();
+    for _ in 0..100 {
+        w.write_sample(0.1f32).unwrap();
+    }
+    w.finalize().unwrap();
+    let odd = player.play_as(&path, 0.0, stretched(120.0, 110.0, false));
+    assert!(odd.unwrap_err().to_string().contains("cannot be stretched"));
 }

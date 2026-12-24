@@ -129,16 +129,15 @@ fn tempo_changes(
         };
         let SampleId(id) = id;
         let chosen = project.choices.get(&id).copied();
-        tempo::resolve(
-            rel.as_str(),
-            sample.duration,
-            sample.descriptors.is_loop == Some(true),
-            chosen.unwrap_or(sample.corrected_bpm),
-        )
-        .map(|t| {
-            TempoChange::new(project.mode.to_mode(), t.bpm, project.bpm).map_err(|e| e.to_string())
-        })
-        .transpose()
+        let is_loop = sample.descriptors.is_loop == Some(true);
+        let corrected = chosen.unwrap_or(sample.corrected_bpm);
+        tempo::resolve(rel.as_str(), sample.duration, is_loop, corrected)
+            .map(|t| {
+                TempoChange::new(project.mode.to_mode(), t.bpm, project.bpm)
+                    .map(|c| c.of_one_shot(!is_loop && t.auto.is_none()))
+                    .map_err(|e| e.to_string())
+            })
+            .transpose()
     };
     paths.iter().map(change).collect()
 }
