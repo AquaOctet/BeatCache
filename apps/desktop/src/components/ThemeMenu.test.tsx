@@ -21,6 +21,11 @@ describe("ThemeMenu", () => {
     render(<ThemeMenu />);
     const menu = screen.getByRole("combobox", { name: "Theme" }) as HTMLSelectElement;
     expect([...menu.options].map((o) => o.text)).toEqual(["System", ...THEMES.map((t) => t.name)]);
+    const grouped = [...menu.querySelectorAll("optgroup")].map((g) => [g.label, g.children.length]);
+    expect(grouped).toEqual([
+      ["Dark themes", THEMES.filter((t) => t.scheme === "dark").length],
+      ["Light themes", THEMES.filter((t) => t.scheme === "light").length],
+    ]);
     expect(menu.value).toBe("system");
     fireEvent.change(menu, { target: { value: "warm" } });
     expect(menu.value).toBe("warm");
