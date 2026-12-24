@@ -7,7 +7,7 @@
     "core:default",
     {
       "identifier": "opener:allow-open-url",
-      "allow": [{ "url": "https://gitlab.com/void-realm-solutions/sample-organizer-downloads/-/releases/v*" }]
+      "allow": [{ "url": "https://gitlab.com/void-realm-solutions/beatcache-downloads/-/releases/v*" }]
     },
     "dialog:allow-open",
     "dialog:allow-message",

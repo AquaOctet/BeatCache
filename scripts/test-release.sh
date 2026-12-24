@@ -207,7 +207,7 @@ public=$STATE/public
 case "$path" in
 "")
   jq -n --arg visibility "${VISIBILITY:-public}" \
-    '{path_with_namespace: "void-realm-solutions/sample-organizer-downloads", $visibility}' >"$2"
+    '{path_with_namespace: "void-realm-solutions/beatcache-downloads", $visibility}' >"$2"
   printf 200
   exit
   ;;
@@ -386,7 +386,7 @@ check "links to each file" \
   [ "$(jq -r '.assets.links[] | select(.url == "https://gitlab.com/api/v4/projects/90696613/packages/generic/beatcache/9.9.9/" + .name) | .name' "$public/release.json" | LC_ALL=C sort)" = "$all_files" ]
 check "sets the tag and the notes" \
   [ "$(jq -r '.tag_name, .ref, .description' "$public/release.json")" = "$(printf 'v9.9.9\nmain\nnotes')" ]
-check "adds a README" grep -q "sample-organizer-downloads/-/releases" "$public/README.md"
+check "adds a README" grep -q "beatcache-downloads/-/releases" "$public/README.md"
 check "says nothing about the private project" [ -z "$(grep -rl audio-organzer "$public")" ]
 check "leaves no download behind" [ ! -e "$work/dist-release/download" ]
 cp "$public/release.json" "$state/before"
@@ -523,7 +523,7 @@ check "refuses a line after one that is not UTF-8" failed
 check "nothing is made public" nothing_public
 cat >"$work/docs/releases/v9.9.9.md" <<'EOF'
 # Changes
-Older versions: https://gitlab.com/void-realm-solutions/sample-organizer-downloads/-/releases
+Older versions: https://gitlab.com/void-realm-solutions/beatcache-downloads/-/releases
 Finds samples in C#3 and F#1, up to 2,000 files! 3 of them at once &#38; more.
 EOF
 release publish-downloads

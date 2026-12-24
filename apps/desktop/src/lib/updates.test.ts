@@ -75,7 +75,7 @@ describe("newestRelease", () => {
 });
 
 describe("releasePage", () => {
-  const page = "https://gitlab.com/void-realm-solutions/sample-organizer-downloads/-/releases/v0.2.0";
+  const page = "https://gitlab.com/void-realm-solutions/beatcache-downloads/-/releases/v0.2.0";
 
   it("is the page of that version in the downloads project", () => {
     expect(releasePage("v0.2.0")).toBe(page);
