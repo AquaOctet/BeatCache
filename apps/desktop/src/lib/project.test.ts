@@ -26,8 +26,9 @@ describe("the project's tempo", () => {
   ])("reads %j as %s", (text, bpm) => expect(parseProjectBpm(text)).toBe(bpm));
 
   it("changes everything with a BPM, and only when it is on", () => {
-    expect(loopTempo(loop, on)).toEqual({ bpm: 130, projectBpm: 128 });
-    expect(loopTempo({ ...loop, isLoop: false }, on)).toEqual({ bpm: 130, projectBpm: 128 });
+    expect(loopTempo(loop, on)).toEqual({ bpm: 130, projectBpm: 128, mode: "repitch" });
+    expect(loopTempo({ ...loop, isLoop: false }, on)).toEqual({ bpm: 130, projectBpm: 128, mode: "repitch" });
+    expect(loopTempo(loop, { ...on, mode: "stretch" })).toEqual({ bpm: 130, projectBpm: 128, mode: "stretch" });
     expect(loopTempo({ ...loop, tempo: null }, on)).toBeNull();
     expect(loopTempo(loop, { ...on, on: false })).toBeNull();
     expect(loopTempo(loop, { ...on, mode: "original" })).toBeNull();
@@ -44,13 +45,14 @@ describe("the project's tempo", () => {
 
   it("says what happens to a loop", () => {
     const told = (bpm: number, projectBpm: number) => {
-      const { change, counted } = describeChange({ bpm, projectBpm });
+      const { change, counted } = describeChange({ bpm, projectBpm, mode: "repitch" });
       return change + counted;
     };
     expect(told(130, 128)).toBe("130 → 128");
     expect(told(174, 90)).toBe("174 → 90 · half time");
     expect(told(70, 140)).toBe("70 → 140 · double time");
-    expect(describeChange({ bpm: 100, projectBpm: 110 }).title).toBe("Plays at 110% of its speed");
-    expect([128, 64, 256, 129].map((bpm) => describeChange({ bpm, projectBpm: 128 }).same)).toEqual([true, true, true, false]);
+    expect(describeChange({ bpm: 100, projectBpm: 110, mode: "repitch" }).title).toBe("Plays at 110% of its speed");
+    expect(describeChange({ bpm: 100, projectBpm: 110, mode: "stretch" }).title).toBe("Plays at 110% of its speed, at the same pitch");
+    expect([128, 64, 256, 129].map((bpm) => describeChange({ bpm, projectBpm: 128, mode: "repitch" }).same)).toEqual([true, true, true, false]);
   });
 });

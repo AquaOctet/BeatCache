@@ -84,6 +84,8 @@ export interface DragStarted {
 export interface LoopTempo {
   bpm: number;
   projectBpm: number;
+  /** Whether the pitch goes along with the speed, or stays. */
+  mode: "repitch" | "stretch";
 }
 
 /** How a sample is played. */
@@ -107,6 +109,7 @@ export interface Started {
 /** The tempo that loops are dragged at. */
 export interface DragProject {
   bpm: number;
+  mode: LoopTempo["mode"];
   /** The tempos chosen in this session, by sample; null is the automatic one. */
   choices: Record<number, number | null>;
 }

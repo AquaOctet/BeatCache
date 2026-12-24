@@ -60,7 +60,7 @@ Ubuntu (other distributions: see the
 
 ```sh
 sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file \
-  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+  libxdo-dev libssl-dev libclang-dev libayatana-appindicator3-dev librsvg2-dev \
   libasound2-dev xdg-utils
 ```
 

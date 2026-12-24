@@ -5,12 +5,12 @@ import { short } from "../lib/grid";
 import BpmField from "./BpmField";
 import Icon from "./Icon";
 import {
-  changesTempo,
   describeChange,
   loopTempo,
   MAX_PROJECT_BPM,
   MIN_PROJECT_BPM,
   MODES,
+  tempoMode,
   type Project,
 } from "../lib/project";
 
@@ -41,7 +41,7 @@ export function TempoChange({ project, sample }: Pick<ProjectControlsProps, "pro
       </span>
     );
   }
-  if (!sample || !changesTempo(project)) return null;
+  if (!sample || !tempoMode(project)) return null;
   return (
     <span className="tempo-change" title="Type the BPM of this sample between ÷2 and ×2, and it follows the project BPM">
       No BPM, so it plays as it is
@@ -78,10 +78,11 @@ export default function ProjectControls({ project, onChange }: Omit<ProjectContr
           onChange={(e) => onChange({ on: e.target.checked })}
         />
         <span className="segments" role="group" aria-label="Mode">
-          {MODES.map(({ id, name }) => (
+          {MODES.map(({ id, name, title }) => (
             <button
               key={id}
               type="button"
+              title={title}
               className={project.on && project.mode === id ? "active" : undefined}
               aria-pressed={project.mode === id}
               disabled={!project.on}

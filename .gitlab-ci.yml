@@ -41,7 +41,7 @@ variables:
     - >
       apt-get install -y -qq --no-install-recommends
       libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev
-      libssl-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev git-lfs ca-certificates
+      libssl-dev libclang-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev git-lfs ca-certificates
     - curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
     - apt-get install -y -qq nodejs
     - corepack enable && corepack prepare pnpm@10.15.1 --activate

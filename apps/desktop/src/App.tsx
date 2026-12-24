@@ -23,7 +23,7 @@ import {
   type Sort,
   type Started,
 } from "./lib/api";
-import { changesTempo, heardAs, loopTempo, useProject } from "./lib/project";
+import { heardAs, loopTempo, tempoMode, useProject } from "./lib/project";
 import { EXTRA_COLUMNS, parseColumns, type ExtraColumn } from "./lib/columns";
 import { useAppVersion } from "./lib/useAppVersion";
 import { useStored } from "./lib/useStored";
@@ -536,14 +536,14 @@ export default function App() {
   // The shown loop is the next one to be dragged, most of the time.
   const shownTempo = loopTempo(current, project);
   const shownId = current?.sampleId ?? null;
-  const [shownBpm, projectBpm] = [shownTempo?.bpm ?? null, shownTempo?.projectBpm ?? null];
+  const { bpm: shownBpm = null, projectBpm = null, mode: shownMode = null } = shownTempo ?? {};
   useEffect(() => {
-    if (shownId === null || shownBpm === null || projectBpm === null) return;
+    if (shownId === null || shownBpm === null || projectBpm === null || shownMode === null) return;
     let running = false;
     const timer = setTimeout(() => {
       running = true;
       api
-        .prepareLoop(shownId, { bpm: shownBpm, projectBpm })
+        .prepareLoop(shownId, { bpm: shownBpm, projectBpm, mode: shownMode })
         // Playing or dragging it says what is wrong.
         .catch(() => {})
         .finally(() => (running = false));
@@ -552,7 +552,7 @@ export default function App() {
       clearTimeout(timer);
       if (running) api.cancelPrepare().catch(() => {});
     };
-  }, [shownId, shownBpm, projectBpm]);
+  }, [shownId, shownBpm, projectBpm, shownMode]);
 
   const pick = useCallback(
     (row: SampleRow, autoPlay: boolean) => {
@@ -666,7 +666,8 @@ export default function App() {
 
   /** Loops go as new files at this tempo; undefined when all go as they are. */
   const dragProject = useRef<DragProject>(undefined);
-  dragProject.current = changesTempo(project) ? { bpm: project.bpm, choices: Object.fromEntries(choices) } : undefined;
+  const mode = tempoMode(project);
+  dragProject.current = mode ? { bpm: project.bpm, mode, choices: Object.fromEntries(choices) } : undefined;
 
   const onDrag = useCallback<OnDrag>(async (paths, press) => {
     try {
