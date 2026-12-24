@@ -525,12 +525,22 @@ impl Shared {
             canonical,
             folder,
         };
-        lock(&self.watches).insert(root, (location, watch));
-        // Removed from the library meanwhile, by a thread that found no watch.
-        if self.lib.get_root(root)?.is_none() {
-            self.release(root);
-        }
-        Ok(())
+        // The root may have been removed meanwhile, by a thread that found no
+        // watch. Asked under the lock, so that `remove_root` either comes
+        // first and is seen here, or finds the watch and ends it.
+        let mut watches = lock(&self.watches);
+        let unwanted = match self.lib.get_root(root) {
+            Ok(Some(_)) => {
+                watches.insert(root, (location, watch));
+                return Ok(());
+            }
+            Ok(None) => Ok(()),
+            Err(e) => Err(e.into()),
+        };
+        // As in `release`.
+        drop(watches);
+        drop(watch);
+        unwanted
     }
 
     fn release(&self, root: RootId) {
@@ -1134,6 +1144,54 @@ mod tests {
         watcher.stop();
     }
 
+    #[test]
+    fn a_root_removed_while_its_watch_starts_is_never_listed_as_watched() {
+        let f = Fixture::new();
+        let (root, _dir) = f.root("A");
+        let (starting, started) = mpsc::channel();
+        let (let_go, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let log = Log::default();
+        let backend_log = Arc::clone(&log);
+        let (watcher, _events) = f.start(move |_| {
+            starting.send(()).unwrap();
+            lock(&gate).recv().unwrap();
+            Ok(Box::new(Logged(Arc::clone(&backend_log))))
+        });
+        std::thread::scope(|s| {
+            let scan = s.spawn(|| watcher.reconcile_now(root));
+            started.recv_timeout(LONG).unwrap();
+            watcher.remove_root(root).unwrap();
+            // The scan now stops where it asks whether the root still exists.
+            let reads = f.lib.hold_reads();
+            let_go.send(()).unwrap();
+            let deadline = Instant::now() + LONG;
+            let mut held_since = None;
+            let listed = loop {
+                match watcher.shared.watches.try_lock() {
+                    Ok(watches) if watches.contains_key(&root) => break true,
+                    Ok(_) => held_since = None,
+                    // Nobody can see the watches before the answer is there;
+                    // a lock held for a moment only is not that.
+                    Err(_) => {
+                        let since = *held_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() > Duration::from_millis(100) {
+                            break false;
+                        }
+                    }
+                }
+                assert!(Instant::now() < deadline, "the scan did not go on");
+                std::thread::yield_now();
+            };
+            drop(reads);
+            assert!(scan.join().unwrap().is_err());
+            assert!(!listed, "watched after its removal");
+        });
+        assert!(watcher.watched().is_empty());
+        assert_eq!(*lock(&log), ["end"], "the watch itself has ended");
+        watcher.stop();
+    }
+
     /// A network share whose server is gone: every access hangs.
     #[test]
     fn an_offline_root_that_hangs_delays_nothing_else() {
@@ -1174,12 +1232,18 @@ mod tests {
         }
         assert_eq!(next_observed(&events), "b.wav");
         watcher.remove_root(extra).unwrap();
-        assert_eq!(watcher.watched(), [disk]);
+        assert!(!watcher.watched().contains(&extra));
         // Past the time of the next poll there is still only one look.
         assert_eq!(
             looked.recv_timeout(OFFLINE_POLL * 2),
             Err(RecvTimeoutError::Timeout)
         );
+        // The rescans, which replace the watch, may take longer still.
+        let deadline = Instant::now() + LONG;
+        while watcher.watched() != [disk] {
+            assert!(Instant::now() < deadline, "{:?}", watcher.watched());
+            std::thread::yield_now();
+        }
 
         // The server answers again; the rescans asked for become one.
         let _ = events.try_iter().count();

@@ -81,6 +81,7 @@ pub fn reconcile_root_with(
     set_state(lib, root, RootState::Available, emit)?;
     match reconcile_scope(lib, &info, "", walked, emit) {
         Ok(mut report) => {
+            lib.demote_unreachable(root)?;
             // Again, in case the state was changed meanwhile.
             set_state(lib, root, RootState::Available, emit)?;
             report.state = RootState::Available;

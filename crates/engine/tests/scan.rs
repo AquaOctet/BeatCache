@@ -908,3 +908,34 @@ fn a_rename_that_only_changes_the_unicode_form_keeps_the_file_open() {
     );
     watcher.stop();
 }
+
+/// A failure stored after the file was found gone left samples in this state.
+#[test]
+fn a_failed_sample_without_a_file_becomes_missing_at_the_next_scan() {
+    let f = fixture();
+    for rel in ["gone.wav", "bad.wav"] {
+        write_file(&f.root_dir, rel, rel.as_bytes());
+    }
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    reconcile_root(&f.lib, root).unwrap();
+    let [gone, bad] =
+        ["gone.wav", "bad.wav"].map(|r| f.lib.sample_id_by_path(root, r).unwrap().unwrap());
+    fs::remove_file(f.root_dir.join("gone.wav")).unwrap();
+    reconcile_root(&f.lib, root).unwrap();
+    let reason = "cannot read gone.wav: No such file or directory (os error 2)";
+    for id in [gone, bad] {
+        f.lib
+            .set_analysis_state(id, AnalysisState::Failed, Some(reason))
+            .unwrap();
+    }
+
+    reconcile_root(&f.lib, root).unwrap();
+    let state = |id| f.lib.get_sample(id).unwrap().unwrap().analysis_state;
+    assert_eq!(state(gone), AnalysisState::Missing);
+    assert_eq!(state(bad), AnalysisState::Failed, "its file is there");
+
+    write_file(&f.root_dir, "gone.wav", b"gone.wav");
+    reconcile_root(&f.lib, root).unwrap();
+    assert_eq!(state(gone), AnalysisState::Failed, "as before it was gone");
+    assert_eq!(f.lib.retry_read_failures(root, Some(gone)).unwrap(), 1);
+}
