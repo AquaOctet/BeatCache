@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::db::{
     Library, Observation, ObserveOutcome, Root, RootId, RootState, SampleId, StoredPath,
 };
-use crate::hash::content_hash;
+use crate::hash::{content_hash, ContentHash};
 use crate::path::RelPath;
 use crate::scan::walker::{self, is_listable_rel_path, Unreadable, Walk, WalkedFile};
 use crate::scan::{Error, Result, ScanEvent};
@@ -281,7 +281,7 @@ fn reconcile_scope(
                 continue;
             }
         }
-        match observe_file(lib, root.id, file) {
+        match observe_file(lib, root, scope, file, &mut report, emit) {
             Ok(outcome) => {
                 report.hashed += 1;
                 match outcome {
@@ -408,12 +408,55 @@ fn unreadable_message(unreadable: &[Unreadable]) -> Option<String> {
     ))
 }
 
-fn observe_file(lib: &Library, root: RootId, file: &WalkedFile) -> Result<ObserveOutcome> {
+fn observe_file(
+    lib: &Library,
+    root: &Root,
+    scope: &str,
+    file: &WalkedFile,
+    report: &mut ReconcileReport,
+    emit: &mut dyn FnMut(ScanEvent),
+) -> Result<ObserveOutcome> {
     let hash = content_hash(&file.path)?;
+    // The new place of a moved file may be reported before its old one, which
+    // still counts as present then. A scan of the whole root has seen both.
+    if !scope.is_empty() {
+        mark_old_places_missing(lib, root, file, &hash, report, emit)?;
+    }
     Ok(lib.observe(&Observation {
-        root,
+        root: root.id,
         rel_path: file.rel_path.as_str(),
         hash,
         mtime: file.mtime,
     })?)
+}
+
+/// Marks the paths in `root` missing at which the content of `file` was known
+/// and is gone.
+fn mark_old_places_missing(
+    lib: &Library,
+    root: &Root,
+    file: &WalkedFile,
+    hash: &ContentHash,
+    report: &mut ReconcileReport,
+    emit: &mut dyn FnMut(ScanEvent),
+) -> Result<()> {
+    let Some(sample) = lib.get_sample_by_hash(hash)? else {
+        return Ok(());
+    };
+    for path in lib.paths_for_sample(sample.id)? {
+        let is_other = RelPath::new(&path.rel_path).key() != file.rel_path.key();
+        if path.root_id == root.id
+            && path.present
+            && is_other
+            && matches!(stat(&root.path.join(&path.rel_path)), Ok(None))
+        {
+            lib.mark_path_missing(root.id, &path.rel_path)?;
+            report.missing += 1;
+            emit(ScanEvent::Missing {
+                root: root.id,
+                rel_path: path.rel_path,
+            });
+        }
+    }
+    Ok(())
 }
