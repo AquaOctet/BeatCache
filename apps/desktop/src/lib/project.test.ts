@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { SampleRow } from "./api";
-import { describeChange, heardAs, loopTempo, parseProjectBpm, type Project } from "./project";
+import { describeChange, dragAs, heardAs, loopTempo, parseProjectBpm, type Project } from "./project";
 
-const on: Project = { bpm: 128, on: true, mode: "repitch", repeat: false };
+const on: Project = { bpm: 128, on: true, mode: "repitch", repeat: false, quantize: { on: false, to: "1/16", strength: 100 } };
 const loop = {
   sampleId: 1,
   isLoop: true,
@@ -47,6 +47,26 @@ describe("the project's tempo", () => {
     const own = { bpm: 70, source: "you", auto: null, autoSource: null } as const;
     expect(loopTempo({ ...loop, isLoop: false, tempo: own }, on)?.oneShot).toBe(true);
     expect(loopTempo({ ...loop, tempo: own }, on)?.oneShot).toBe(false);
+  });
+
+  it("quantizes short samples with a BPM, also at their own tempo", () => {
+    const short = { ...loop, duration: 2 };
+    const quantize = { to: "1/8", strength: 75 } as const;
+    const both: Project = { ...on, quantize: { ...quantize, on: true } };
+    const alone: Project = { ...both, on: false };
+    const tempo = { bpm: 130, projectBpm: 128, oneShot: false };
+    expect(loopTempo(short, both)).toEqual({ ...tempo, mode: "repitch", quantize });
+    expect(loopTempo(short, alone)).toEqual({ ...tempo, mode: "original", quantize });
+    expect(loopTempo({ ...short, duration: 30 }, both)).toEqual({ ...tempo, mode: "repitch" });
+    expect(loopTempo({ ...short, duration: 30 }, alone)).toBeNull();
+    expect(loopTempo({ ...short, duration: null }, alone)).toBeNull();
+    expect(loopTempo({ ...short, tempo: null }, alone)).toBeNull();
+    expect(heardAs(short, alone)).toEqual({ tempo: { ...tempo, mode: "original", quantize }, repeat: false });
+
+    expect(dragAs(both, {})).toEqual({ bpm: 128, mode: "repitch", quantize, choices: {} });
+    expect(dragAs(alone, { 1: 90 })).toEqual({ bpm: 128, mode: "original", quantize, choices: { 1: 90 } });
+    expect(dragAs(on, {})).toEqual({ bpm: 128, mode: "repitch", choices: {} });
+    expect(dragAs({ ...on, on: false }, {})).toBeUndefined();
   });
 
   it("says what happens to a loop", () => {

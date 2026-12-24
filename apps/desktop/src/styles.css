@@ -792,6 +792,7 @@ h3 {
   gap: 4px;
 }
 .grid-label,
+.quantize-toggle,
 .project-bpm {
   display: inline-flex;
   align-items: center;
@@ -864,7 +865,7 @@ h3 {
   background: var(--on-accent);
 }
 /* The controls get a line of their own. */
-@container (max-width: 1120px) {
+@container (max-width: 1500px) {
   .player-row {
     flex-wrap: wrap;
   }
@@ -916,6 +917,10 @@ h3 {
 }
 .waveform-grid .grid-sub {
   stroke: var(--grid-sub);
+}
+.waveform-grid .hit-marks {
+  fill: var(--accent);
+  stroke: var(--panel);
 }
 .waveform-grid text {
   fill: var(--grid-label);

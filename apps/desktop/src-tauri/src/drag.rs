@@ -25,12 +25,12 @@ use std::{
 
 use engine::db::{Library, SampleId};
 use engine::path::RelPath;
-use engine::player::{files, PlayerError, Renders, TempoChange};
+use engine::player::{files, PlayerError, Quantize, Renders, TempoChange};
 use engine::tempo;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime, State, Window};
 
-use crate::commands::ModeDto;
+use crate::commands::{ModeDto, QuantizeDto};
 use crate::state::AppState;
 
 /// Preview image shown under the cursor while dragging (the app icon).
@@ -72,11 +72,12 @@ pub struct DragStarted {
     unfinished: bool,
 }
 
-/// The tempo that loops are dragged at.
+/// How loops are dragged.
 #[derive(Deserialize, Clone, Debug)]
 pub struct ProjectDto {
     bpm: f64,
     mode: ModeDto,
+    quantize: Option<QuantizeDto>,
     /// Tempos chosen for samples in this session, saved or not; `None` is the
     /// automatic one.
     choices: HashMap<i64, Option<f64>>,
@@ -106,14 +107,16 @@ fn split_existing(paths: Vec<String>) -> Result<(Vec<PathBuf>, Vec<String>), Str
     Ok((found.into_iter().map(PathBuf::from).collect(), skipped))
 }
 
-/// The tempo change for each file: `None` for those that are dragged as they
-/// are, which is all without a BPM.
+/// The change for each file: `None` for those that are dragged as they are,
+/// which is all without a BPM, and those too long to be quantized when nothing
+/// else is to change.
 fn tempo_changes(
     lib: &Library,
     paths: &[PathBuf],
     project: &ProjectDto,
 ) -> Result<Vec<Option<TempoChange>>, String> {
     let roots = lib.list_roots().map_err(|e| e.to_string())?;
+    let quantize = project.quantize.map(QuantizeDto::to_quantize).transpose()?;
     let change = |path: &PathBuf| {
         let found = roots
             .iter()
@@ -134,11 +137,15 @@ fn tempo_changes(
         let chosen = project.choices.get(&id).copied();
         let is_loop = sample.descriptors.is_loop == Some(true);
         let corrected = chosen.unwrap_or(sample.corrected_bpm);
+        let quantize = quantize.filter(|_| Quantize::fits(sample.duration));
+        if quantize.is_none() && matches!(project.mode, ModeDto::Original) {
+            return Ok(None);
+        }
         tempo::resolve(rel.as_str(), sample.duration, is_loop, corrected)
             .map(|t| {
-                TempoChange::new(project.mode.to_mode(), t.bpm, project.bpm)
-                    .map(|c| c.of_one_shot(!is_loop && t.auto.is_none()))
-                    .map_err(|e| e.to_string())
+                let change = project.mode.to_change(t.bpm, project.bpm)?;
+                let one_shot = !is_loop && t.auto.is_none();
+                Ok(change.of_one_shot(one_shot).quantized(quantize))
             })
             .transpose()
     };
@@ -575,6 +582,7 @@ mod tests {
         ProjectDto {
             mode: ModeDto::Repitch,
             bpm,
+            quantize: None,
             choices: HashMap::new(),
         }
     }
@@ -613,6 +621,43 @@ mod tests {
     }
 
     #[test]
+    fn only_what_can_be_quantized_is_when_it_keeps_its_tempo() {
+        let f = Fixture::new(2);
+        let quantize = serde_json::from_str(r#"{"to":"1/8T","strength":75}"#).unwrap();
+        let mut project = ProjectDto {
+            mode: ModeDto::Original,
+            quantize: Some(quantize),
+            // Off, so it does not count.
+            ..project(128.0)
+        };
+        let long = f.sample("loop 1 120bpm.wav");
+        f.lib
+            .set_descriptors(
+                SampleId(2),
+                Some(30.0),
+                &engine::db::Descriptors {
+                    is_loop: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let paths = vec![f.sample("loop 0 120bpm.wav"), long, f.sample("kick.wav")];
+        let (files, _) = f.render(paths.clone(), &project).unwrap().unwrap();
+        let name = "loop 0 120bpm quantized 1-8T 75% [120 BPM].wav";
+        assert_eq!(files[0], f.out().join(name));
+        assert_eq!(files[1..], paths[1..]);
+
+        // At the project's tempo the long one is still made to fit.
+        project.mode = ModeDto::Repitch;
+        let changes = tempo_changes(&f.lib, &paths, &project).unwrap();
+        let quantized = |i: usize| changes[i].map(|c: TempoChange| c.quantize().is_some());
+        assert_eq!([0, 1, 2].map(quantized), [Some(true), Some(false), None]);
+
+        project.quantize = serde_json::from_str(r#"{"to":"1/8","strength":0}"#).unwrap();
+        assert!(tempo_changes(&f.lib, &paths, &project).is_err());
+    }
+
+    #[test]
     fn a_choice_that_is_not_saved_yet_counts() {
         let f = Fixture::new(1);
         let paths = [f.sample("loop 0 120bpm.wav")];
@@ -621,8 +666,8 @@ mod tests {
             let choices = choice.map(|c| (id.0, c)).into_iter().collect();
             let project = ProjectDto {
                 mode: ModeDto::Stretch,
-                bpm: 90.0,
                 choices,
+                ..project(90.0)
             };
             tempo_changes(&f.lib, &paths, &project).unwrap()[0]
         };
