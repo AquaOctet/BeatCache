@@ -74,6 +74,41 @@ export interface DragStarted {
   count: number;
   /** Requested files that are not on disk and were left out. */
   skipped: string[];
+  /** Loops that could not be rendered and were left out, with the reasons. */
+  unreadable?: string[];
+  /** The press ended while loops were still being rendered. */
+  unfinished?: boolean;
+}
+
+/** A loop's tempo as the player shows it, and the project's. */
+export interface LoopTempo {
+  bpm: number;
+  projectBpm: number;
+}
+
+/** How a sample is played. */
+export interface Heard {
+  /** Null plays it as it is. */
+  tempo: LoopTempo | null;
+  repeat: boolean;
+}
+
+/** A sample that has started to play. */
+export interface Started {
+  /** Where, as a fraction of its length. */
+  at: number;
+  /** What one time through takes; null when the file does not tell. */
+  seconds: number | null;
+  /** The part of its length that passes in a second; 0 when the file does not
+   * tell. */
+  speed: number;
+}
+
+/** The tempo that loops are dragged at. */
+export interface DragProject {
+  bpm: number;
+  /** The tempos chosen in this session, by sample; null is the automatic one. */
+  choices: Record<number, number | null>;
 }
 
 export interface ScopeSummary {
@@ -290,8 +325,16 @@ export const api = {
   sampleDetail: (sample: number) => invoke<SampleDetail | null>("sample_detail", { sample }),
   failedSamples: (limit: number) => invoke<FailedSample[]>("failed_samples", { limit }),
 
-  /** Plays a sample; `start` is a fraction of its length in 0..1. */
-  play: (sample: number, start = 0) => invoke<void>("play", { sample, start }),
+  /** Plays a sample; `start` is a fraction of its length in 0..1. Null when
+   * another call came before it could start. */
+  play: (sample: number, start = 0, heard?: Heard) =>
+    invoke<Started | null>("play", { sample, start, ...(heard && { heard }) }),
+  /** Changes how the playing sample is heard, from where it is by then; null
+   * when it is not playing any more. */
+  changeHeard: (sample: number, heard: Heard) => invoke<Started | null>("change_heard", { sample, heard }),
+  /** Renders a loop ahead of time; a later call ends this one. */
+  prepareLoop: (sample: number, tempo: LoopTempo) => invoke<void>("prepare_loop", { sample, tempo }),
+  cancelPrepare: () => invoke<void>("cancel_prepare"),
   stop: () => invoke<void>("stop"),
   playerState: () => invoke<{ playing: string | null }>("player_state"),
   peaks: (sample: number, width: number) => invoke<[number, number][]>("peaks", { sample, width }),
@@ -305,7 +348,8 @@ export const api = {
   analyzeNow: (sample: number) => invoke<void>("analyze_now", { sample }),
 
   /** Native drag-out (KTD8): call synchronously from a pointer-down handler. */
-  startDrag: (paths: string[], press: number) => invoke<DragStarted>("start_drag", { paths, press }),
+  startDrag: (paths: string[], press: number, project?: DragProject) =>
+    invoke<DragStarted>("start_drag", { paths, press, ...(project && { project }) }),
   /** The press has ended: a drag of it that has not started yet must not. */
   cancelDrag: (press: number) => invoke<void>("cancel_drag", { press }),
 

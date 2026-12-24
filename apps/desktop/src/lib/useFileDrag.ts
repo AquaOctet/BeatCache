@@ -35,6 +35,13 @@ let lastPress = 0;
  * remembers the highest press that has ended. */
 const nextPress = () => (lastPress = Math.max(lastPress + 1, Date.now()));
 
+/** The pointer passes text on its way out of the window. WebKit would mark it,
+ * and take the next press on a row for a drag of that text. */
+function markText(allowed: boolean) {
+  document.documentElement.classList.toggle("dragging-out", !allowed);
+  if (!allowed) window.getSelection()?.removeAllRanges();
+}
+
 /** `arm` prepares a drag from a pointer-down, `disarm` drops it again. */
 export function useFileDrag(onDrag: OnDrag) {
   const pending = useRef<Press | null>(null);
@@ -63,6 +70,7 @@ export function useFileDrag(onDrag: OnDrag) {
       });
     };
     const end = () => {
+      markText(true);
       pending.current = null;
       if (starting.current === null) return;
       api.cancelDrag(starting.current).catch((e) => console.warn("could not call off a drag", e));
@@ -80,6 +88,7 @@ export function useFileDrag(onDrag: OnDrag) {
     // Before the rows see the press, and also for presses outside them.
     window.addEventListener("pointerdown", end, true);
     return () => {
+      markText(true);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", end);
@@ -89,6 +98,7 @@ export function useFileDrag(onDrag: OnDrag) {
   }, [onDrag]);
 
   const arm = useCallback((e: { clientX: number; clientY: number }, paths: () => DragPaths, onClick?: () => void) => {
+    markText(false);
     pending.current = { x: e.clientX, y: e.clientY, moved: false, paths, onClick };
   }, []);
   const disarm = useCallback(() => {

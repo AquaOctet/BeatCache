@@ -14,11 +14,18 @@
 //! new `play` replaces the previous one, and a `play` that is superseded
 //! before it finishes loading is discarded. Stereo files play in stereo, mono
 //! files on both speakers; see [`PlaybackDecoder`] for the rest.
+//!
+//! A sample can also be [heard](Heard) at the project's tempo and repeated.
+//! Loops at another tempo are [rendered](render) by the loader thread; the
+//! same renders become the [files] a drag carries.
 
+pub mod files;
 pub mod output;
 pub mod peaks;
+pub mod render;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -26,9 +33,12 @@ use std::thread;
 use crate::analyze::{AnalyzeError, PlaybackDecoder};
 
 pub use output::{
-    AudioOutput, NullOutput, NullProbe, NullSnapshot, PlayedVoice, RetryOutput, RodioOutput, Voice,
+    AudioOutput, NullOutput, NullProbe, NullSnapshot, PlayedVoice, RetryOutput, RodioOutput,
+    SampleIter, Voice,
 };
 pub use peaks::{bucket, compute_peaks, Peaks, PeaksCache};
+use render::{Cancel, LongRender, Pass, Render};
+pub use render::{Renders, Repitch};
 
 /// Files at least this long are streamed instead of decoded into memory.
 pub const STREAM_THRESHOLD_SECS: f64 = 30.0;
@@ -54,6 +64,18 @@ pub enum PlayerError {
     /// A waveform was requested with zero width.
     #[error("waveform width must be at least 1")]
     InvalidWidth,
+    /// A tempo that loops cannot be played at.
+    #[error("{0}")]
+    Tempo(&'static str),
+    /// The rendered loops cannot be stored.
+    #[error("{0}")]
+    Files(String),
+    /// More than a WAV file can hold.
+    #[error("too long for a WAV file")]
+    TooLong,
+    /// Nobody waits for the result any more.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// Convenience alias used throughout the player module.
@@ -79,17 +101,42 @@ pub struct PlayerState {
     pub voices: usize,
 }
 
+/// How a sample is to be heard.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Heard {
+    /// Plays a loop at the project's tempo; `None` leaves it as it is.
+    pub repitch: Option<Repitch>,
+    /// Starts over at the end, until it is stopped.
+    pub repeat: bool,
+}
+
+/// A voice that has started, for following it on screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Started {
+    /// Where, as a fraction of the file's length.
+    pub at: f64,
+    /// What one time through takes; `None` when the file does not tell.
+    pub seconds: Option<f64>,
+    /// The part of the file that passes in a second; 0 when it does not tell.
+    pub speed: f64,
+}
+
+/// `None` when something else was asked for before it could start.
+type PlayReply = Sender<Result<Option<Started>>>;
+
 enum Command {
     Play {
         path: PathBuf,
-        /// Where to start, as a fraction of the file's length in `0..1`.
-        start: f64,
-        reply: Sender<Result<()>>,
+        heard: Heard,
+        /// Where to start, as a fraction of the file's length in `0..1`;
+        /// `None` goes on where the same file is playing now.
+        start: Option<f64>,
+        reply: PlayReply,
     },
     Loaded {
         generation: u64,
-        voice: Result<Voice>,
-        reply: Sender<Result<()>>,
+        voice: Result<Loaded>,
+        reply: PlayReply,
     },
     Stop {
         reply: Sender<()>,
@@ -104,6 +151,9 @@ enum Command {
 pub struct Player {
     tx: Sender<Command>,
     peaks: PeaksCache,
+    renders: Renders,
+    /// Counts the calls of [`Player::prepare`].
+    prepared: Arc<AtomicU64>,
 }
 
 impl Player {
@@ -137,6 +187,8 @@ impl Player {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let thread_tx = tx.clone();
+        let renders = Renders::default();
+        let thread_renders = renders.clone();
         thread::Builder::new()
             .name("engine-audio".into())
             .spawn(move || {
@@ -148,13 +200,15 @@ impl Player {
                     }
                 };
                 let _ = ready_tx.send(Ok(()));
-                audio_loop(output, rx, thread_tx);
+                audio_loop(output, rx, thread_tx, thread_renders);
             })
             .map_err(|e| PlayerError::Output(format!("spawn audio thread: {e}")))?;
         ready_rx.recv().map_err(|_| PlayerError::Disconnected)??;
         Ok(Player {
             tx,
             peaks: PeaksCache::new(PEAKS_CACHE_CAPACITY),
+            renders,
+            prepared: Arc::default(),
         })
     }
 
@@ -168,21 +222,60 @@ impl Player {
     /// file (a fraction, clamped to `0..1`). A file whose container does
     /// not declare its length plays from the beginning.
     pub fn play_from(&self, path: &Path, start: f64) -> Result<()> {
+        self.play_as(path, start, Heard::default()).map(|_| ())
+    }
+
+    /// [`play_from`](Self::play_from) at another tempo or repeated. `None`
+    /// when a later call took over before it could start.
+    pub fn play_as(&self, path: &Path, start: f64, heard: Heard) -> Result<Option<Started>> {
+        let start = if start.is_finite() {
+            start.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.request(path, Some(start), heard)
+    }
+
+    /// Changes how `path` is heard while it plays, from where it is by then.
+    /// `None`, and nothing starts, when it is not playing any more.
+    pub fn change(&self, path: &Path, heard: Heard) -> Result<Option<Started>> {
+        self.request(path, None, heard)
+    }
+
+    fn request(&self, path: &Path, start: Option<f64>, heard: Heard) -> Result<Option<Started>> {
         let (reply, rx) = mpsc::channel();
         self.send(Command::Play {
             path: path.to_path_buf(),
-            start: if start.is_finite() {
-                start.clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
+            heard,
+            start,
             reply,
         })?;
         rx.recv().map_err(|_| PlayerError::Disconnected)?
     }
 
+    /// Renders a loop ahead of time. A later call ends this one.
+    pub fn prepare(&self, path: &Path, repitch: &Repitch) -> Result<()> {
+        let call = self.prepared.fetch_add(1, Ordering::SeqCst) + 1;
+        let is_cancelled = || self.prepared.load(Ordering::SeqCst) != call;
+        match self.renders.prepare(path, repitch, &is_cancelled) {
+            Err(PlayerError::Cancelled) => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Ends [`prepare`](Self::prepare), as [`stop`](Self::stop) does.
+    pub fn cancel_prepare(&self) {
+        self.prepared.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The rendered loops, which files are made from.
+    pub fn renders(&self) -> &Renders {
+        &self.renders
+    }
+
     /// Silences the current voice and cancels any load in flight.
     pub fn stop(&self) -> Result<()> {
+        self.cancel_prepare();
         let (reply, rx) = mpsc::channel();
         self.send(Command::Stop { reply })?;
         rx.recv().map_err(|_| PlayerError::Disconnected)
@@ -217,36 +310,219 @@ impl Player {
 // audio thread
 // ---------------------------------------------------------------------------
 
-fn audio_loop(mut output: Box<dyn AudioOutput>, rx: Receiver<Command>, tx: Sender<Command>) {
-    let mut generation: u64 = 0;
-    let mut current: Option<(PathBuf, SourceMode)> = None;
+/// How far a voice has got: the next sample of its pass, counted from the
+/// start of the file.
+#[derive(Clone)]
+struct Position {
+    next: Arc<AtomicU64>,
+    channels: u64,
+    pass: Pass,
+    repeat: bool,
+}
+
+impl Position {
+    /// Whether the last sample has been taken, though it may not have been
+    /// heard yet.
+    fn has_ended(&self) -> bool {
+        let frame = self.next.load(Ordering::Relaxed) / self.channels;
+        !self.repeat && self.pass.frames.is_some_and(|frames| frame >= frames)
+    }
+
+    /// As a fraction of the file.
+    fn fraction(&self) -> f64 {
+        let frame = self.next.load(Ordering::Relaxed) / self.channels;
+        let frame = match self.pass.frames {
+            Some(frames) if frames > 0 && self.repeat => frame % frames,
+            _ => frame,
+        };
+        self.pass.fraction(frame)
+    }
+}
+
+/// Where a voice starts.
+#[derive(Clone)]
+enum Start {
+    At(f64),
+    /// Where another voice is by then.
+    From(Position),
+}
+
+impl Start {
+    fn fraction(&self) -> f64 {
+        match self {
+            Start::At(fraction) => *fraction,
+            Start::From(position) => position.fraction(),
+        }
+    }
+}
+
+/// A play that is still being loaded.
+struct Loading {
+    path: PathBuf,
+    start: Start,
+}
+
+struct Playing {
+    path: PathBuf,
+    mode: SourceMode,
+    position: Position,
+}
+
+/// A sample that is ready to be played.
+struct Loaded {
+    path: PathBuf,
+    sample_rate: u32,
+    channels: u16,
+    pass: Pass,
+    repeat: bool,
+    audio: Audio,
+}
+
+enum Audio {
+    /// Every sample; where to start is decided when it does.
+    Memory(Arc<Vec<f32>>, Start),
+    /// What the pump sends, and the frame that starts with.
+    Stream(StreamSamples, u64),
+}
+
+impl Loaded {
+    fn into_voice(self) -> (Voice, Playing, Started) {
+        let channels = u64::from(self.channels);
+        let next = Arc::new(AtomicU64::new(0));
+        let position = Position {
+            next: Arc::clone(&next),
+            channels,
+            pass: self.pass,
+            repeat: self.repeat,
+        };
+        let (mode, samples, total_frames): (_, SampleIter, _) = match self.audio {
+            Audio::Memory(samples, start) => {
+                let frames = samples.len() as u64 / channels;
+                let mut first = ((start.fraction() * self.pass.span) as u64).min(frames);
+                if self.repeat && first == frames {
+                    first = 0;
+                }
+                next.store(first * channels, Ordering::Relaxed);
+                let samples = MemorySamples {
+                    samples,
+                    at: (first * channels) as usize,
+                    repeat: self.repeat,
+                    next,
+                };
+                let total = (!self.repeat).then_some(frames - first);
+                (SourceMode::Memory, Box::new(samples), total)
+            }
+            Audio::Stream(mut samples, first) => {
+                next.store(first * channels, Ordering::Relaxed);
+                samples.next = next;
+                let total = self.pass.frames.filter(|_| !self.repeat);
+                (SourceMode::Streaming, Box::new(samples), total)
+            }
+        };
+        let rate = f64::from(self.sample_rate);
+        let started = Started {
+            at: position.fraction(),
+            seconds: self.pass.frames.map(|frames| frames as f64 / rate),
+            speed: self.pass.fraction(1) * rate,
+        };
+        let playing = Playing {
+            path: self.path.clone(),
+            mode,
+            position,
+        };
+        let voice = Voice {
+            path: self.path,
+            mode,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            total_frames,
+            samples,
+        };
+        (voice, playing, started)
+    }
+}
+
+fn audio_loop(
+    mut output: Box<dyn AudioOutput>,
+    rx: Receiver<Command>,
+    tx: Sender<Command>,
+    renders: Renders,
+) {
+    // Shared with the loaders, so that a superseded one can give up.
+    let generation = Arc::new(AtomicU64::new(0));
+    let mut loading: Option<Loading> = None;
+    let mut current: Option<Playing> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            Command::Play { path, start, reply } => {
-                generation += 1;
-                spawn_loader(path, start, generation, tx.clone(), reply);
+            Command::Play {
+                path,
+                heard,
+                start,
+                reply,
+            } => {
+                let start = match start {
+                    Some(start) => Start::At(start),
+                    None => {
+                        let playing = current.as_ref().filter(|_| output.is_playing());
+                        // What is about to start counts before what still plays.
+                        let start = match (&loading, playing) {
+                            (Some(l), _) if l.path == path => Some(l.start.clone()),
+                            (None, Some(p)) if p.path == path && !p.position.has_ended() => {
+                                Some(Start::From(p.position.clone()))
+                            }
+                            _ => None,
+                        };
+                        let Some(start) = start else {
+                            let _ = reply.send(Ok(None));
+                            continue;
+                        };
+                        start
+                    }
+                };
+                let number = generation.fetch_add(1, Ordering::SeqCst) + 1;
+                loading = Some(Loading {
+                    path: path.clone(),
+                    start: start.clone(),
+                });
+                let loader = Loader {
+                    path,
+                    start,
+                    heard,
+                    renders: renders.clone(),
+                    number,
+                    generation: Arc::clone(&generation),
+                };
+                spawn_loader(loader, tx.clone(), reply);
             }
             Command::Loaded {
-                generation: gen,
+                generation: number,
                 voice,
                 reply,
             } => {
-                if gen != generation {
+                if number != generation.load(Ordering::SeqCst) {
                     // Superseded by a newer play or a stop: drop the voice unplayed.
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(None));
                     continue;
                 }
-                let result = voice.and_then(|voice| {
-                    let info = (voice.path.clone(), voice.mode);
+                let start = loading.take().map(|l| l.start);
+                // It was to go on from a voice that has ended meanwhile.
+                let ended = |from: &Position| !output.is_playing() || from.has_ended();
+                if matches!(&start, Some(Start::From(from)) if ended(from)) {
+                    let _ = reply.send(Ok(None));
+                    continue;
+                }
+                let result = voice.and_then(|loaded| {
+                    let (voice, playing, started) = loaded.into_voice();
                     output.play(voice)?;
-                    current = Some(info);
-                    Ok(())
+                    current = Some(playing);
+                    Ok(Some(started))
                 });
                 let _ = reply.send(result);
             }
             Command::Stop { reply } => {
-                generation += 1;
+                generation.fetch_add(1, Ordering::SeqCst);
                 output.stop();
+                loading = None;
                 current = None;
                 let _ = reply.send(());
             }
@@ -255,7 +531,7 @@ fn audio_loop(mut output: Box<dyn AudioOutput>, rx: Receiver<Command>, tx: Sende
                 if !playing {
                     current = None;
                 }
-                let (path, mode) = current.clone().unzip();
+                let (path, mode) = current.as_ref().map(|p| (p.path.clone(), p.mode)).unzip();
                 let _ = reply.send(PlayerState {
                     playing: path,
                     mode,
@@ -267,25 +543,31 @@ fn audio_loop(mut output: Box<dyn AudioOutput>, rx: Receiver<Command>, tx: Sende
     output.stop();
 }
 
-/// Decodes `path` on its own thread and hands the voice back to the audio thread.
-fn spawn_loader(
+/// What a loader thread has to do.
+struct Loader {
     path: PathBuf,
-    start: f64,
-    generation: u64,
-    tx: Sender<Command>,
-    reply: Sender<Result<()>>,
-) {
+    start: Start,
+    heard: Heard,
+    renders: Renders,
+    number: u64,
+    /// The number of the latest play or stop.
+    generation: Arc<AtomicU64>,
+}
+
+/// Decodes a sample on its own thread and hands the voice back to the audio thread.
+fn spawn_loader(loader: Loader, tx: Sender<Command>, reply: PlayReply) {
     // If the spawn fails the closure (and its reply sender) is dropped, so the
     // caller observes `Disconnected` rather than hanging.
     let _ = thread::Builder::new()
         .name("engine-audio-load".into())
         .spawn(move || {
-            let (voice, pump) = match load(&path, start) {
+            let is_cancelled = || loader.generation.load(Ordering::SeqCst) != loader.number;
+            let (voice, pump) = match load(&loader, &is_cancelled) {
                 Ok((voice, pump)) => (Ok(voice), pump),
                 Err(e) => (Err(e), None),
             };
             let _ = tx.send(Command::Loaded {
-                generation,
+                generation: loader.number,
                 voice,
                 reply,
             });
@@ -296,17 +578,78 @@ fn spawn_loader(
         });
 }
 
-/// Opens `path` and builds its voice, starting `start` (a fraction in
-/// `0..1`) of the way in; long files also return the pump that keeps
-/// decoding on the loader thread after the voice has been handed over.
-fn load(path: &Path, start: f64) -> Result<(Voice, Option<StreamPump>)> {
+/// Loads a sample as it is to be heard. A long one also returns the pump that
+/// keeps decoding on the loader thread after the voice has been handed over.
+fn load(loader: &Loader, is_cancelled: Cancel<'_>) -> Result<(Loaded, Option<StreamPump>)> {
+    let Loader { path, start, .. } = loader;
+    let repeat = loader.heard.repeat;
+    let Some(repitch) = loader.heard.repitch else {
+        return load_original(path, start, repeat);
+    };
+    match loader.renders.get(path, &repitch, true, is_cancelled)? {
+        Render::Whole(rendered) => Ok((
+            Loaded {
+                path: path.clone(),
+                sample_rate: rendered.sample_rate,
+                channels: rendered.channels,
+                pass: rendered.pass,
+                repeat,
+                audio: Audio::Memory(Arc::clone(&rendered.samples), start.clone()),
+            },
+            None,
+        )),
+        Render::Long(long) => {
+            let render = LongRender::open(&long, &repitch, &|| start.fraction(), is_cancelled)?;
+            let (pass, first) = (render.pass(), render.at());
+            let from_start = move || {
+                LongRender::open(&long, &repitch, &|| 0.0, &|| false)
+                    .map(|r| Source::Rendered(Box::new(r)))
+            };
+            let (sample_rate, channels) = {
+                let long = render.long();
+                (long.sample_rate, long.channels)
+            };
+            let again = repeat.then(|| Box::new(from_start) as Reopen);
+            let (audio, pump) = stream(
+                Source::Rendered(Box::new(render)),
+                channels,
+                first,
+                None,
+                again,
+            )?;
+            let loaded = Loaded {
+                path: path.clone(),
+                sample_rate,
+                channels,
+                pass,
+                repeat,
+                audio,
+            };
+            Ok((loaded, Some(pump)))
+        }
+    }
+}
+
+/// [`load`] for a sample that stays as it is.
+fn load_original(path: &Path, start: &Start, repeat: bool) -> Result<(Loaded, Option<StreamPump>)> {
     let mut dec = PlaybackDecoder::open(path)?;
     let channels = dec.channels();
     let width = usize::from(channels);
     let sample_rate = dec.sample_rate();
     let total_frames = dec.declared_frames();
     let secs = total_frames.map(|f| f as f64 / sample_rate as f64);
-    let skip = total_frames.map_or(0, |f| (f as f64 * start) as u64);
+    let pass = |frames: Option<u64>| Pass {
+        frames,
+        span: frames.unwrap_or(0) as f64,
+    };
+    let loaded = |pass, audio| Loaded {
+        path: path.to_path_buf(),
+        sample_rate,
+        channels,
+        pass,
+        repeat,
+        audio,
+    };
     match secs {
         Some(secs) if secs < STREAM_THRESHOLD_SECS => {
             let mut samples: Vec<f32> =
@@ -314,84 +657,158 @@ fn load(path: &Path, start: f64) -> Result<(Voice, Option<StreamPump>)> {
             while let Some(chunk) = dec.next_chunk()? {
                 samples.extend_from_slice(chunk);
             }
-            samples.drain(..(skip as usize * width).min(samples.len()));
-            Ok((
-                Voice {
-                    path: path.to_path_buf(),
-                    mode: SourceMode::Memory,
-                    sample_rate,
-                    channels,
-                    total_frames: Some((samples.len() / width) as u64),
-                    samples: Box::new(samples.into_iter()),
-                },
-                None,
-            ))
+            let pass = pass(Some((samples.len() / width) as u64));
+            let audio = Audio::Memory(Arc::new(samples), start.clone());
+            Ok((loaded(pass, audio), None))
         }
         _ => {
-            let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(STREAM_AHEAD_CHUNKS);
+            let first = || total_frames.map_or(0, |f| (f as f64 * start.fraction()) as u64);
             // Decode and discard up to the start point; the part of the
             // chunk that straddles it becomes the first audio sent.
-            let mut to_skip = skip * u64::from(channels);
-            while to_skip > 0 {
+            let mut read = 0;
+            let mut begin = Vec::new();
+            while first() > read {
                 let Some(chunk) = dec.next_chunk()? else {
                     break;
                 };
-                if (chunk.len() as u64) > to_skip {
-                    let _ = tx.try_send(chunk[to_skip as usize..].to_vec());
+                let end = read + (chunk.len() / width) as u64;
+                let from = first().max(read);
+                if end > from {
+                    begin = chunk[(from - read) as usize * width..].to_vec();
+                    read = from;
                     break;
                 }
-                to_skip -= chunk.len() as u64;
+                read = end;
             }
-            let mut pump = StreamPump { dec, tx };
-            // Prime the channel so the first device callback finds audio ready.
-            pump.prime()?;
-            Ok((
-                Voice {
-                    path: path.to_path_buf(),
-                    mode: SourceMode::Streaming,
-                    sample_rate,
-                    channels,
-                    total_frames,
-                    samples: Box::new(StreamSamples {
-                        rx,
-                        buf: Vec::new(),
-                        pos: 0,
-                        channels: width,
-                        silence: 0,
-                    }),
-                },
-                Some(pump),
-            ))
+            let reopened = path.to_path_buf();
+            let from_start = move || Ok(Source::Original(PlaybackDecoder::open(&reopened)?));
+            let again = repeat.then(|| Box::new(from_start) as Reopen);
+            let begin = (!begin.is_empty()).then_some(begin);
+            let (audio, pump) = stream(Source::Original(dec), channels, read, begin, again)?;
+            Ok((loaded(pass(total_frames), audio), Some(pump)))
         }
     }
 }
 
+/// Starts streaming `source`, of which `begin` has been read already.
+fn stream(
+    source: Source,
+    channels: u16,
+    first: u64,
+    begin: Option<Vec<f32>>,
+    again: Option<Reopen>,
+) -> Result<(Audio, StreamPump)> {
+    let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(STREAM_AHEAD_CHUNKS);
+    if let Some(begin) = begin {
+        let _ = tx.try_send(begin);
+    }
+    let mut pump = StreamPump {
+        source,
+        again,
+        tx,
+        held: None,
+    };
+    // Prime the channel so the first device callback finds audio ready.
+    pump.prime()?;
+    let samples = StreamSamples {
+        rx,
+        buf: Vec::new(),
+        pos: 0,
+        channels: usize::from(channels),
+        silence: 0,
+        next: Arc::default(),
+    };
+    Ok((Audio::Stream(samples, first), pump))
+}
+
+/// Interleaved samples held in memory, repeated without a gap if asked for.
+struct MemorySamples {
+    samples: Arc<Vec<f32>>,
+    at: usize,
+    repeat: bool,
+    /// See [`Position`].
+    next: Arc<AtomicU64>,
+}
+
+impl Iterator for MemorySamples {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.repeat && self.at == self.samples.len() {
+            self.at = 0;
+        }
+        let sample = *self.samples.get(self.at)?;
+        self.at += 1;
+        self.next.store(self.at as u64, Ordering::Relaxed);
+        Some(sample)
+    }
+}
+
+enum Source {
+    Original(PlaybackDecoder),
+    Rendered(Box<LongRender>),
+}
+
+impl Source {
+    fn next_chunk(&mut self) -> Result<Option<Vec<f32>>> {
+        match self {
+            Source::Original(dec) => Ok(dec.next_chunk()?.map(<[f32]>::to_vec)),
+            Source::Rendered(render) => render.next_chunk(),
+        }
+    }
+}
+
+/// Opens a source again from its beginning.
+type Reopen = Box<dyn Fn() -> Result<Source> + Send>;
+
 /// Decoder side of a streaming voice: lives on the loader thread.
 struct StreamPump {
-    dec: PlaybackDecoder,
+    source: Source,
+    /// For a voice that repeats.
+    again: Option<Reopen>,
     tx: SyncSender<Vec<f32>>,
+    /// A chunk that found the channel full.
+    held: Option<Vec<f32>>,
 }
 
 impl StreamPump {
     /// Fills the channel without blocking; surfaces decode errors in the first chunks.
     fn prime(&mut self) -> Result<()> {
         for _ in 0..STREAM_AHEAD_CHUNKS {
-            match self.dec.next_chunk()? {
-                Some(chunk) => {
-                    if self.tx.try_send(chunk.to_vec()).is_err() {
-                        break;
-                    }
-                }
-                None => break,
+            let Some(chunk) = self.next_chunk()? else {
+                break;
+            };
+            if let Err(e) = self.tx.try_send(chunk) {
+                self.held = match e {
+                    mpsc::TrySendError::Full(chunk) => Some(chunk),
+                    mpsc::TrySendError::Disconnected(_) => None,
+                };
+                break;
             }
         }
         Ok(())
     }
 
+    fn next_chunk(&mut self) -> Result<Option<Vec<f32>>> {
+        if let Some(chunk) = self.source.next_chunk()? {
+            return Ok(Some(chunk));
+        }
+        let Some(again) = &self.again else {
+            return Ok(None);
+        };
+        self.source = again()?;
+        self.source.next_chunk()
+    }
+
     /// Pumps until the file ends, decoding fails, or the output drops the voice.
     fn run(mut self) {
-        while let Ok(Some(chunk)) = self.dec.next_chunk() {
-            if self.tx.send(chunk.to_vec()).is_err() {
+        if let Some(chunk) = self.held.take() {
+            if self.tx.send(chunk).is_err() {
+                return;
+            }
+        }
+        while let Ok(Some(chunk)) = self.next_chunk() {
+            if self.tx.send(chunk).is_err() {
                 break;
             }
         }
@@ -408,6 +825,8 @@ struct StreamSamples {
     channels: usize,
     /// Samples of silence still owed to complete a frame.
     silence: usize,
+    /// See [`Position`].
+    next: Arc<AtomicU64>,
 }
 
 impl Iterator for StreamSamples {
@@ -422,6 +841,7 @@ impl Iterator for StreamSamples {
             if self.pos < self.buf.len() {
                 let s = self.buf[self.pos];
                 self.pos += 1;
+                self.next.fetch_add(1, Ordering::Relaxed);
                 return Some(s);
             }
             match self.rx.try_recv() {
@@ -451,6 +871,7 @@ mod tests {
             pos: 0,
             channels: 2,
             silence: 0,
+            next: Arc::default(),
         };
         tx.send(vec![0.1, -0.1]).unwrap();
         let mut pulled: Vec<f32> = samples.by_ref().take(3).collect();

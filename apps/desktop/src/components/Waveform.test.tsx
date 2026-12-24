@@ -274,6 +274,26 @@ describe("timing grid", () => {
     expect(resized).toEqual([]);
   });
 
+  it("moves the playhead at the speed heard, and starts over where the loop does", () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(1000);
+    const left = (playback: object, elapsed: number) => {
+      now.mockReturnValue(1000 + elapsed * 1000);
+      const { container, unmount } = show(loop(), { playing: false, playback: { start: 0.5, at: 1000, ...playback } });
+      const at = parseFloat((container.querySelector(".waveform-playhead") as HTMLElement).style.left);
+      unmount();
+      return at;
+    };
+    expect(left({ speed: 0.5 }, 0.5)).toBeCloseTo(75);
+    expect(left({ speed: 0.5 }, 3)).toBeCloseTo(100);
+    expect(left({ speed: 0.5, repeatAt: 1 }, 1.5)).toBeCloseTo(25);
+    // Ten minutes later it is still in step.
+    expect(left({ speed: 0.5, repeatAt: 1 }, 600.5)).toBeCloseTo(75);
+    expect(left({ speed: 0.5, repeatAt: 0.8 }, 1)).toBeCloseTo(20);
+    // Not started yet.
+    expect(left({ speed: 0 }, 3)).toBeCloseTo(50);
+    now.mockRestore();
+  });
+
   it("does not draw again while the playhead moves", () => {
     const frames: FrameRequestCallback[] = [];
     vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => frames.push(f));

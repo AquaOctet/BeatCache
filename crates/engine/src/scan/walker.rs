@@ -88,13 +88,13 @@ pub fn mtime_secs(md: &Metadata) -> i64 {
 /// Walks every audio file under `root`. Fails only when `root` itself cannot
 /// be read; unreadable subfolders are skipped.
 pub fn walk(root: &Path) -> io::Result<Vec<WalkedFile>> {
-    walk_under(root, root).map(|w| w.files)
+    walk_under(root, root, &[]).map(|w| w.files)
 }
 
 /// Walks the audio files under `dir`, which must be `root` or inside it;
-/// relative paths are computed against `root`. Fails only when `dir` itself
-/// cannot be read.
-pub fn walk_under(root: &Path, dir: &Path) -> io::Result<Walk> {
+/// relative paths are computed against `root`. `skipped` is left out. Fails
+/// only when `dir` itself cannot be read.
+pub fn walk_under(root: &Path, dir: &Path, skipped: &[RelPath]) -> io::Result<Walk> {
     let prefix = if dir == root {
         String::new()
     } else {
@@ -146,7 +146,10 @@ pub fn walk_under(root: &Path, dir: &Path) -> io::Result<Walk> {
                 }
             };
             if ft.is_dir() {
-                stack.push((entry.path(), rel));
+                let key = RelPath::new(&rel);
+                if !skipped.iter().any(|s| s.eq_ignore_case(&key)) {
+                    stack.push((entry.path(), rel));
+                }
             } else if ft.is_file() && is_audio_extension(name) {
                 let md = match entry.metadata() {
                     Ok(md) => md,

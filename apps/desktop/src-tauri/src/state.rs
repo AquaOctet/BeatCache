@@ -2,6 +2,7 @@
 //! directly: every command goes through the [`engine::Library`], the
 //! pipeline handle, the watcher, or the player (KTD11).
 
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -23,6 +24,8 @@ pub struct AppState {
     pub handle: PipelineHandle,
     pub watcher: Watcher,
     pub player: engine::player::Player,
+    /// Where loops dragged at the project's tempo are written.
+    pub render_folder: Option<PathBuf>,
     pub subscribers: Arc<Subscribers>,
 }
 
@@ -142,6 +145,7 @@ impl AppState {
         pipeline: Pipeline,
         watcher: Watcher,
         player: engine::player::Player,
+        render_folder: Option<PathBuf>,
     ) -> Self {
         Self {
             library,
@@ -149,6 +153,7 @@ impl AppState {
             pipeline: Mutex::new(Some(pipeline)),
             watcher,
             player,
+            render_folder,
             subscribers: Arc::default(),
         }
     }

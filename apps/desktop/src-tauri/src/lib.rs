@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use engine::analyze::embedding::{default_model_path, MODEL_FILE};
 use engine::db::Library;
-use engine::player::Player;
+use engine::player::{files, Player};
 use engine::scan::Watcher;
 use engine::{Pipeline, PipelineConfig};
 use tauri::Manager;
@@ -39,6 +39,11 @@ fn start_engine(app: &tauri::AppHandle) -> Result<(), String> {
     let library = Arc::new(Library::open_default().map_err(|e| e.to_string())?);
     eprintln!("[app] library at {}", library.path().display());
 
+    let render_folder = files::default_folder();
+    if let Some(folder) = &render_folder {
+        library.skip_folder(folder.clone());
+    }
+
     let player = Player::start_default().map_err(|e| e.to_string())?;
     eprintln!("[app] preview player started");
 
@@ -58,7 +63,13 @@ fn start_engine(app: &tauri::AppHandle) -> Result<(), String> {
     pipeline.report_unreachable_roots(watcher.root_checker());
     eprintln!("[app] analysis pipeline started");
 
-    let state = Arc::new(AppState::new(library, pipeline, watcher, player));
+    let state = Arc::new(AppState::new(
+        library,
+        pipeline,
+        watcher,
+        player,
+        render_folder,
+    ));
     state::spawn_forwarder(Arc::clone(&state.subscribers), progress_rx, scan_rx);
     app.manage(Arc::clone(&state));
 
@@ -115,6 +126,9 @@ pub fn run() {
             commands::sample_detail,
             commands::failed_samples,
             commands::play,
+            commands::change_heard,
+            commands::prepare_loop,
+            commands::cancel_prepare,
             commands::stop,
             commands::player_state,
             commands::peaks,

@@ -1292,3 +1292,197 @@ describe("tempo of the shown loop", () => {
     expect(info()).toContain("80 BPM (from name)");
   });
 });
+
+describe("loops at the project's tempo", () => {
+  const loop = (sampleId: number, relPath: string, bpm: number): SampleRow => ({
+    ...sample(sampleId, relPath),
+    duration: 4,
+    isLoop: true,
+    tempo: { bpm, source: "name", auto: bpm, autoSource: "name" },
+  });
+  const heard = (bpm: number, repeat = false, projectBpm = 100) => ({ tempo: { bpm, projectBpm }, repeat });
+  const check = (name: string) => fireEvent.click(screen.getByRole("checkbox", { name }));
+  const setBpm = (value: string) => {
+    const field = screen.getByRole("spinbutton", { name: "Project BPM" });
+    fireEvent.change(field, { target: { value } });
+    fireEvent.keyDown(field, { key: "Enter" });
+  };
+  const settle = () => act(async () => {});
+
+  let kept: Map<string, string>;
+  beforeEach(() => {
+    kept = new Map([["project.bpm", "100"]]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => kept.get(key) ?? null,
+      setItem: (key: string, value: string) => void kept.set(key, value),
+    });
+    listing = [loop(1, "a.wav", 120), sample(2, "kick.wav"), loop(3, "c.wav", 90)];
+    answers.play = ({ start }) => ({ at: start, seconds: 4, speed: 0.25 });
+    answers.change_heard = () => ({ at: 0.5, seconds: 4, speed: 0.25 });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("asks for nothing new while everything is off", async () => {
+    render(<App />);
+    dragOut(await row("a.wav"));
+    await waitFor(() => expect(drags()).toHaveLength(1));
+    expect(callsOf("play")).toEqual([{ sample: 1, start: 0 }]);
+    expect(Object.keys(callsOf("start_drag")[0]).sort()).toEqual(["paths", "press"]);
+    await act(() => new Promise((done) => setTimeout(done, 400)));
+    expect(callsOf("prepare_loop")).toEqual([]);
+    expect(callsOf("change_heard")).toEqual([]);
+  });
+
+  it("plays loops at it, one-shots as they are, and keeps the settings", async () => {
+    const { unmount } = render(<App />);
+    check("Project BPM on");
+    check("Loop");
+    unmount();
+    render(<App />);
+    click(await row("a.wav"));
+    click(await row("kick.wav"));
+    expect(callsOf("play")).toEqual([
+      { sample: 1, start: 0, heard: heard(120, true) },
+      { sample: 2, start: 0 },
+    ]);
+  });
+
+  it("applies every change to what is playing, from where it is", async () => {
+    render(<App />);
+    click(await row("a.wav"));
+    await settle();
+    check("Project BPM on");
+    await settle();
+    setBpm("110");
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Double tempo" }));
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Original" }));
+    await settle();
+    expect(callsOf("change_heard")).toEqual([
+      { sample: 1, heard: heard(120) },
+      { sample: 1, heard: heard(120, false, 110) },
+      { sample: 1, heard: heard(240, false, 110) },
+      { sample: 1, heard: { tempo: null, repeat: false } },
+    ]);
+    expect(callsOf("play")).toHaveLength(1);
+  });
+
+  it("waits for the answer before the next change, and skips those in between", async () => {
+    kept.set("project.on", "true");
+    let answer = () => {};
+    answers.play = () => new Promise((done) => (answer = () => done({ at: 0, seconds: 4, speed: 0.25 })));
+    render(<App />);
+    click(await row("a.wav"));
+    setBpm("110");
+    setBpm("111");
+    setBpm("112");
+    await settle();
+    expect(callsOf("change_heard")).toEqual([]);
+    await act(async () => answer());
+    expect(callsOf("change_heard")).toEqual([{ sample: 1, heard: heard(120, false, 112) }]);
+  });
+
+  it("changes nothing after a stop or for the sample before", async () => {
+    kept.set("project.on", "true");
+    let answer = () => {};
+    answers.play = () => new Promise((done) => (answer = () => done(null)));
+    render(<App />);
+    click(await row("a.wav"));
+    setBpm("110");
+    click(await row("c.wav"));
+    await act(async () => answer());
+    setBpm("115");
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await act(async () => answer());
+    setBpm("120");
+    await settle();
+    expect(callsOf("change_heard")).toEqual([]);
+  });
+
+  it("does not take a loop that is still being rendered for one that has ended", async () => {
+    kept.set("project.on", "true");
+    let answer = () => {};
+    answers.play = () => new Promise((done) => (answer = () => done({ at: 0, seconds: 4, speed: 0.25 })));
+    answers.player_state = () => ({ playing: null });
+    render(<App />);
+    click(await row("a.wav"));
+    await act(() => new Promise((done) => setTimeout(done, 700)));
+    expect(callsOf("player_state")).toEqual([]);
+    await act(async () => answer());
+    await waitFor(() => expect(callsOf("player_state").length).toBeGreaterThan(0), { timeout: 2000 });
+  });
+
+  it("renders the shown loop ahead, once the choice has settled", async () => {
+    kept.set("project.on", "true");
+    render(<App />);
+    click(await row("a.wav"));
+    click(await row("c.wav"));
+    await waitFor(() => expect(callsOf("prepare_loop")).toHaveLength(1));
+    expect(callsOf("prepare_loop")).toEqual([{ sample: 3, tempo: { bpm: 90, projectBpm: 100 } }]);
+  });
+
+  it.each([
+    ["a one-shot is chosen", async () => click(await row("kick.wav"))],
+    ["it is switched off", async () => check("Project BPM on")],
+    ["another loop is chosen", async () => click(await row("c.wav"))],
+  ])("ends rendering ahead when %s", async (_, action) => {
+    kept.set("project.on", "true");
+    answers.prepare_loop = () => new Promise(() => {});
+    render(<App />);
+    click(await row("a.wav"));
+    await waitFor(() => expect(callsOf("prepare_loop")).toHaveLength(1));
+    expect(callsOf("cancel_prepare")).toEqual([]);
+    await action();
+    await waitFor(() => expect(callsOf("cancel_prepare")).toHaveLength(1));
+  });
+
+  it("has nothing to end once the loop is ready", async () => {
+    kept.set("project.on", "true");
+    render(<App />);
+    click(await row("a.wav"));
+    await waitFor(() => expect(callsOf("prepare_loop")).toHaveLength(1));
+    await settle();
+    click(await row("kick.wav"));
+    await settle();
+    expect(callsOf("cancel_prepare")).toEqual([]);
+  });
+
+  it("drags at it, with the tempos chosen in this session", async () => {
+    kept.set("project.on", "true");
+    answers.correct_bpm = () => new Promise(() => {});
+    render(<App />);
+    click(await row("a.wav"));
+    fireEvent.click(screen.getByRole("button", { name: "Halve tempo" }));
+    dragOut(await row("a.wav"));
+    await waitFor(() => expect(drags()).toHaveLength(1));
+    expect(callsOf("start_drag")[0]).toMatchObject({ paths: ["/lib/a.wav"], project: { bpm: 100, choices: { 1: 60 } } });
+  });
+
+  it("marks no text on the way out while the loops are rendered", async () => {
+    kept.set("project.on", "true");
+    answers.start_drag = () => new Promise(() => {});
+    render(<App />);
+    const pressed = await row("a.wav");
+    const root = document.documentElement;
+    expect(root).not.toHaveClass("dragging-out");
+    window.getSelection()?.selectAllChildren(document.body);
+    dragOut(pressed);
+    expect(root).toHaveClass("dragging-out");
+    expect(window.getSelection()?.rangeCount).toBe(0);
+    release();
+    expect(root).not.toHaveClass("dragging-out");
+  });
+
+  it("says when loops were left out or not ready", async () => {
+    kept.set("project.on", "true");
+    answers.start_drag = () => ({ count: 1, skipped: [], unreadable: ["/lib/a.wav: junk"], unfinished: false });
+    render(<App />);
+    dragOut(await row("a.wav"));
+    expect(await screen.findByText(/could not be read: \/lib\/a.wav: junk/)).toBeTruthy();
+    release();
+    answers.start_drag = () => ({ count: 0, skipped: [], unreadable: [], unfinished: true });
+    dragOut(await row("c.wav"));
+    expect(await screen.findByText(/were not ready when you let go/)).toBeTruthy();
+  });
+});
