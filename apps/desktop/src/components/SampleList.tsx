@@ -138,6 +138,11 @@ export default function SampleList(props: SampleListProps) {
   }, [firstVisible, lastVisible, rows.length, onVisibleRange]);
 
   // A new listing (scope, filter, or sort changed) starts from the top.
+  /** Where the focused row was last seen in this listing: the arrow keys go on
+   * from there when a refresh has moved it to a page that is not loaded. */
+  const lastFocused = useRef(-1);
+  if (rows.length === 0 || focusedKey === null) lastFocused.current = -1;
+  else if (focusedIndex >= 0) lastFocused.current = focusedIndex;
   const hadRows = useRef(false);
   useEffect(() => {
     if (rows.length > 0 && !hadRows.current && parentRef.current) parentRef.current.scrollTop = 0;
@@ -239,7 +244,9 @@ export default function SampleList(props: SampleListProps) {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       const delta = e.key === "ArrowDown" ? 1 : -1;
-      const base = focusedIndex < 0 ? (delta > 0 ? -1 : rows.length) : focusedIndex;
+      // The next row has moved up into the place the focused one left.
+      const left = lastFocused.current < 0 ? (delta > 0 ? 0 : rows.length) : lastFocused.current;
+      const base = focusedIndex >= 0 ? focusedIndex : delta > 0 ? left - 1 : left;
       const next = Math.min(rows.length - 1, Math.max(0, base + delta));
       navigate(next, e.shiftKey ? "range" : "single");
     } else if (e.key === " ") {

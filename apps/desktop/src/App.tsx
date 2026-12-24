@@ -142,6 +142,8 @@ export default function App() {
   /** Pages whose rows are current, and pages being fetched. */
   const freshPages = useRef(new Set<number>());
   const inflightPages = useRef(new Set<number>());
+  /** Counts refreshes: a page asked for before one is loaded again after it. */
+  const refreshes = useRef(0);
   /** Row keys of the pages loaded since the last change to the library. Unlike
    * `freshPages` this is emptied at once, not when the list refreshes, because a
    * selection must not be built from rows known to be outdated. */
@@ -284,12 +286,14 @@ export default function App() {
     confirming.current = false;
   }, [deselect]);
 
+  const reload = useRef(async () => {});
   // Fetches one page and writes it into its slots. The list keeps whatever
   // it already shows until the page arrives, so a refresh never blanks or
   // shrinks it.
   const fetchPage = useCallback(async (page: number) => {
     const gen = generation.current;
     const version = libraryVersion.current;
+    const refresh = refreshes.current;
     const key = page;
     if (inflightPages.current.has(key)) return;
     inflightPages.current.add(key);
@@ -297,7 +301,7 @@ export default function App() {
       const q = query.current;
       const res = await api.search(q.scope, q.filter, q.sort, page * PAGE, PAGE);
       if (gen !== generation.current) return;
-      freshPages.current.add(page);
+      if (refresh === refreshes.current) freshPages.current.add(page);
       const keys = res.rows.map(rowKey);
       if (version === libraryVersion.current) currentPages.current.set(page, keys);
       if (latestSelection.current.size > 0) {
@@ -326,6 +330,7 @@ export default function App() {
       // number of the current one.
       if (gen === generation.current) inflightPages.current.delete(key);
     }
+    if (gen === generation.current && refresh !== refreshes.current) await reload.current();
   }, [confirmSelection]);
 
   /** Loads the pages covering the visible rows (plus one either side). */
@@ -340,6 +345,7 @@ export default function App() {
     }
     await Promise.all(fetches);
   }, [fetchPage]);
+  reload.current = ensureVisiblePages;
 
   const onVisibleRange = useCallback(
     (start: number, end: number) => {
@@ -389,6 +395,7 @@ export default function App() {
   useEffect(() => {
     if (listTick === 0) return;
     outdateRows();
+    refreshes.current += 1;
     freshPages.current = new Set();
     void ensureVisiblePages().then(confirmSelection);
   }, [listTick, ensureVisiblePages, confirmSelection, outdateRows]);

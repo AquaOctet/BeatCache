@@ -86,6 +86,13 @@ describe("themes.css", () => {
     expect(low).toEqual([]);
   });
 
+  it.each(THEMES)("$name shows which row the pointer is on", ({ id }) => {
+    const color = (name: string) => block(id).get(name) ?? "";
+    for (const under of ["--bg", "--panel"]) {
+      expect(contrast(color("--hover"), color(under)), under).toBeGreaterThan(1.05);
+    }
+  });
+
   it("High contrast has at least 7:1 for text and 4.5:1 for the rest, area borders included", () => {
     const theme = block("contrast");
     const pairs: typeof PAIRS = [...PAIRS, [["--border"], ["--bg", "--panel"], 3]];

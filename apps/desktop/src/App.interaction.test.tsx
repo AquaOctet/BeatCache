@@ -1185,6 +1185,44 @@ describe("tempo of the shown loop", () => {
     expect(callsOf("search")).toHaveLength(after);
   }, 10_000);
 
+  it("loads a page again that was asked for before the choice was saved", async () => {
+    render(<App />);
+    click(await row("a 120bpm.wav"));
+    const old = [listing[1], listing[2], listing[0]];
+    let answer = () => {};
+    const quick = answers.search;
+    answers.search = () => new Promise((done) => (answer = () => done({ rows: old, total: 3 })));
+    fireEvent.click(screen.getByRole("button", { name: /^BPM/ }));
+    await waitFor(() => expect(callsOf("search").at(-1)?.sort.key).toBe("bpm"));
+    listing = [...listing].reverse();
+    answers.search = quick;
+    tap("Double tempo");
+    await settle();
+    await act(async () => answer());
+    await settle();
+    expect(bpms()).toEqual(["100", "240", "240"]);
+  }, 15_000);
+
+  it("loads a page again that was asked for before a category was corrected", async () => {
+    answers.categories = () => [{ id: "kick", name: "Kick" }];
+    answers.correct_category = () => false;
+    render(<App />);
+    await row("a 120bpm.wav");
+    const old = [...listing];
+    let answer = () => {};
+    const quick = answers.search;
+    answers.search = () => new Promise((done) => (answer = () => done({ rows: old, total: 3 })));
+    emit({ kind: "scan", events: [] });
+    await settle();
+    answers.search = quick;
+    listing = listing.slice(1);
+    fireEvent.change(screen.getByLabelText("Category for c.wav"), { target: { value: "kick" } });
+    await settle();
+    await act(async () => answer());
+    await settle();
+    expect(within(list()).queryByTitle("a 120bpm.wav")).toBeNull();
+  }, 15_000);
+
   it("keeps the shown loop when a choice takes it out of a BPM filter", async () => {
     render(<App />);
     fireEvent.change(screen.getByLabelText("BPM max"), { target: { value: "130" } });

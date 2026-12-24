@@ -9,7 +9,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 import SampleList from "./SampleList";
-import type { SampleRow } from "../lib/api";
+import { rowKey, type SampleRow } from "../lib/api";
 
 function makeRows(n: number): SampleRow[] {
   const rows: SampleRow[] = [];
@@ -146,5 +146,34 @@ describe("SampleList", () => {
     expect(first[1]).toHaveTextContent("uncertain");
     expect(first[1]).not.toHaveTextContent("waiting");
     expect(screen.getByRole("button", { name: /retrain now/i })).toBeInTheDocument();
+  });
+
+  it("goes on from where the focused row was when it moves out of the loaded rows", () => {
+    const rows = makeRows(20);
+    const onSelect = vi.fn();
+    const list = (shown: (SampleRow | undefined)[], focusedKey: string | null) => (
+      <SampleList
+        {...baseProps}
+        rows={shown as SampleRow[]}
+        total={shown.length}
+        focusedKey={focusedKey}
+        onSelect={onSelect}
+        initialRect={{ width: 900, height: 600 }}
+      />
+    );
+    const key = rowKey(rows[5]);
+    const { rerender } = render(list(rows, key));
+    const moved: (SampleRow | undefined)[] = [...rows.slice(0, 5), ...rows.slice(6), undefined];
+    rerender(list(moved, key));
+    const body = screen.getByTestId("sample-list-body");
+    fireEvent.keyDown(body, { key: "ArrowDown" });
+    expect(onSelect.mock.lastCall?.[1]).toBe(rows[6]);
+    fireEvent.keyDown(body, { key: "ArrowUp" });
+    expect(onSelect.mock.lastCall?.[1]).toBe(rows[4]);
+    // Another listing starts at its first row.
+    rerender(list([], key));
+    rerender(list(moved, key));
+    fireEvent.keyDown(body, { key: "ArrowDown" });
+    expect(onSelect.mock.lastCall?.[1]).toBe(rows[0]);
   });
 });
