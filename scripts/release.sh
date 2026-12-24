@@ -28,7 +28,7 @@ notes=docs/releases/$tag.md
 # The public project, which holds installers and release notes and nothing else.
 # The app asks it for new versions, see apps/desktop/src/lib/updates.ts.
 downloads=90696613
-downloads_path=void-realm-solutions/sample-organizer-downloads
+downloads_path=void-realm-solutions/beatcache-downloads
 downloads_api=https://gitlab.com/api/v4/projects/$downloads
 
 die() {

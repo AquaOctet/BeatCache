@@ -16,7 +16,7 @@ the tempo in its name. These files are kept in a folder called
 cleans up; your own samples are only ever read.
 
 Installers and release notes are in the public project
-[sample-organizer-downloads](https://gitlab.com/void-realm-solutions/sample-organizer-downloads/-/releases).
+[beatcache-downloads](https://gitlab.com/void-realm-solutions/beatcache-downloads/-/releases).
 The app asks GitLab for a newer version when it starts, at most once a day, and
 shows a note with a link when there is one. It sends nothing about you or your
 samples and installs nothing by itself. To turn this off, click the version

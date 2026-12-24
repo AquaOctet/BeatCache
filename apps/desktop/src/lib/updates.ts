@@ -3,7 +3,7 @@
 
 /** The public project that holds the installers. The app's code is elsewhere. */
 export const RELEASES_API = "https://gitlab.com/api/v4/projects/90696613/releases?per_page=100";
-const PROJECT_PAGE = "https://gitlab.com/void-realm-solutions/sample-organizer-downloads";
+const PROJECT_PAGE = "https://gitlab.com/void-realm-solutions/beatcache-downloads";
 
 export const DAY = 24 * 60 * 60 * 1000;
 

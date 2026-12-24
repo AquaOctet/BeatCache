@@ -5,7 +5,7 @@ import SettingsMenu from "./SettingsMenu";
 
 const HOUR = 3_600_000;
 const START = 1_800_000_000_000;
-const PAGE = "https://gitlab.com/void-realm-solutions/sample-organizer-downloads/-/releases/";
+const PAGE = "https://gitlab.com/void-realm-solutions/beatcache-downloads/-/releases/";
 
 let version: unknown;
 let opened: unknown[];
