@@ -842,6 +842,12 @@ pub async fn prepare_loop(
     .await
 }
 
+/// Ends [`prepare_loop`] when its loop is not needed any more.
+#[tauri::command]
+pub fn cancel_prepare(state: AppStateRef<'_>) {
+    state.player.cancel_prepare();
+}
+
 #[tauri::command]
 pub async fn stop(state: AppStateRef<'_>) -> Result<(), String> {
     blocking(&state, |s| s.player.stop().map_err(err)).await

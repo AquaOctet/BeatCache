@@ -334,6 +334,7 @@ export const api = {
   changeHeard: (sample: number, heard: Heard) => invoke<Started | null>("change_heard", { sample, heard }),
   /** Renders a loop ahead of time; a later call ends this one. */
   prepareLoop: (sample: number, tempo: LoopTempo) => invoke<void>("prepare_loop", { sample, tempo }),
+  cancelPrepare: () => invoke<void>("cancel_prepare"),
   stop: () => invoke<void>("stop"),
   playerState: () => invoke<{ playing: string | null }>("player_state"),
   peaks: (sample: number, width: number) => invoke<[number, number][]>("peaks", { sample, width }),

@@ -530,11 +530,19 @@ export default function App() {
   const [shownBpm, projectBpm] = [shownTempo?.bpm ?? null, shownTempo?.projectBpm ?? null];
   useEffect(() => {
     if (shownId === null || shownBpm === null || projectBpm === null) return;
+    let running = false;
     const timer = setTimeout(() => {
-      // Playing or dragging it says what is wrong.
-      api.prepareLoop(shownId, { bpm: shownBpm, projectBpm }).catch(() => {});
+      running = true;
+      api
+        .prepareLoop(shownId, { bpm: shownBpm, projectBpm })
+        // Playing or dragging it says what is wrong.
+        .catch(() => {})
+        .finally(() => (running = false));
     }, PREPARE_MS);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      if (running) api.cancelPrepare().catch(() => {});
+    };
   }, [shownId, shownBpm, projectBpm]);
 
   const pick = useCallback(

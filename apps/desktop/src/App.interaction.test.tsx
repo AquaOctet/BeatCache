@@ -1422,6 +1422,32 @@ describe("loops at the project's tempo", () => {
     expect(callsOf("prepare_loop")).toEqual([{ sample: 3, tempo: { bpm: 90, projectBpm: 100 } }]);
   });
 
+  it.each([
+    ["a one-shot is chosen", async () => click(await row("kick.wav"))],
+    ["it is switched off", async () => check("Project BPM on")],
+    ["another loop is chosen", async () => click(await row("c.wav"))],
+  ])("ends rendering ahead when %s", async (_, action) => {
+    kept.set("project.on", "true");
+    answers.prepare_loop = () => new Promise(() => {});
+    render(<App />);
+    click(await row("a.wav"));
+    await waitFor(() => expect(callsOf("prepare_loop")).toHaveLength(1));
+    expect(callsOf("cancel_prepare")).toEqual([]);
+    await action();
+    await waitFor(() => expect(callsOf("cancel_prepare")).toHaveLength(1));
+  });
+
+  it("has nothing to end once the loop is ready", async () => {
+    kept.set("project.on", "true");
+    render(<App />);
+    click(await row("a.wav"));
+    await waitFor(() => expect(callsOf("prepare_loop")).toHaveLength(1));
+    await settle();
+    click(await row("kick.wav"));
+    await settle();
+    expect(callsOf("cancel_prepare")).toEqual([]);
+  });
+
   it("drags at it, with the tempos chosen in this session", async () => {
     kept.set("project.on", "true");
     answers.correct_bpm = () => new Promise(() => {});

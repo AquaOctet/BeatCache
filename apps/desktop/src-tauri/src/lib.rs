@@ -128,6 +128,7 @@ pub fn run() {
             commands::play,
             commands::change_heard,
             commands::prepare_loop,
+            commands::cancel_prepare,
             commands::stop,
             commands::player_state,
             commands::peaks,
