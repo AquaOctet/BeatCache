@@ -4,7 +4,7 @@
 #
 # The real release.sh and linux.sh run in a temporary directory that is not a
 # git repository. PATH holds only a few harmless tools and stubs for cargo,
-# pnpm, codesign, docker, git, glab and uname, so no real one of those can be
+# pnpm, codesign, curl, docker, git, glab and uname, so no real one of those can be
 # reached. run.sh runs with its container paths moved into the same directory. A stub fails the test run on any call it does not expect.
 #
 #   scripts/test-release.sh            runs release.sh with /bin/bash (3.2 on macOS)
@@ -21,7 +21,7 @@ failures=0
 
 mkdir -p "$bin"
 ln -s "${BASH_UNDER_TEST:-/bin/bash}" "$bin/bash"
-for tool in basename cat cp dirname env find grep head jq ls mkdir rm sed sh tail tee touch wc xargs; do
+for tool in basename cat cmp cp dirname env find grep head jq ls mkdir rm sed sh tail tee touch wc xargs; do
   ln -s "$(command -v "$tool")" "$bin/$tool"
 done
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v shasum)" >"$bin/shasum"
@@ -126,28 +126,104 @@ case "$*" in
 "ls-remote --tags origin refs/tags/v9.9.9")
   [ "${FAIL:-}" != ls-remote ] || exit 128
   ;;
+"ls-remote --tags origin refs/tags/v9.9.9 refs/tags/v9.9.9^{}")
+  [ "${FAIL:-}" != ls-remote ] || exit 128
+  [ ! -e "$STATE/tag" ] || cat "$STATE/tag"
+  ;;
+"status --porcelain -- docs/releases/v9.9.9.md") cat "$STATE/dirty" ;;
 "ls-files -z") printf '%s\0' Cargo.toml src/lib.rs ;;
 "tag -a v9.9.9 -m Sample Organizer 9.9.9" | "push origin refs/tags/v9.9.9")
   echo "$*" >>"$STATE/published"
+  # An annotated tag has an object of its own; the second line is the commit.
+  printf '%s\trefs/tags/v9.9.9%s\n' tag-object "" "$(cat "$STATE/head")" "^{}" >"$STATE/tag"
   ;;
 *) unexpected "$@" ;;
 esac
 EOF
 
+# The public downloads project, as far as release.sh uses it, is the directory
+# $STATE/public: files/, README.md, and release.json once it is released.
 stub glab <<'EOF'
+public=$STATE/public
+to=projects/90696613
 case "$*" in
+*"$to"*)
+  # Nothing may be written once the release is out.
+  [ "$2" != --method ] || [ ! -e "$public/release.json" ] || unexpected "$@"
+  ;;
+esac
+case "$*" in
+"api --method PUT --input "*" $to/packages/generic/sample-organizer/9.9.9/"*)
+  file=${!#}
+  file=${file##*/}
+  fail_if "upload $file"
+  echo "$file" >>"$public/uploads"
+  cp "$5" "$public/files/$file"
+  [ "${DAMAGE:-}" != "$file" ] || echo damaged >>"$public/files/$file"
+  ;;
+"api $to/repository/branches")
+  fail_if branches
+  if [ -e "$public/README.md" ]; then echo '[{"name": "main"}]'; else echo "[]"; fi
+  ;;
+"api --method POST --input - --header Content-Type: application/json $to/repository/files/README.md")
+  fail_if readme
+  jq -er 'select(.branch == "main" and .commit_message != "") | .content' >"$public/README.md"
+  ;;
+"api --method POST --input - --header Content-Type: application/json $to/releases")
+  fail_if release
+  # A tag needs a commit.
+  [ -e "$public/README.md" ] || exit 1
+  ls "$public/files" >"$public/files-at-release"
+  cat >"$public/release.json"
+  ;;
+*"$to"*) unexpected "$@" ;;
 "api projects/"*"/packages?"*) echo "[]" ;;
 "api --method PUT --input "*) echo "upload $5" >>"$STATE/published" ;;
 *) unexpected "$@" ;;
 esac
 EOF
 
-(cd "$bin" && chmod +x cargo codesign docker git glab pnpm shasum uname)
+# Anyone's view of the downloads project: no sign-in of any kind.
+stub curl <<'EOF'
+[ "$1" = -q ] || unexpected "$@"
+case "$*" in *eader* | *" -H"* | *netrc* | *user* | *" -u"* | *oken* | *ookie*) unexpected "$@" ;; esac
+url=${!#}
+path=${url#https://gitlab.com/api/v4/projects/90696613}
+[ "$path" != "$url" ] || unexpected "$@"
+while [ "$1" != --output ]; do shift; done
+[ "${FAIL:-}" != curl ] || exit 6
+if [ "${FAIL:-}" = "status $path" ]; then
+  echo oops >"$2"
+  printf 503
+  exit
+fi
+public=$STATE/public
+case "$path" in
+"")
+  jq -n --arg visibility "${VISIBILITY:-public}" \
+    '{path_with_namespace: "void-realm-solutions/sample-organizer-downloads", $visibility}' >"$2"
+  printf 200
+  exit
+  ;;
+/releases/v9.9.9) file=release.json ;;
+/packages/generic/sample-organizer/9.9.9/*) file=files/${path##*/} ;;
+*) unexpected "$@" ;;
+esac
+if [ -e "$public/$file" ]; then
+  cp "$public/$file" "$2"
+  printf 200
+else
+  echo '{"message":"404 Not found"}' >"$2"
+  printf 404
+fi
+EOF
+
+(cd "$bin" && chmod +x cargo codesign curl docker git glab pnpm shasum uname)
 
 fresh() { # a new checkout, holding installers left over from an earlier build
   rm -rf "$work" "$state"
   mkdir -p "$work/scripts" "$work/docs/releases" "$work/apps/desktop/src-tauri" \
-    "$work/crates/engine/models" "$work/dist-linux" "$work/src" "$state"
+    "$work/crates/engine/models" "$work/dist-linux" "$work/src" "$state/public/files"
   cp "$repo/scripts/release.sh" "$repo/scripts/linux.sh" "$work/scripts/"
   chmod +x "$work/scripts/"*.sh
   printf '[workspace.package]\nversion = "9.9.9"\n' >"$work/Cargo.toml"
@@ -164,10 +240,11 @@ fresh() { # a new checkout, holding installers left over from an earlier build
   : >"$state/dirty"
 }
 
-release() { # build|publish, with FAIL, EMPTY, DURING and QUEUED passed through
+release() { # command, with FAIL, EMPTY, DURING, QUEUED, DAMAGE and VISIBILITY passed through
   status=0
   env -i PATH="$bin" HOME="$tmp" STATE="$state" \
     FAIL="${FAIL:-}" EMPTY="${EMPTY:-}" DURING="${DURING:-}" QUEUED="${QUEUED:-}" \
+    DAMAGE="${DAMAGE:-}" VISIBILITY="${VISIBILITY:-}" \
     "$bin/bash" "$work/scripts/release.sh" "$1" >"$state/output" 2>&1 || status=$?
   if [ -e "$state/unexpected" ]; then
     cat "$state/unexpected" >&2
@@ -266,6 +343,156 @@ release build
 FAIL=ls-remote release publish
 check "publish fails" failed
 check "nothing is uploaded or tagged" nothing_published
+
+public=$state/public
+installers="sample-organizer_9.9.9_linux_amd64.AppImage
+sample-organizer_9.9.9_linux_amd64.deb
+sample-organizer_9.9.9_linux_arm64.AppImage
+sample-organizer_9.9.9_linux_arm64.deb
+sample-organizer_9.9.9_macos_arm64.dmg"
+released() { [ -e "$public/release.json" ]; }
+not_released() { ! released; }
+nothing_public() { [ ! -e "$public/uploads" ] && [ ! -e "$public/README.md" ] && not_released; }
+uploaded_once() { [ "$(sort "$public/uploads")" = "$(sort -u "$public/uploads")" ]; }
+published() { # a version that is built and published in the private project
+  fresh
+  release build
+  release publish
+}
+# This script's own tools; the ones above are for release.sh.
+all_files=$(printf 'SHA256SUMS\n%s\n' "$installers" | LC_ALL=C sort)
+
+echo "publish-downloads"
+published
+release publish-downloads
+check "succeeds" succeeded
+check "releases" released
+check "uploads the installers and SHA256SUMS, nothing else, before the release" \
+  [ "$(LC_ALL=C sort "$public/files-at-release")" = "$all_files" ]
+check "links to each file" \
+  [ "$(jq -r '.assets.links[] | select(.url == "https://gitlab.com/api/v4/projects/90696613/packages/generic/sample-organizer/9.9.9/" + .name) | .name' "$public/release.json" | LC_ALL=C sort)" = "$all_files" ]
+check "sets the tag and the notes" \
+  [ "$(jq -r '.tag_name, .ref, .description' "$public/release.json")" = "$(printf 'v9.9.9\nmain\nnotes')" ]
+check "adds a README" grep -q "sample-organizer-downloads/-/releases" "$public/README.md"
+check "says nothing about the private project" [ -z "$(grep -rl audio-organzer "$public")" ]
+check "leaves no download behind" [ ! -e "$work/dist-release/download" ]
+cp "$public/release.json" "$state/before"
+release publish-downloads
+check "a second run refuses" failed
+check "says why" says "already released"
+check "changes nothing" cmp -s "$state/before" "$public/release.json"
+
+echo "publish-downloads into a project that has a README"
+published
+echo mine >"$public/README.md"
+release publish-downloads
+check "succeeds" succeeded
+check "leaves the README alone" [ "$(cat "$public/README.md")" = mine ]
+
+for step in "upload sample-organizer_9.9.9_linux_arm64.deb" "upload SHA256SUMS" branches readme release; do
+  echo "publish-downloads fails in the middle: $step"
+  published
+  FAIL=$step release publish-downloads
+  check "fails" failed
+  check "releases nothing" not_released
+  release publish-downloads
+  check "the next run succeeds" succeeded
+  check "releases all files" [ "$(LC_ALL=C sort "$public/files-at-release")" = "$all_files" ]
+  check "uploads no file twice" uploaded_once
+done
+
+for file in sample-organizer_9.9.9_macos_arm64.dmg SHA256SUMS; do
+  echo "a public download differs: $file"
+  published
+  DAMAGE=$file release publish-downloads
+  check "fails" failed
+  check "says which" says "$file"
+  check "releases nothing" not_released
+  release publish-downloads
+  check "the next run stops there too" failed
+  check "releases nothing" not_released
+done
+
+echo "GitLab cannot be reached, or gives an error"
+for fail in curl "status " "status /releases/v9.9.9" \
+  "status /packages/generic/sample-organizer/9.9.9/SHA256SUMS"; do
+  published
+  FAIL=$fail release publish-downloads
+  check "fails ($fail)" failed
+  check "releases nothing" not_released
+  check "does not take it for a missing file" [ ! -e "$public/files/SHA256SUMS" ]
+done
+
+echo "the downloads project is not public"
+published
+VISIBILITY=private release publish-downloads
+check "fails" failed
+check "nothing is made public" nothing_public
+
+echo "publish-downloads without a finished, published build"
+fresh
+release publish-downloads
+check "refuses without a build" failed
+check "nothing is made public" nothing_public
+fresh
+release build
+release publish-downloads
+check "refuses before the tag is on origin" failed
+check "says why" says "v9.9.9 is not on origin"
+check "nothing is made public" nothing_public
+published
+printf 'tag-object\trefs/tags/v9.9.9\nother\trefs/tags/v9.9.9^{}\n' >"$state/tag"
+release publish-downloads
+check "refuses when the tag is another commit" failed
+check "nothing is made public" nothing_public
+published
+FAIL=ls-remote release publish-downloads
+check "refuses when origin cannot be asked" failed
+check "nothing is made public" nothing_public
+published
+echo damaged >>"$work/dist-release/sample-organizer_9.9.9_linux_amd64.deb"
+release publish-downloads
+check "refuses a damaged installer" failed
+check "nothing is made public" nothing_public
+published
+sed '1d' "$work/dist-release/SHA256SUMS" >"$state/sums"
+cp "$state/sums" "$work/dist-release/SHA256SUMS"
+release publish-downloads
+check "refuses an incomplete SHA256SUMS" failed
+check "nothing is made public" nothing_public
+published
+echo " M docs/releases/v9.9.9.md" >"$state/dirty"
+release publish-downloads
+check "refuses uncommitted notes" failed
+check "nothing is made public" nothing_public
+
+echo "release notes that point to the private project"
+published
+while IFS= read -r line; do
+  printf 'fine\n%s\n' "$line" >"$work/docs/releases/v9.9.9.md"
+  release publish-downloads
+  check "refuses: $line" failed
+  check "shows the line" says "2:"
+  check "nothing is made public" nothing_public
+done <<'EOF'
+See https://gitlab.com/void-realm-solutions/audio-organzer/-/issues/3
+Fixed in Audio-Organzer
+Fixes #12.
+#12 is fixed
+A crash (#7)
+Merged in !45
+Tracked as GL-9
+See issue 12
+See other/project#4
+[Plan](https://gitlab.com/-/project/1/work_items/2)
+EOF
+cat >"$work/docs/releases/v9.9.9.md" <<'EOF'
+# Changes
+Older versions: https://gitlab.com/void-realm-solutions/sample-organizer-downloads/-/releases
+Finds samples in C#3 and F#1, up to 2,000 files! 3 of them at once &#38; more.
+EOF
+release publish-downloads
+check "accepts notes without such a link" succeeded
 
 # Two containers share the /work volume of one architecture. Here both are the
 # real run.sh, with /work, /src and /out moved into directories of this test.

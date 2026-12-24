@@ -7,6 +7,11 @@
 #                                dist-release/; of these, only the Linux .deb
 #                                files are smoke-tested (installed and started)
 #   scripts/release.sh publish   uploads them and pushes the tag v<version>
+#   scripts/release.sh publish-downloads
+#                                afterwards, puts the same files and the release
+#                                notes into the public downloads project, where
+#                                users and the app's update check find them; safe
+#                                to run again after a failure
 #
 # The version comes from Cargo.toml. Before a release: raise it there and in
 # apps/desktop/src-tauri/tauri.conf.json, write docs/releases/v<version>.md,
@@ -19,6 +24,12 @@ version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Carg
 tag=v$version
 out=dist-release
 name=sample-organizer_$version
+notes=docs/releases/$tag.md
+# The public project, which holds installers and release notes and nothing else.
+# The app asks it for new versions, see apps/desktop/src/lib/updates.ts.
+downloads=90696613
+downloads_path=void-realm-solutions/sample-organizer-downloads
+downloads_api=https://gitlab.com/api/v4/projects/$downloads
 
 die() {
   echo "release: $*" >&2
@@ -29,7 +40,7 @@ preflight() {
   [ "$(uname -sm)" = "Darwin arm64" ] || die "the macOS app is built here, so this needs an Apple silicon Mac"
   [ "$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)" = "$version" ] ||
     die "tauri.conf.json does not say $version"
-  [ -s "docs/releases/$tag.md" ] || die "docs/releases/$tag.md is missing"
+  [ -s "$notes" ] || die "$notes is missing"
   local changes existing
   changes=$(git status --porcelain)
   [ -z "$changes" ] || die "there are uncommitted changes"
@@ -108,6 +119,12 @@ build() {
   echo "$commit" >"$out/commit"
 }
 
+upload() { # project, file
+  echo "uploading $2"
+  glab api --method PUT --input "$2" --header "Content-Type: application/octet-stream" \
+    "projects/$1/packages/generic/sample-organizer/$version/$(basename "$2")" >/dev/null
+}
+
 publish() {
   preflight
   [ "$(cat "$out/commit" 2>/dev/null)" = "$(git rev-parse HEAD)" ] ||
@@ -117,9 +134,7 @@ publish() {
     die "package $version was already uploaded; delete it in GitLab to start over"
   local file
   for file in "$out/$name"_* "$out/SHA256SUMS"; do
-    echo "uploading $file"
-    glab api --method PUT --input "$file" --header "Content-Type: application/octet-stream" \
-      "projects/$project/packages/generic/sample-organizer/$version/$(basename "$file")" >/dev/null
+    upload "$project" "$file"
   done
   git tag -a "$tag" -m "Sample Organizer $version"
   # Not with ci.skip: this pipeline is the point of the tag.
@@ -127,11 +142,132 @@ publish() {
   echo "tag $tag pushed; its pipeline publishes the release"
 }
 
+fetch_public() { # path in the downloads project, target; prints the HTTP status
+  # What anyone gets, without signing in. -q: not even with a sign-in from ~/.curlrc.
+  curl -q --silent --show-error --location --proto =https --retry 3 \
+    --output "$2" --write-out '%{http_code}' "$downloads_api$1" ||
+    die "could not reach $downloads_api$1"
+}
+
+is_public() { # file: whether anyone can download it; stops if that is not our file
+  local code
+  code=$(fetch_public "/packages/generic/sample-organizer/$version/$1" "$out/download") || exit 1
+  case $code in
+  200)
+    cmp -s "$out/$1" "$out/download" ||
+      die "the public $1 is not the one in $out/; delete package $version in $downloads_path to start over"
+    rm "$out/download"
+    ;;
+  404) return 1 ;;
+  *) die "GitLab answered $code for the public $1; try again later" ;;
+  esac
+}
+
+check_notes() {
+  local changes found status=0
+  [ -s "$notes" ] || die "$notes is missing"
+  changes=$(git status --porcelain -- "$notes")
+  [ -z "$changes" ] || die "$notes has uncommitted changes"
+  # Any GitLab address but that of the downloads project, and everything GitLab
+  # reads as an issue or merge request. "C#3" is a note, not an issue.
+  found=$(sed "s#https://gitlab.com/$downloads_path##g" "$notes" | grep -niE \
+    -e 'audio-organzer|gitlab\.com|void-realm-solutions|work_items|merge_requests' \
+    -e '(^|[^[:alnum:]_&])([#!]|gl-)[0-9]' \
+    -e '/[[:alnum:]_.-]+[#!][0-9]' \
+    -e '(^|[^[:alnum:]])(issues?|merge requests?|mrs?) +[0-9]') || status=$?
+  case $status in
+  0) die "$notes would be public, but points to the private project or its issues:
+$found" ;;
+  1) ;;
+  *) die "could not check $notes" ;;
+  esac
+}
+
+readme() {
+  cat <<EOF
+# Sample Organizer
+
+A desktop app for Mac and Linux that finds audio samples by what they sound
+like. Preview them and drag them into your DAW. Your files are only read, never
+moved or changed.
+
+**[Download the newest version](https://gitlab.com/$downloads_path/-/releases)**
+
+Each release says which file is for which system. This project only holds the
+downloads.
+EOF
+}
+
+publish_downloads() {
+  local commit tagged code branches file
+  local files=("${name}_macos_arm64.dmg" "${name}_linux_amd64.deb" "${name}_linux_amd64.AppImage"
+    "${name}_linux_arm64.deb" "${name}_linux_arm64.AppImage")
+
+  commit=$(cat "$out/commit" 2>/dev/null) || die "$out/ holds no finished build of $version"
+  tagged=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}") ||
+    die "could not ask origin for $tag"
+  [ -n "$tagged" ] || die "$tag is not on origin; run: scripts/release.sh publish"
+  # The last line has the commit; the one before it is the tag's own object.
+  tagged=${tagged##*$'\n'}
+  tagged=${tagged%%$'\t'*}
+  [ "$tagged" = "$commit" ] || die "$out/ was built from $commit, but $tag is $tagged"
+  [ "$(wc -l <"$out/SHA256SUMS")" -eq ${#files[@]} ] || die "SHA256SUMS does not list ${#files[@]} files"
+  for file in "${files[@]}"; do
+    grep -q "^[0-9a-f]\{64\}  $file\$" "$out/SHA256SUMS" || die "SHA256SUMS does not list $file"
+  done
+  (cd "$out" && shasum -a 256 --check SHA256SUMS)
+  check_notes
+
+  code=$(fetch_public "" "$out/download")
+  [ "$code" = 200 ] && jq -e --arg path "$downloads_path" \
+    '.path_with_namespace == $path and .visibility == "public"' "$out/download" >/dev/null ||
+    die "project $downloads is not the public $downloads_path (HTTP status $code)"
+  code=$(fetch_public "/releases/$tag" "$out/download")
+  case $code in
+  404) ;;
+  200) die "$tag is already released in $downloads_path, and a finished release is not changed" ;;
+  *) die "GitLab answered $code when asked for the release $tag; try again later" ;;
+  esac
+
+  files+=(SHA256SUMS)
+  for file in "${files[@]}"; do
+    if is_public "$file"; then
+      echo "already there: $file"
+      continue
+    fi
+    upload "$downloads" "$out/$file"
+    is_public "$file" || die "$file was uploaded, but cannot be downloaded without signing in"
+  done
+  rm -f "$out/download"
+
+  # The tag needs a commit to point to.
+  branches=$(glab api "projects/$downloads/repository/branches")
+  if [ "$(jq length <<<"$branches")" = 0 ]; then
+    echo "adding a README.md to the empty project"
+    jq -n --arg content "$(readme)" '{branch: "main", commit_message: "Add a README", $content}' |
+      glab api --method POST --input - --header "Content-Type: application/json" \
+        "projects/$downloads/repository/files/README.md" >/dev/null
+  fi
+
+  # Last, and in one request: tag, notes and links appear together.
+  printf '%s\n' "${files[@]}" | jq -nR --arg tag "$tag" --arg name "Sample Organizer $version" \
+    --rawfile description "$notes" --arg url "$downloads_api/packages/generic/sample-organizer/$version" \
+    '{tag_name: $tag, ref: "main", $name, $description,
+      assets: {links: [inputs | {name: ., url: "\($url)/\(.)", link_type: "package"}]}}' |
+    glab api --method POST --input - --header "Content-Type: application/json" \
+      "projects/$downloads/releases" >/dev/null
+  code=$(fetch_public "/releases/$tag" "$out/download")
+  rm -f "$out/download"
+  [ "$code" = 200 ] || die "$tag was released, but cannot be seen without signing in (HTTP status $code)"
+  echo "released: https://gitlab.com/$downloads_path/-/releases/$tag"
+}
+
 case "${1:-}" in
 build) build ;;
 publish) publish ;;
+publish-downloads) publish_downloads ;;
 *)
-  sed -n '2,14p' "$0"
+  sed -n '2,19p' "$0"
   exit 2
   ;;
 esac

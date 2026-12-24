@@ -88,7 +88,14 @@ to `main`, and then:
 ```sh
 scripts/release.sh build           # run the checks, build every installer
 scripts/release.sh publish         # upload them and push the tag
+scripts/release.sh publish-downloads  # offer them to users
 ```
+
+`publish-downloads` copies the installers, `SHA256SUMS` and the release notes of
+a published version into the public downloads project, which is where the app
+looks for updates. It refuses release notes that mention this private project or
+an issue number. After a failure, run it again; the release appears only when
+every file is up and can be downloaded without signing in.
 
 `build` smoke-tests only the Linux `.deb` files, by installing and starting them.
 The macOS app is checked for a valid signature but not started, and neither are
