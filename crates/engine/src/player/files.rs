@@ -15,7 +15,7 @@ use unicode_normalization::UnicodeNormalization;
 use super::render::{Cancel, LongRender, Render, Renders, Repitch};
 use super::{PlayerError, Result};
 
-const FOLDER: &str = "Sample Organizer";
+const FOLDER: &str = "Sample Organizer Loops";
 
 /// Loops rendered at the same time.
 const WORKERS: usize = 4;
@@ -23,7 +23,7 @@ const WORKERS: usize = 4;
 /// Bytes a WAV file can hold, with some room for its header.
 const MAX_WAV_BYTES: u64 = u32::MAX as u64 - 1024;
 
-/// Where rendered loops go: `Sample Organizer` in the user's music folder.
+/// Where rendered loops go: `Sample Organizer Loops` in the user's music folder.
 /// `None` for a user without a home folder.
 pub fn default_folder() -> Option<PathBuf> {
     let dirs = directories::UserDirs::new()?;
@@ -256,6 +256,7 @@ fn file_name(source: &Path, repitch: &Repitch) -> String {
     const MOST: usize = 200;
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
     let mut name: String = stem
+        .trim()
         .nfc()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
@@ -270,7 +271,9 @@ fn file_name(source: &Path, repitch: &Repitch) -> String {
         name.replace_range(..1, "_");
     }
     let bpm = (repitch.project_bpm() * 100.0).round() / 100.0;
-    format!("{} [{bpm} BPM]", name.trim())
+    format!("{} [{bpm} BPM]", name.trim_end())
+        .trim_start()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -285,6 +288,11 @@ mod tests {
         assert_eq!(name("Break.v2.aif", 92.55), "Break.v2 [92.55 BPM]");
         assert_eq!(name("x.wav", 128.0 + 1e-9), "x [128 BPM]");
         assert_eq!(name("a:b\\c?\n<d>.wav", 90.0), "a_b_c___d_ [90 BPM]");
+        // Never hidden.
+        assert_eq!(name(".x.wav", 90.0), "_x [90 BPM]");
+        assert_eq!(name(" .x.wav", 90.0), "_x [90 BPM]");
+        assert_eq!(name("\u{a0} ..x .wav", 90.0), "_.x [90 BPM]");
+        assert_eq!(name(" .wav", 90.0), "[90 BPM]");
         // Decomposed, as it can be on Linux.
         assert_eq!(name("e\u{301}.wav", 90.0), "\u{e9} [90 BPM]");
         let long = name(&"é".repeat(127), 128.0);
@@ -292,13 +300,20 @@ mod tests {
     }
 
     #[test]
+    fn the_folder_has_a_name_of_its_own() {
+        // Without one the user may have made for their samples.
+        let folder = default_folder().unwrap();
+        assert_eq!(folder.file_name().unwrap(), "Sample Organizer Loops");
+    }
+
+    #[test]
     fn write_errors_are_plain() {
         let message = |kind: ErrorKind| {
-            cannot_write(Path::new("/m/Sample Organizer"), &kind.into()).to_string()
+            cannot_write(Path::new("/m/Sample Organizer Loops"), &kind.into()).to_string()
         };
         assert_eq!(
             message(ErrorKind::StorageFull),
-            "the disk is full, so nothing more fits in /m/Sample Organizer"
+            "the disk is full, so nothing more fits in /m/Sample Organizer Loops"
         );
         assert!(message(ErrorKind::PermissionDenied).starts_with("no permission"));
     }

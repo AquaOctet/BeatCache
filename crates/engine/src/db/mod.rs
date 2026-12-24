@@ -355,15 +355,20 @@ impl Library {
         let _ = self.skipped_folder.set(folder);
     }
 
-    /// The [skipped folder](Self::skip_folder) as a path in `root`: empty when
-    /// it is the root or holds it, `None` when it lies elsewhere.
-    pub(crate) fn skipped_in(&self, root: &Path) -> Option<RelPath> {
-        let folder = self.skipped_folder.get()?;
+    /// The [skipped folder](Self::skip_folder) as paths in `root`: by its name
+    /// and where that leads, which differ when a link is on the way. Empty
+    /// paths when it is the root or holds it, none when it lies elsewhere.
+    pub(crate) fn skipped_in(&self, root: &Path) -> Vec<RelPath> {
+        let Some(folder) = self.skipped_folder.get() else {
+            return Vec::new();
+        };
         let relative = |root: &Path, folder: &Path| {
             RelPath::relative_to(root, folder)
                 .or_else(|| RelPath::relative_to(folder, root).map(|_| RelPath::new("")))
         };
-        relative(root, folder).or_else(|| relative(&canonical(root), &canonical(folder)))
+        let named = relative(root, folder);
+        let real = relative(&canonical(root), &canonical(folder));
+        named.into_iter().chain(real).collect()
     }
 
     /// Where this library's database file lives.
@@ -410,7 +415,7 @@ impl Library {
     /// Registers a root folder. Rejects a duplicate, a folder inside an
     /// existing root, and a folder containing an existing root (R4).
     pub fn add_root(&self, path: &Path) -> Result<RootId> {
-        if self.skipped_in(path).is_some_and(|s| s.as_str().is_empty()) {
+        if self.skipped_in(path).iter().any(|s| s.as_str().is_empty()) {
             return Err(Error::SkippedFolder(path.display().to_string()));
         }
         self.with(|c| queries::add_root(c, path))

@@ -12,8 +12,8 @@ BPM is known plays faster or slower, and its pitch moves along, like a record.
 **Original** leaves everything as it is, and **Loop** repeats loops until you
 stop them. A loop dragged this way arrives in the DAW as a new WAV file with
 the tempo in its name. These files are kept in a folder called
-`Sample Organizer` in your music folder, which the app neither lists nor cleans
-up; your own samples are only ever read.
+`Sample Organizer Loops` in your music folder, which the app neither lists nor
+cleans up; your own samples are only ever read.
 
 Installers and release notes are in the public project
 [sample-organizer-downloads](https://gitlab.com/void-realm-solutions/sample-organizer-downloads/-/releases).

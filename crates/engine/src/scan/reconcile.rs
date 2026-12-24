@@ -70,9 +70,10 @@ pub fn reconcile_root_with(
         return go_offline(lib, root, emit);
     }
     let skipped = lib.skipped_in(&info.path);
-    let walked = match &skipped {
-        Some(s) if s.as_str().is_empty() => Ok(Walk::default()),
-        s => walker::walk_under(&info.path, &info.path, s.as_ref()),
+    let walked = if skipped.iter().any(|s| s.as_str().is_empty()) {
+        Ok(Walk::default())
+    } else {
+        walker::walk_under(&info.path, &info.path, &skipped)
     };
     // A drive that went away during the walk left it incomplete.
     if is_offline(lib, &info)? {
@@ -190,12 +191,10 @@ pub(crate) fn reconcile_path_with_metadata(
     }
     let full = info.path.join(rel.as_str());
     let skipped = lib.skipped_in(&info.path);
-    let is_skipped = skipped
-        .as_ref()
-        .is_some_and(|s| is_inside(&rel.key(), &s.key()));
+    let is_skipped = skipped.iter().any(|s| is_inside(&rel.key(), &s.key()));
     let on_disk = match meta {
         _ if is_skipped => Walk::default(),
-        Some(md) if md.is_dir() => walker::walk_under(&info.path, &full, skipped.as_ref())
+        Some(md) if md.is_dir() => walker::walk_under(&info.path, &full, &skipped)
             .unwrap_or_else(|e| Walk::failed(full, rel, e)),
         Some(md) if md.is_file() && is_listable_rel_path(rel) => Walk {
             files: vec![WalkedFile {
