@@ -70,7 +70,10 @@ pub fn shown(bpm: f64) -> f64 {
 fn from_rules(rel_path: &str, duration: Option<f64>) -> Option<(f64, TempoSource)> {
     let mut parts = rel_path.rsplit('/');
     let name = parts.next()?;
-    if let Some(bpm) = marked(name).or_else(|| lone(name, duration?)) {
+    if let Some(bpm) = given(name)
+        .or_else(|| marked(name))
+        .or_else(|| lone(name, duration?))
+    {
         return Some((bpm, TempoSource::Name));
     }
     if let Some(bpm) = parts.find_map(marked) {
@@ -108,6 +111,27 @@ fn numbers(text: &str) -> Vec<Number> {
         start = end;
     }
     found
+}
+
+/// The tempo that a dragged loop was given, from the end of its file name:
+/// `[128 BPM].wav`, or `[128 BPM] 2.wav` where that was taken.
+fn given(name: &str) -> Option<f64> {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let unnumbered = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    let marked = match unnumbered.strip_suffix(' ') {
+        Some(rest) if unnumbered.len() < stem.len() => rest,
+        _ => stem,
+    };
+    let (_, bpm) = marked.strip_suffix(" BPM]")?.rsplit_once('[')?;
+    let [Number {
+        start: 0,
+        end,
+        value,
+    }] = numbers(bpm)[..]
+    else {
+        return None;
+    };
+    (end == bpm.len() && NAMED_RANGE.contains(&value)).then_some(value)
 }
 
 /// The number next to the word "bpm", the one before it first.
@@ -187,6 +211,29 @@ mod tests {
         ] {
             assert_eq!(auto(path, None), Some((bpm, Name)), "{path}");
         }
+    }
+
+    #[test]
+    fn the_tempo_a_dragged_loop_was_given_counts_before_all_others() {
+        for (path, bpm) in [
+            ("Break 130bpm [128 BPM].wav", 128.0),
+            ("Break 130bpm [92.55 BPM].wav", 92.55),
+            ("Break 130bpm [128 BPM] 2.wav", 128.0),
+            ("a 90 bpm/Break_130_BPM [128 BPM] 12.WAV", 128.0),
+            // Dragged, and dragged again from where the DAW put it.
+            ("Break 130bpm [128 BPM] [100 BPM].wav", 100.0),
+            ("Break [128 BPM].wav", 128.0),
+            // Not at the end, or not a tempo.
+            ("[128 BPM] Break 130bpm.wav", 128.0),
+            ("130bpm [128 BPM] x.wav", 130.0),
+            ("130bpm [999 BPM].wav", 130.0),
+            ("130bpm [BPM].wav", 130.0),
+            ("130bpm 128 BPM].wav", 130.0),
+        ] {
+            assert_eq!(auto(path, Some(3.75)), Some((bpm, Name)), "{path}");
+        }
+        let chosen = resolve("x 130bpm [128 BPM].wav", None, true, Some(64.0)).unwrap();
+        assert_eq!((chosen.bpm, chosen.auto), (64.0, Some(128.0)));
     }
 
     #[test]
