@@ -637,8 +637,9 @@ export default function App() {
         const keep = (row: SampleRow | null) => (row?.rootId === root ? null : row);
         setFocused(keep);
         setReference(keep);
-        // A copy that is not in the list is not loaded again, so it keeps its
-        // tempo by itself.
+        // Rows keep their tempo by themselves from here on: the list until it is
+        // loaded again, a copy that is not in the list for good.
+        setRows((prev) => prev.map(withChoice));
         setCurrent((row) => withChoice(keep(row)));
         forgetTempos();
         // The engine sends no new counts for this.

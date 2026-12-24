@@ -1161,6 +1161,27 @@ describe("tempo of the shown loop", () => {
     expect(info()).toContain("180 BPM (set by you)");
   });
 
+  it("keeps a tempo choice in the list when another folder is removed", async () => {
+    answers["plugin:dialog|message"] = () => "Remove folder";
+    answers.remove_root = () => null;
+    answers.list_roots = () => [
+      { id: 1, path: "/lib", state: "available" },
+      { id: 2, path: "/other", state: "available" },
+    ];
+    render(<App />);
+    click(await row("a 120bpm.wav"));
+    tap("Double tempo");
+    await act(async () => {});
+    // The list is not answered again, as when the engine is slow.
+    answers.search = () => new Promise(() => {});
+    fireEvent.click(screen.getAllByRole("button", { name: "remove" })[1]);
+    await waitFor(() => expect(callsOf("remove_root")).toEqual([{ root: 2 }]));
+    await act(async () => {});
+    click(await row("c.wav"));
+    click(await row("a 120bpm.wav"));
+    expect(info()).toContain("240 BPM (set by you)");
+  });
+
   it("does not hand a choice on to a new sample with the id of a removed one", async () => {
     answers["plugin:dialog|message"] = () => "Remove folder";
     render(<App />);
