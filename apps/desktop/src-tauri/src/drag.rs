@@ -34,7 +34,10 @@ use crate::commands::ModeDto;
 use crate::state::AppState;
 
 /// Preview image shown under the cursor while dragging (the app icon).
-const DRAG_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
+#[cfg(not(target_os = "linux"))]
+const DRAG_ICON: &[u8] = include_bytes!("../icons/32x32.png");
+#[cfg(target_os = "linux")]
+const DRAG_ICON: tauri::image::Image = tauri::include_image!("icons/32x32.png");
 
 /// Event name the drop result is emitted on.
 const RESULT_EVENT: &str = "drag-result";
@@ -360,12 +363,12 @@ pub async fn start_drag<R: Runtime>(
         let r = window
             .gtk_window()
             .map_err(|e| e.to_string())
-            .and_then(|w| crate::drag_linux::start(&w, &files, DRAG_ICON_PNG, on_end));
+            .and_then(|w| crate::drag_linux::start(&w, &files, &DRAG_ICON, on_end));
         #[cfg(not(target_os = "linux"))]
         let r = drag::start_drag(
             &window,
             drag::DragItem::Files(files),
-            drag::Image::Raw(DRAG_ICON_PNG.to_vec()),
+            drag::Image::Raw(DRAG_ICON.to_vec()),
             move |result: drag::DragResult, pos: drag::CursorPosition| {
                 on_end(format!("{result:?}"), pos.x, pos.y);
             },

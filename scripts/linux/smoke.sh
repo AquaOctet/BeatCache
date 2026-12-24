@@ -95,6 +95,10 @@ wait_for() { # seconds, description, command...
 }
 query() { [ "$(sqlite3 "$db" "$1")" = "$2" ]; }
 
+# Fedora's image loaders sometimes fail, and GTK aborts an app that then needs an
+# icon from the theme. Without any, a drag has to work all the same.
+rm -rf /usr/libexec/glycin-loaders /usr/share/glycin-loaders
+
 # First start creates the library (and there is no sound device here).
 start
 wait_for 40 "app did not start" grep -q "queued 0 pending" /tmp/app.log
