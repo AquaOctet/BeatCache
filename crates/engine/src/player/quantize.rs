@@ -4,7 +4,7 @@
 //! between two hits is made up by leaving out or repeating short pieces, with
 //! crossfades where the sound is most like itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
 use rustfft::{num_complex::Complex, FftPlanner};
@@ -21,12 +21,23 @@ const WINDOW_SECS: f64 = 0.0232;
 /// Looks from one to the one it is compared with.
 const BACK: usize = 3;
 /// Looks to each side among which a hit is the loudest change.
-const NEAR: usize = 8;
+const NEAR: usize = 5;
 /// Looks to each side that tell what is usual there.
 const AROUND: usize = 60;
-/// Two hits are at least this far apart.
-const MIN_GAP_SECS: f64 = 0.045;
-/// The steps in which the exact start of a hit is looked for.
+/// Two hits are at least this far apart; 1/32 at 250 BPM are 30 ms.
+const MIN_GAP_SECS: f64 = 0.028;
+/// No hit starts this close to the end.
+const EDGE_SECS: f64 = 0.01;
+/// The exact start of a hit is this close to where it was seen.
+const SEEN_SECS: f64 = 0.015;
+/// What a hit has to be louder than: the time just before it. Half a turn of
+/// the lowest bass, so that a loud part of its wave is always in there.
+const PAST_SECS: f64 = 0.015;
+/// A soft hit takes about this long until it is well above that.
+const RISE_SECS: f64 = 0.005;
+/// Where the sound is split to look for the start, in hertz.
+const SPLITS: [f64; 3] = [250.0, 1_500.0, 6_000.0];
+/// The steps in which places between hits are compared.
 const FINE_SECS: f64 = 0.0005;
 
 /// A hit this close to its line stays where it is: it cannot be found more
@@ -134,6 +145,9 @@ pub fn hits_of(path: &Path) -> Result<Vec<f64>> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Hit {
     pub frame: usize,
+    /// Where it is nearly as loud as it gets. A soft one takes some
+    /// milliseconds until then, and is on time with either end.
+    full: usize,
     /// Compared with the strongest one, 0..=1.
     pub strength: f32,
 }
@@ -161,6 +175,7 @@ pub(super) fn hits(
     let later = flux.iter().skip(BACK).copied().fold(0f32, f32::max);
     let most = if later > 0.0 { later } else { flux[0] };
     let gap = (rate * MIN_GAP_SECS) as usize;
+    let edge = (rate * EDGE_SECS) as usize;
     let mut hits: Vec<Hit> = Vec::new();
     for (at, &change) in flux.iter().enumerate() {
         let near = &flux[at.saturating_sub(NEAR)..(at + NEAR + 1).min(flux.len())];
@@ -171,13 +186,19 @@ pub(super) fn hits(
         let mut around = around.to_vec();
         around.sort_by(f32::total_cmp);
         let usual = around[around.len() / 2];
-        if change < 0.04 || change < usual * 2.0 + 0.1 * most {
+        if change < 0.04 || change < usual * 2.0 + 0.13 * most {
             continue;
         }
+        let (frame, full) = start_of(&|i| sound(i) / peak, frames, width, at * hop, rate);
         let hit = Hit {
-            frame: start_of(&|i| sound(i) / peak, frames, width, at * hop, rate),
+            frame,
+            full,
             strength: (change / most).min(1.0),
         };
+        // The end of the file, where the sound breaks off, is no hit.
+        if frames > 2 * edge && hit.frame + edge > frames {
+            continue;
+        }
         match hits.last_mut() {
             Some(last) if hit.frame < last.frame + gap => {
                 if hit.strength > last.strength {
@@ -253,41 +274,86 @@ fn flux(
     Ok(flux)
 }
 
-/// The exact start of the hit that was seen around `seen`.
+/// The exact start of the hit that was seen around `seen`, where it gets
+/// louder than everything just before it, and where it has built up. In the part of the spectrum with the
+/// greatest change, because an older sound may still be louder in another.
 fn start_of(
     sound: &dyn Fn(usize) -> f32,
     frames: usize,
     width: usize,
     seen: usize,
     rate: f64,
-) -> usize {
-    let step = ((rate * FINE_SECS) as usize).max(1);
-    let first = seen.saturating_sub((rate * 0.02) as usize);
-    let last = (seen + (rate * 0.016) as usize).min(frames);
-    let levels: Vec<f32> = (first..last)
-        .step_by(step)
-        .map(|at| {
-            let part = at * width..(at + step).min(frames) * width;
-            let count = part.len().max(1) as f32;
-            (part.map(|i| sound(i).powi(2)).sum::<f32>() / count).sqrt()
-        })
-        .collect();
-    let mut top = 0;
-    for (i, level) in levels.iter().enumerate() {
-        if *level > levels[top] {
-            top = i;
+) -> (usize, usize) {
+    let near = (rate * SEEN_SECS) as usize;
+    let past = ((rate * PAST_SECS) as usize).max(1);
+    let rise = (rate * RISE_SECS) as usize;
+    let first = seen.saturating_sub(near + 2 * past);
+    let last = (seen + near + past / 2).min(frames);
+    let search = seen.saturating_sub(near) - first..(seen + near).min(frames).max(first) - first;
+    let mut best = (0.0, seen.min(frames), seen.min(frames));
+    for band in 0..=SPLITS.len() {
+        let mut levels = vec![0f32; last.saturating_sub(first)];
+        for channel in 0..width {
+            let mut low = [0f32; SPLITS.len()];
+            for (i, level) in levels.iter_mut().enumerate() {
+                let mut rest = sound((first + i) * width + channel);
+                let mut part = rest;
+                // Each filter takes the lows out of what the next one gets.
+                for (k, split) in SPLITS.iter().enumerate() {
+                    let speed = 1.0 - (-std::f64::consts::TAU * split / rate).exp();
+                    low[k] += speed as f32 * (rest - low[k]);
+                    part = if k == band { low[k] } else { part };
+                    rest -= low[k];
+                }
+                let part = if band == SPLITS.len() { rest } else { part };
+                *level = level.max(part.abs());
+            }
+        }
+        let before = loudest_before(&levels, past);
+        let mut after = vec![0f32; levels.len() + 1];
+        for i in (0..levels.len()).rev() {
+            after[i] = after[i + 1].max(levels[i]);
+        }
+        // How much louder it will be from each place where it gets louder.
+        let starts: Vec<(f32, usize)> = search
+            .clone()
+            .take_while(|i| *i < levels.len())
+            .filter_map(|i| {
+                let quiet = i.checked_sub(rise).map_or(0.0, |i| before[i]);
+                let enough = (quiet + 0.1 * (after[i] - quiet)).max(1.05 * quiet);
+                // What is very quiet counts for less.
+                let change = ((after[i] + 0.003) / (quiet + 0.003)).ln();
+                (levels[i] > enough).then_some((change, i))
+            })
+            .collect();
+        let most = starts.iter().map(|s| s.0).fold(0.0, f32::max);
+        // An older sound that fades makes later places look a little better.
+        let start = starts.iter().find(|s| s.0 >= 0.7 * most);
+        if let Some((_, i)) = start.filter(|_| most > best.0) {
+            let attack = &levels[*i..(i + near).min(levels.len())];
+            let peak = attack.iter().copied().fold(0.0, f32::max);
+            let full = attack.iter().position(|level| *level >= 0.7 * peak);
+            best = (most, first + i, first + i + full.unwrap_or(0));
         }
     }
-    let Some(most) = levels.get(top) else {
-        return seen.min(frames);
-    };
-    let least = levels[..=top].iter().copied().fold(f32::MAX, f32::min);
-    let enough = least + 0.15 * (most - least);
-    let mut start = top;
-    while start > 0 && levels[start - 1] > enough {
-        start -= 1;
+    (best.1, best.2)
+}
+
+/// The loudest of the `past` levels before each one.
+fn loudest_before(levels: &[f32], past: usize) -> Vec<f32> {
+    let mut falling: VecDeque<usize> = VecDeque::new();
+    let mut loudest = Vec::with_capacity(levels.len());
+    for (i, level) in levels.iter().enumerate() {
+        if falling.front().is_some_and(|at| at + past < i) {
+            falling.pop_front();
+        }
+        loudest.push(falling.front().map_or(0.0, |at| levels[*at]));
+        while falling.back().is_some_and(|at| levels[*at] <= *level) {
+            falling.pop_back();
+        }
+        falling.push_back(i);
     }
-    first + start * step
+    loudest
 }
 
 /// Where a place in the sound goes.
@@ -320,7 +386,8 @@ fn moves(hits: &[Hit], frames: usize, rate: u32, bpm: f64, quantize: &Quantize) 
         let at = hits[index].frame as f64;
         let wanted = wanted(&hits[index]);
         let from = (at - before).max(0.0);
-        let off = wanted - at;
+        // Only as far as it takes until some of its attack is on the line.
+        let off = wanted - wanted.clamp(at, hits[index].full.max(hits[index].frame) as f64);
         let shift = if off.abs() <= rate * CLOSE_SECS {
             0.0
         } else {
@@ -339,13 +406,11 @@ fn moves(hits: &[Hit], frames: usize, rate: u32, bpm: f64, quantize: &Quantize) 
         if index == 0 && wanted == 0.0 && shift < 0.0 && at < rate * LATE_START_SECS {
             // What comes before the first line is left out.
             let start = (-shift as usize, 0);
-            if next.is_some_and(|next| fits(start, next)) {
+            let hit = (from as usize).max(start.0);
+            let hit = (hit, hit - start.0);
+            if next.is_some_and(|next| fits(start, next) && fits(hit, next)) {
                 placed.remove(&0);
-                placed.insert(start.0, 0);
-                let hit = from as usize;
-                if hit > start.0 {
-                    placed.insert(hit, hit - start.0);
-                }
+                placed.extend([start, hit]);
             }
             continue;
         }
@@ -406,11 +471,17 @@ pub(super) fn apply(
             &mut out,
         );
     }
-    if moves[0].from > 0 {
-        // The file did not begin here.
-        let fade = (f64::from(rate) * 0.001) as usize;
-        for (i, frame) in out.chunks_exact_mut(width).take(fade).enumerate() {
-            frame.iter_mut().for_each(|s| *s *= i as f32 / fade as f32);
+    // Where the start was left out, the end now leads into what was before the
+    // new one, so that nothing is heard when it repeats.
+    let cut = moves[0].from;
+    let fade = cut.min((f64::from(rate) * FADE_SECS) as usize).min(frames);
+    let before = &samples[(cut - fade) * width..cut * width];
+    let end = out.len() - before.len();
+    let mixed = out[end..].chunks_exact_mut(width);
+    for (i, (frame, before)) in mixed.zip(before.chunks_exact(width)).enumerate() {
+        let gain = (i + 1) as f32 / (fade + 1) as f32;
+        for (s, b) in frame.iter_mut().zip(before) {
+            *s = *s * (1.0 - gain) + b * gain;
         }
     }
     Ok(out)
@@ -643,6 +714,152 @@ mod tests {
         }
         let found = found(&sound);
         assert!(found.len() >= 24, "{found:?}");
+    }
+
+    /// Adds a sound that starts at each of these seconds.
+    fn add(sound: &mut [f32], rate: u32, at: &[f64], mut wave: impl FnMut(f64) -> f64) {
+        for at in at {
+            let start = (at * f64::from(rate)).round() as usize;
+            for (i, s) in sound.iter_mut().skip(start).enumerate() {
+                *s += wave(i as f64 / f64::from(rate)) as f32;
+            }
+        }
+    }
+
+    /// A kick that falls to 50 Hz and rings into the next one.
+    fn kick(t: f64) -> f64 {
+        let turns = 50.0 * t + 150.0 * 0.03 * (1.0 - (-t / 0.03).exp());
+        0.8 * (-t / 0.3).exp() * (std::f64::consts::TAU * turns).sin()
+    }
+
+    #[test]
+    fn a_tight_beat_with_long_tails_stays_the_same() {
+        for rate in [44_100, 48_000, 96_000] {
+            for loud in [0.3, 0.1] {
+                let mut sound = vec![0.0; rate as usize * 4];
+                let beats: Vec<f64> = (0..8).map(|i| f64::from(i) * 0.5).collect();
+                let eighths: Vec<f64> = (0..16).map(|i| f64::from(i) * 0.25).collect();
+                add(&mut sound, rate, &beats, kick);
+                let mut noise = Noise(5);
+                add(&mut sound, rate, &eighths, |t| {
+                    loud * (-t / 0.011).exp() * f64::from(noise.next())
+                });
+                let hits = hits(&sound, 1, rate, NEVER).unwrap();
+                assert_eq!(hits.len(), 16, "{rate}, {loud}: {hits:?}");
+                let quantize = Quantize::new(Line::Sixteenth, 100).unwrap();
+                let out = apply(sound.clone(), 1, rate, 120.0, &quantize, NEVER).unwrap();
+                assert!(out == sound, "{rate}, {loud}: {hits:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn kicks_with_a_soft_attack_are_found_where_they_start() {
+        for (hertz, attack) in [(80.0, 0.005), (45.0, 0.01), (60.0, 0.003)] {
+            let mut sound = vec![0.0; RATE as usize * 4];
+            let beats: Vec<f64> = (0..8).map(|i| f64::from(i) * 0.5).collect();
+            add(&mut sound, RATE, &beats, |t| {
+                let wave = (std::f64::consts::TAU * hertz * t).sin();
+                0.8 * (t / attack).min(1.0) * (-t / 0.15).exp() * wave
+            });
+            assert_near(&found(&sound), &beats, 4.0);
+        }
+    }
+
+    #[test]
+    fn a_hit_with_a_faint_swell_before_it_is_on_time() {
+        let at: Vec<f64> = (0..16).map(|i| f64::from(i) * 0.25).collect();
+        let mut sound = vec![0.0; RATE as usize * 4];
+        let mut noise = Noise(5);
+        add(&mut sound, RATE, &at, |t| {
+            0.6 * (-t / 0.02).exp() * f64::from(noise.next())
+        });
+        let before: Vec<f64> = at[1..].iter().map(|at| at - 0.01).collect();
+        add(&mut sound, RATE, &before, |t| {
+            if t < 0.01 {
+                0.1 * f64::from(noise.next())
+            } else {
+                0.0
+            }
+        });
+        assert!(quantized(&sound, Line::Sixteenth, 100) == sound);
+    }
+
+    #[test]
+    fn a_sustained_loop_with_a_late_start_repeats_without_a_click() {
+        for (hertz, phase) in [(55.0, 1.57), (110.0, 1.57), (220.0, 1.0)] {
+            let turn = std::f64::consts::TAU * hertz / f64::from(RATE);
+            let mut sound: Vec<f32> = (0..RATE as usize * 4)
+                .map(|i| 0.4 * (i as f64 * turn + phase).sin() as f32)
+                .collect();
+            let late: Vec<f64> = (0..16).map(|i| f64::from(i) * 0.25 + 0.02).collect();
+            let mut noise = Noise(5);
+            add(&mut sound, RATE, &late, |t| {
+                0.3 * (-t / 0.011).exp() * f64::from(noise.next())
+            });
+            let out = quantized(&sound, Line::Sixteenth, 100);
+            assert!(out != sound);
+            let step = (out[0] - out[out.len() - 1]).abs();
+            assert!(step < 0.4 * turn as f32 + 0.01, "{hertz}: {step}");
+        }
+    }
+
+    #[test]
+    fn fast_rolls_are_quantized() {
+        let line = 240.0 / 174.0 / 32.0;
+        let place = |late: f64| -> Vec<f64> {
+            let off = |i: usize| if i % 4 < 2 { late } else { 0.0 };
+            (0..64).map(|i| i as f64 * line + off(i)).collect()
+        };
+        let mut sound = vec![0.0; (64.0 * line * f64::from(RATE)).round() as usize];
+        let mut noise = Noise(5);
+        add(&mut sound, RATE, &place(0.01), |t| {
+            0.5 * (-t / 0.008).exp() * f64::from(noise.next())
+        });
+        assert_near(&found(&sound), &place(0.01), 3.0);
+        let quantize = Quantize::new(Line::ThirtySecond, 100).unwrap();
+        let out = apply(sound, 1, RATE, 174.0, &quantize, NEVER).unwrap();
+        assert_near(&found(&out), &place(0.0), 4.0);
+    }
+
+    #[test]
+    fn no_length_changes_more_than_to_half_or_double() {
+        let mut noise = Noise(11);
+        let mut pick = |most: f32| noise.next().abs() * most;
+        for _ in 0..60_000 {
+            let rate = [8_000, 44_100][pick(2.0) as usize % 2];
+            let frames = 1 + pick(4.0 * rate as f32) as usize;
+            let mut at = 0;
+            let mut hits = Vec::new();
+            loop {
+                at += (rate as f32 * (0.028 + pick(0.2))) as usize - hits.is_empty() as usize;
+                at -= if hits.is_empty() { at / 2 } else { 0 };
+                if at >= frames {
+                    break;
+                }
+                let strength = pick(1.0);
+                let full = at + pick(200.0) as usize;
+                hits.push(Hit {
+                    frame: at,
+                    full,
+                    strength,
+                });
+            }
+            let line =
+                [Line::Quarter, Line::Sixteenth, Line::EighthTriplet][pick(3.0) as usize % 3];
+            let quantize = Quantize::new(line, 1 + pick(99.0) as u8).unwrap();
+            let bpm = f64::from(20.0 + pick(480.0));
+            let moves = moves(&hits, frames, rate, bpm, &quantize);
+            assert_eq!(moves[0].to, 0);
+            assert_eq!(moves.last().map(|m| (m.from, m.to)), Some((frames, frames)));
+            for pair in moves.windows(2) {
+                let long = (pair[1].from - pair[0].from) as f64;
+                let new = (pair[1].to - pair[0].to) as f64;
+                // Places are whole frames.
+                let fits = new >= long / 2.0 - 2.0 && new <= long * 2.0 + 2.0;
+                assert!(fits, "{long} to {new}: {hits:?}, {quantize:?}, {bpm}");
+            }
+        }
     }
 
     #[test]
