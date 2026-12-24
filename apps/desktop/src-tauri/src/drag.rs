@@ -633,6 +633,16 @@ mod tests {
         // What no owner's choice can be is not used.
         assert_eq!(changes(Some(Some(9e9))), at(120.0));
 
+        // A one-shot is stretched as one, as it is when it is played.
+        let kick = [f.sample("kick.wav")];
+        f.lib.correct_bpm(SampleId(2), Some(70.0)).unwrap();
+        let project_90 = ProjectDto {
+            mode: ModeDto::Stretch,
+            ..project(90.0)
+        };
+        let change = tempo_changes(&f.lib, &kick, &project_90).unwrap()[0];
+        assert_eq!(change, Some(at(70.0).unwrap().of_one_shot(true)));
+
         let odd = tempo_changes(&f.lib, &paths, &project(f64::NAN));
         assert!(odd.unwrap_err().contains("40 to 250"));
     }

@@ -61,6 +61,10 @@ pub(super) fn context(rate: u32) -> usize {
     MAX_LEAD.max((f64::from(rate) * CONTEXT_SECS) as usize)
 }
 
+/// The end of a one-shot, and how quiet it is when it has faded out (-50 dB).
+const END_SECS: f64 = 0.02;
+const QUIET: f32 = 0.003;
+
 /// How a loop gets to another tempo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -96,8 +100,9 @@ impl TempoChange {
         })
     }
 
-    /// For a sample that is no loop. Stretching spreads a hit over some time,
-    /// and that of its start must not be heard at its end.
+    /// For a sample that is not known to be a loop. Stretching spreads a hit
+    /// over some time, and that of its start must not be heard at its end when
+    /// it has faded out by then.
     pub fn of_one_shot(self, one_shot: bool) -> Self {
         Self { one_shot, ..self }
     }
@@ -129,7 +134,14 @@ impl TempoChange {
             .unwrap_or(self.project_bpm)
     }
 
-    fn plan(&self, frames: u64, rate: u32) -> Plan {
+    /// `end` is at least the last [`END_SECS`] of the sample, if it has that
+    /// much, as interleaved samples of `width` channels.
+    fn plan(&self, frames: u64, rate: u32, end: &[f32], width: usize) -> Plan {
+        let last = (f64::from(rate) * END_SECS) as usize * width;
+        let end = &end[end.len().saturating_sub(last)..];
+        // One that is still heard at its end may be a loop that was not
+        // recognized, and would click where it repeats.
+        let fades_out = self.one_shot && end.iter().all(|s| s.abs() < QUIET);
         let (frames_in, rate) = (frames as f64, f64::from(rate));
         let target = self.target_bpm();
         let bar = BAR / self.loop_bpm * rate;
@@ -145,7 +157,7 @@ impl TempoChange {
             } else {
                 out / frames_in
             };
-            let ends = cut || (stretched && self.one_shot);
+            let ends = cut || (stretched && fades_out);
             return Plan::new(out, ratio, cut, !ends);
         }
         let out = (frames_in * self.loop_bpm / target).round();
@@ -547,7 +559,7 @@ fn render_whole(
 ) -> Result<Rendered> {
     let width = usize::from(channels);
     let frames = (samples.len() / width) as u64;
-    let plan = change.plan(frames, rate);
+    let plan = change.plan(frames, rate, &samples, width);
     let render = |samples: &[f32], width| {
         render_frames(samples, width, change.mode, &plan, rate, is_cancelled)
     };
@@ -653,8 +665,8 @@ impl LongRender {
         start: &dyn Fn() -> f64,
         is_cancelled: Cancel<'_>,
     ) -> Result<Self> {
-        let plan = change.plan(long.frames, long.sample_rate);
         let width = usize::from(long.channels);
+        let plan = change.plan(long.frames, long.sample_rate, &long.tail, width);
         let mut stage = Stage::new(change.mode, &plan, long.frames, long.sample_rate, width)?;
         let lead = stage.lead();
         let mut dec = PlaybackDecoder::open(&long.path)?;
@@ -887,6 +899,10 @@ mod tests {
             let long = Arc::new(long);
             for change in [
                 TempoChange::stretch(bpm, project).unwrap(),
+                // Not recognized as a loop, but it does not fade out.
+                TempoChange::stretch(bpm, project)
+                    .unwrap()
+                    .of_one_shot(true),
                 TempoChange::repitch(bpm, project).unwrap(),
             ] {
                 let whole = pass(&long, &change, 0.0);

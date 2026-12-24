@@ -235,6 +235,26 @@ fn a_loop_without_whole_bars_keeps_its_shape() {
         .unwrap();
     assert_eq!(probe.pull(usize::MAX).len(), 125_000);
 
+    // A loop that was not recognized does not fade out, and still repeats
+    // without a click.
+    let frames = bars(4.0, 70.0);
+    let wave = std::f64::consts::TAU * 1500.0 / frames as f64;
+    write_wav(&path, 1, frames, |i, _| {
+        (0.5 * (wave * i as f64).sin()) as f32
+    });
+    for project in [60.0, 80.0, 90.0] {
+        let change = TempoChange::stretch(70.0, project).unwrap();
+        let heard = Heard {
+            change: Some(change.of_one_shot(true)),
+            repeat: true,
+        };
+        player.play_as(&path, 0.0, heard).unwrap();
+        let samples = probe.pull(bars(4.0, project) * 2);
+        let step = samples.windows(2).map(|w| (w[0] - w[1]).abs());
+        let most = step.fold(0.0, f32::max);
+        assert!(most < 0.5 * wave as f32 * 1.4, "{project}: {most}");
+    }
+
     for frames in [0, 1, 50] {
         write_wav(&path, 2, frames, |_, _| 0.5);
         player
