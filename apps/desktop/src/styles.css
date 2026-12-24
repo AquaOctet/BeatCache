@@ -375,7 +375,14 @@ select {
   gap: 4px;
   min-width: 0;
 }
+/* The badges keep their size and the select gives way: it is wider on Linux,
+   where the loop badge would otherwise cover the BPM. */
+.col-category .badge {
+  flex: none;
+}
 .col-category select {
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 120px;
   padding: 0 2px;
   font-size: 12px;
