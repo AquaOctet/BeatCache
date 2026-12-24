@@ -23,7 +23,7 @@ use gtk::{
 pub fn start(
     window: &gtk::ApplicationWindow,
     files: &[PathBuf],
-    icon_png: &[u8],
+    icon: &tauri::image::Image,
     on_end: impl Fn(String, i32, i32) + 'static,
 ) -> Result<(), String> {
     let uris = files
@@ -37,7 +37,11 @@ pub fn start(
 
     let failed = Rc::new(Cell::new(false));
     let handlers = Rc::new(RefCell::new(Vec::new()));
+    let icon = pixbuf(icon);
     let mut ids = vec![
+        // Before GTK looks for an icon of its own, which it reads from the
+        // theme: when that cannot be read, it aborts the whole app.
+        window.connect_drag_begin(move |_, context| context.drag_set_icon_pixbuf(&icon, 0, 0)),
         window.connect_drag_data_get(move |_, _, data, _, _| {
             let uris: Vec<&str> = uris.iter().map(String::as_str).collect();
             data.set_uris(&uris);
@@ -68,23 +72,27 @@ pub fn start(
     let button = gdk::ffi::GDK_BUTTON_PRIMARY;
     let context =
         window.drag_begin_with_coordinates(&targets, gdk::DragAction::COPY, button, None, -1, -1);
-    let Some(context) = context else {
+    if context.is_none() {
         for id in handlers.take() {
             window.disconnect(id);
         }
         return Err("GTK did not start the drag".into());
-    };
-    if let Some(icon) = pixbuf(icon_png) {
-        context.drag_set_icon_pixbuf(&icon, 0, 0);
     }
     Ok(())
 }
 
-fn pixbuf(png: &[u8]) -> Option<gdk_pixbuf::Pixbuf> {
-    let loader = gdk_pixbuf::PixbufLoader::new();
-    loader.write(png).ok()?;
-    loader.close().ok()?;
-    loader.pixbuf()
+/// From pixels, because the system's image loaders may not work.
+fn pixbuf(image: &tauri::image::Image) -> gdk_pixbuf::Pixbuf {
+    let (width, height) = (image.width() as i32, image.height() as i32);
+    gdk_pixbuf::Pixbuf::from_bytes(
+        &glib::Bytes::from(image.rgba()),
+        gdk_pixbuf::Colorspace::Rgb,
+        true,
+        8,
+        width,
+        height,
+        width * 4,
+    )
 }
 
 thread_local! {
