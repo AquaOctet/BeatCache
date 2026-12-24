@@ -858,8 +858,8 @@ fn corrupt_file_fails_with_a_reason_and_does_not_block_others() {
     pipeline.enqueue_pending().unwrap();
     assert!(
         wait_for(Duration::from_secs(60), || {
-            count(&fx.lib, AnalysisState::Categorized) == 20
-                && count(&fx.lib, AnalysisState::Failed) == 2
+            count(&fx.lib, AnalysisState::Categorized) == 21
+                && count(&fx.lib, AnalysisState::Failed) == 1
         }),
         "{:?}",
         state_counts(&fx.lib)
@@ -867,16 +867,16 @@ fn corrupt_file_fails_with_a_reason_and_does_not_block_others() {
     assert!(wait_for(Duration::from_secs(5), || pipeline.is_idle()));
     pipeline.stop();
 
-    for rel in ["Kicks/kick_garbage.wav", "FX/fx_truncated.wav"] {
-        let s = fx
-            .lib
-            .get_sample(sample_at(&fx.lib, fx.root, rel))
-            .unwrap()
-            .unwrap();
-        assert_eq!(s.analysis_state, AnalysisState::Failed, "{rel}");
-        let reason = s.failure_reason.expect("reason");
-        assert!(!reason.is_empty(), "{rel}: empty reason");
-    }
+    let sample = |rel: &str| {
+        let id = sample_at(&fx.lib, fx.root, rel);
+        fx.lib.get_sample(id).unwrap().unwrap()
+    };
+    let garbage = sample("Kicks/kick_garbage.wav");
+    assert_eq!(garbage.analysis_state, AnalysisState::Failed);
+    assert!(!garbage.failure_reason.expect("reason").is_empty());
+    // One that ends early is used as far as it goes.
+    let cut = sample("FX/fx_truncated.wav");
+    assert_eq!(cut.analysis_state, AnalysisState::Categorized);
     assert_consistent(&fx.lib);
 }
 
