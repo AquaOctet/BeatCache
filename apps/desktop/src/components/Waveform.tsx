@@ -56,6 +56,8 @@ export interface WaveformProps {
   onStop: () => void;
   /** Null goes back to the automatic tempo. */
   onCorrectBpm?: (sampleId: number, bpm: number | null) => void;
+  /** Marks the hits that Quantize moves. */
+  showHits?: boolean;
   /** Beside the length and tempo of the sample. */
   note?: ReactNode;
   /** More controls, at the end. */
@@ -115,6 +117,16 @@ const Grid = memo(function Grid({ lines, width, height }: { lines: GridLine[]; w
   );
 });
 
+const Hits = memo(function Hits({ hits, width, height }: { hits: number[]; width: number; height: number }) {
+  const bottom = RULER + height;
+  const d = hits.map((at) => `M${(at * width).toFixed(2)} ${bottom - 7}l4 7h-8z`).join("");
+  return (
+    <svg className="waveform-grid" aria-hidden="true">
+      <path className="hit-marks" d={d} />
+    </svg>
+  );
+});
+
 function Info({ duration, bars, tempo }: { duration: number | null; bars: number | null; tempo: Tempo | null }) {
   const length = duration !== null && Number.isFinite(duration) && duration > 0 ? lengthText(duration) : null;
   const text = [length, bars && barsText(bars), tempo && `${bpmText(tempo.bpm)} BPM`].filter(Boolean).join(" · ");
@@ -135,6 +147,7 @@ export default function Waveform({
   onPlay,
   onStop,
   onCorrectBpm,
+  showHits = false,
   note,
   children,
 }: WaveformProps) {
@@ -144,6 +157,7 @@ export default function Waveform({
   const headRef = useRef<HTMLDivElement>(null);
   const [peaks, setPeaks] = useState<[number, number][] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [hits, setHits] = useState<number[]>([]);
   const [width, setWidth] = useState(0);
   const [height, setHeight] = useState(HEIGHT);
   const [choice, setChoice] = useStored("player.grid", parseGrid);
@@ -190,6 +204,23 @@ export default function Waveform({
       clearTimeout(timer);
     };
   }, [sampleId, reachable]);
+
+  useEffect(() => {
+    setHits([]);
+    if (sampleId === null || !showHits) return;
+    let live = true;
+    const timer = setTimeout(() => {
+      api
+        .hits(sampleId)
+        .then((found) => live && setHits(found))
+        // The peaks say what is wrong with the file.
+        .catch(() => {});
+    }, PEAKS_SETTLE_MS);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [sampleId, reachable, showHits]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -303,16 +334,11 @@ export default function Waveform({
               </span>
             )}
             <Info duration={duration} bars={bars} tempo={tempo} />
-            {note}
-          </span>
-        </div>
-        <div className="player-controls">
-          <span className="control-group timing-controls">
-            {/* Left of the others, which must not move under the pointer. */}
+            {/* Not among the controls, which must not move under the pointer. */}
             {tempo?.source === "you" && (
               <button
                 type="button"
-                className="mini"
+                className="tempo-reset"
                 aria-label="Reset tempo"
                 title="Back to the automatic tempo"
                 onClick={(e) => {
@@ -324,6 +350,11 @@ export default function Waveform({
                 Reset
               </button>
             )}
+            {note}
+          </span>
+        </div>
+        <div className="player-controls">
+          <span className="control-group timing-controls">
             <span className="tempo-buttons">
               {tempoButton("÷2", "Halve tempo", 0.5, halveRef)}
               <BpmField
@@ -375,6 +406,7 @@ export default function Waveform({
       >
         <canvas ref={canvasRef} className="waveform-canvas" />
         <Grid lines={lines} width={width} height={height} />
+        {hits.length > 0 && <Hits hits={hits} width={width} height={height} />}
         <div ref={headRef} className="waveform-playhead" style={{ display: "none" }} />
       </div>
     </div>

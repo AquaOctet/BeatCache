@@ -22,6 +22,7 @@
 pub mod files;
 pub mod output;
 pub mod peaks;
+mod quantize;
 pub mod render;
 mod stretch;
 
@@ -38,6 +39,7 @@ pub use output::{
     SampleIter, Voice,
 };
 pub use peaks::{bucket, compute_peaks, Peaks, PeaksCache};
+pub use quantize::{hits_of, Line, Quantize};
 use render::{Cancel, LongRender, Pass, Render};
 pub use render::{Mode, Renders, TempoChange};
 

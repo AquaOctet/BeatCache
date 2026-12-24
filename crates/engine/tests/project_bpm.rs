@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use engine::player::files::render_files;
-use engine::player::{Heard, NullOutput, NullProbe, Player, PlayerError, SourceMode, TempoChange};
+use engine::player::{
+    hits_of, Heard, Line, NullOutput, NullProbe, Player, PlayerError, Quantize, SourceMode,
+    TempoChange,
+};
 
 const RATE: u32 = 44_100;
 
@@ -944,4 +947,87 @@ fn stretching_survives_damaged_and_odd_files() {
     w.finalize().unwrap();
     let odd = player.play_as(&path, 0.0, stretched(120.0, 110.0, false));
     assert!(odd.unwrap_err().to_string().contains("cannot be stretched"));
+}
+
+/// A hit on every beat, each this many seconds off it.
+fn loose(bpm: f64, off: &'static [f64]) -> impl Fn(usize, usize) -> f32 {
+    move |frame, channel| {
+        let beat = 60.0 / bpm * f64::from(RATE);
+        let nearest = (frame as f64 / beat) as usize;
+        let starts = (nearest.saturating_sub(1)..=nearest + 1)
+            .map(|i| i as f64 * beat + off[i % off.len()] * f64::from(RATE));
+        let since = starts
+            .map(|start| frame as f64 - start)
+            .filter(|since| *since >= 0.0)
+            .fold(f64::MAX, f64::min);
+        let burst = (-since / 60.0).exp() * (since * 0.3).cos();
+        (burst * if channel == 0 { 0.9 } else { -0.4 }) as f32
+    }
+}
+
+#[test]
+fn quantized_hits_are_on_the_beat_in_every_mode_and_in_the_dragged_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Loose 120bpm.wav");
+    let off = &[0.0, 0.03, -0.025, 0.018];
+    write_wav(&path, 2, bars(2.0, 120.0), loose(120.0, off));
+    let before = std::fs::read(&path).unwrap();
+    let marks = hits_of(&path).unwrap();
+    assert_eq!(marks.len(), 8, "{marks:?}");
+    assert!((marks[1] - 0.53 / 4.0).abs() < 0.001, "{marks:?}");
+
+    let quantize = Quantize::new(Line::Quarter, 100).ok();
+    let (player, probe) = null_player();
+    let folder = dir.path().join("Out");
+    for (change, bpm, name) in [
+        (TempoChange::original(120.0), 120.0, "[120 BPM]"),
+        (TempoChange::repitch(120.0, 128.0), 128.0, "[128 BPM]"),
+        (
+            TempoChange::stretch(120.0, 100.0),
+            100.0,
+            "stretched [100 BPM]",
+        ),
+    ] {
+        let change = change.unwrap().quantized(quantize);
+        let heard = Heard {
+            change: Some(change),
+            repeat: false,
+        };
+        player.play_as(&path, 0.0, heard).unwrap();
+        let samples = probe.pull(usize::MAX);
+        assert_eq!(samples.len(), bars(2.0, bpm) * 2);
+        let beat = 60.0 / bpm * f64::from(RATE);
+        let mut found = onsets(&left(&samples));
+        // Stretched, the end of a loop already leads into its start.
+        found.retain(|at| *at < bars(2.0, bpm) - 441);
+        assert_eq!(found.len(), 8, "{name}: {found:?}");
+        for (i, at) in found.iter().enumerate() {
+            let ms = (*at as f64 - i as f64 * beat) / 44.1;
+            // Stretching spreads a hit a little.
+            assert!(ms.abs() < 12.0, "{name}, beat {i}: {ms} ms");
+        }
+        let file = drag(&player, &folder, &path, change);
+        let name = format!("Loose 120bpm quantized 1-4 {name}.wav");
+        assert_eq!(file, folder.join(name));
+        assert!(read_wav(&file).1 == samples);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn a_long_loop_is_not_quantized() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.wav");
+    let frames = bars(16.0, 120.0);
+    write_wav(&path, 1, frames, loose(120.0, &[0.0, 0.03]));
+    assert_eq!(hits_of(&path).unwrap(), Vec::<f64>::new());
+    let quantize = Quantize::new(Line::Quarter, 100).ok();
+    let (player, probe) = null_player();
+    let heard = Heard {
+        change: Some(TempoChange::original(120.0).unwrap().quantized(quantize)),
+        repeat: false,
+    };
+    player.play_as(&path, 0.0, heard).unwrap();
+    let samples = pull_streamed(&player, &probe, 1, frames);
+    assert!(samples == read_wav(&path).1);
 }

@@ -279,17 +279,25 @@ fn file_name(source: &Path, change: &TempoChange) -> String {
         name.replace_range(..1, "_");
     }
     let bpm = (change.project_bpm() * 100.0).round() / 100.0;
+    let quantized = change.quantize().map_or(String::new(), |q| {
+        let part = match q.percent() {
+            100 => String::new(),
+            percent => format!(" {percent}%"),
+        };
+        format!(" quantized {}{part}", q.line().name())
+    });
     let how = match change.mode() {
-        Mode::Repitch => "",
+        Mode::Original | Mode::Repitch => "",
         Mode::Stretch => " stretched",
     };
-    format!("{}{how} [{bpm} BPM]", name.trim_end())
+    format!("{}{quantized}{how} [{bpm} BPM]", name.trim_end())
         .trim_start()
         .to_string()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Line, Quantize};
     use super::*;
 
     #[test]
@@ -308,6 +316,17 @@ mod tests {
         assert_eq!(
             file_name(Path::new("Break.wav"), &stretched),
             "Break stretched [128 BPM]"
+        );
+        let sixteenth = Quantize::new(Line::Sixteenth, 100).ok();
+        let triplet = Quantize::new(Line::EighthTriplet, 50).ok();
+        let own = TempoChange::original(174.0).unwrap().quantized(sixteenth);
+        assert_eq!(
+            file_name(Path::new("Break.wav"), &own),
+            "Break quantized 1-16 [174 BPM]"
+        );
+        assert_eq!(
+            file_name(Path::new("Break.wav"), &stretched.quantized(triplet)),
+            "Break quantized 1-8T 50% stretched [128 BPM]"
         );
         // Never hidden.
         assert_eq!(name(".x.wav", 90.0), "_x [90 BPM]");

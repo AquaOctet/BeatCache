@@ -80,14 +80,25 @@ export interface DragStarted {
   unfinished?: boolean;
 }
 
+/** Lines that Quantize moves hits to; T is for triplets. */
+export type QuantizeTo = "1/4" | "1/8" | "1/16" | "1/32" | "1/8T" | "1/16T";
+
+export interface Quantize {
+  to: QuantizeTo;
+  /** Percent of the way to the line. */
+  strength: number;
+}
+
 /** A loop's tempo as the player shows it, and the project's. */
 export interface LoopTempo {
   bpm: number;
   projectBpm: number;
-  /** Whether the pitch goes along with the speed, or stays. */
-  mode: "repitch" | "stretch";
+  /** Whether the pitch goes along with the speed, or stays; "original" keeps
+   * the loop's own tempo, for one that is only quantized. */
+  mode: "original" | "repitch" | "stretch";
   /** Neither taken for a loop nor whole bars long by its name. */
   oneShot: boolean;
+  quantize?: Quantize;
 }
 
 /** How a sample is played. */
@@ -108,10 +119,11 @@ export interface Started {
   speed: number;
 }
 
-/** The tempo that loops are dragged at. */
+/** How loops are dragged. */
 export interface DragProject {
   bpm: number;
   mode: LoopTempo["mode"];
+  quantize?: Quantize;
   /** The tempos chosen in this session, by sample; null is the automatic one. */
   choices: Record<number, number | null>;
 }
@@ -342,6 +354,8 @@ export const api = {
   cancelPrepare: () => invoke<void>("cancel_prepare"),
   stop: () => invoke<void>("stop"),
   playerState: () => invoke<{ playing: string | null }>("player_state"),
+  /** Where the hits start that Quantize moves, as fractions of the length. */
+  hits: (sample: number) => invoke<number[]>("hits", { sample }),
   peaks: (sample: number, width: number) => invoke<[number, number][]>("peaks", { sample, width }),
 
   categories: () => invoke<Category[]>("categories"),

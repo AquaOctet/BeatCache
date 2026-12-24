@@ -132,6 +132,7 @@ pub fn run() {
             commands::stop,
             commands::player_state,
             commands::peaks,
+            commands::hits,
             commands::categories,
             commands::correct_category,
             commands::correct_bpm,

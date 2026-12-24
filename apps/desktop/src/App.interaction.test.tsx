@@ -65,6 +65,7 @@ beforeEach(() => {
     sample_detail: () => ({ hasVector: true, state: "analyzed" }),
     similar: () => ({ neighbors: neighbors.map((row, i) => ({ row, distance: i / 10 })), excludedWithoutVector: 0 }),
     peaks: () => [],
+    hits: () => [0, 0.26, 0.5],
     player_state: () => ({ playing: "x" }),
     start_drag: ({ paths }) => ({ count: paths.length, skipped: [] }),
     subscribe_progress: ({ channel }) => {
@@ -1459,6 +1460,30 @@ describe("loops at the project's tempo", () => {
     await waitFor(() => expect(drags()).toHaveLength(1));
     expect(callsOf("start_drag")[0]).toMatchObject({ project: { bpm: 100, mode: "stretch" } });
     expect(kept.get("project.mode")).toBe("stretch");
+  });
+
+  it("quantizes what is playing and dragged, without a project BPM", async () => {
+    const { container } = render(<App />);
+    click(await row("a.wav"));
+    await settle();
+    expect(callsOf("hits")).toEqual([]);
+    check("Quantize");
+    await settle();
+    fireEvent.change(screen.getByRole("combobox", { name: "Quantize strength" }), { target: { value: "50" } });
+    await settle();
+    const quantize = { to: "1/16", strength: 50 };
+    const tempo = { ...heard(120).tempo, mode: "original", quantize };
+    expect(callsOf("change_heard").at(-1)).toEqual({ sample: 1, heard: { tempo, repeat: false } });
+    await waitFor(() => expect(callsOf("prepare_loop").at(-1)).toEqual({ sample: 1, tempo }));
+    await waitFor(() => expect(container.querySelector(".hit-marks")).not.toBeNull());
+    dragOut(await row("a.wav"));
+    await waitFor(() => expect(drags()).toHaveLength(1));
+    expect(callsOf("start_drag")[0]).toMatchObject({ project: { mode: "original", quantize } });
+    expect(kept.get("quantize.strength")).toBe("50");
+    check("Quantize");
+    await settle();
+    expect(callsOf("change_heard").at(-1)).toEqual({ sample: 1, heard: { tempo: null, repeat: false } });
+    expect(container.querySelector(".hit-marks")).toBeNull();
   });
 
   it("applies every change to what is playing, from where it is", async () => {

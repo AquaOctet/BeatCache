@@ -1,9 +1,10 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "../lib/project";
-import ProjectControls from "./ProjectControls";
+import type { SampleRow } from "../lib/api";
+import ProjectControls, { SampleChange } from "./ProjectControls";
 
-const project: Project = { bpm: 120, on: true, mode: "repitch", repeat: false };
+const project: Project = { bpm: 120, on: true, mode: "repitch", repeat: false, quantize: { on: false, to: "1/16", strength: 100 } };
 const onChange = vi.fn();
 const field = () => screen.getByRole("spinbutton", { name: "Project BPM" }) as HTMLInputElement;
 const type = (value: string) => fireEvent.change(field(), { target: { value } });
@@ -68,5 +69,40 @@ describe("the other project controls", () => {
     show({ ...project, on: false });
     expect(screen.getByRole("button", { name: "Re-pitch" })).toHaveProperty("disabled", true);
     expect(screen.getByRole("checkbox", { name: "Loop" })).toHaveProperty("disabled", false);
+  });
+});
+
+describe("the Quantize controls", () => {
+  const quantize = { on: true, to: "1/16", strength: 100 } as const;
+
+  it("report each change with the rest as it was", () => {
+    show({ ...project, on: false, quantize });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Quantize" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Quantize to" }), { target: { value: "1/8T" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "Quantize strength" }), { target: { value: "50" } });
+    expect(onChange.mock.calls).toEqual([
+      [{ quantize: { ...quantize, on: false } }],
+      [{ quantize: { ...quantize, to: "1/8T" } }],
+      [{ quantize: { ...quantize, strength: 50 } }],
+    ]);
+  });
+
+  it("cannot be set while it is off", () => {
+    show();
+    expect(screen.getByRole("combobox", { name: "Quantize to" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("combobox", { name: "Quantize strength" })).toHaveProperty("disabled", true);
+  });
+
+  const loop = { isLoop: true, duration: 2, tempo: { bpm: 130, source: "name", auto: 130, autoSource: "name" } } as SampleRow;
+  it.each([
+    ["it is on", { quantize, on: false }, loop, "Hits to 1/16"],
+    ["it is weaker", { quantize: { ...quantize, strength: 50 }, on: false }, loop, "Hits to 1/16, 50%"],
+    ["the project has a BPM too", { quantize }, loop, "130 → 120 BPMHits to 1/16"],
+    ["the sample is long", { quantize, on: false }, { ...loop, duration: 30 }, "Too long to quantize"],
+    ["there is no BPM", { quantize, on: false }, { ...loop, tempo: null }, "No BPM, so it plays as it is"],
+    ["everything is off", { on: false }, loop, ""],
+  ])("say what happens when %s", (_, change, sample, text) => {
+    const { container } = render(<SampleChange project={{ ...project, ...change } as Project} sample={sample} />);
+    expect(container.textContent).toBe(text);
   });
 });

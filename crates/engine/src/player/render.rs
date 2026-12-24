@@ -1,5 +1,6 @@
 //! Loops at the project's tempo: re-pitched like a record at another speed, or
-//! stretched, which keeps their pitch.
+//! stretched, which keeps their pitch. Short ones can be [quantized](quantize)
+//! before that, also at their own tempo.
 //!
 //! What is rendered here is both what the player plays and what a dragged
 //! file holds. Loops shorter than [`STREAM_THRESHOLD_SECS`] are rendered in
@@ -17,6 +18,7 @@ use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 
+use super::quantize::{self, Quantize};
 use super::stretch::Stretching;
 use super::{PlayerError, Result, STREAM_THRESHOLD_SECS};
 use crate::analyze::{AnalyzeError, PlaybackDecoder};
@@ -68,6 +70,8 @@ const QUIET: f32 = 0.003;
 /// How a loop gets to another tempo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    /// Pitch and length stay, for a loop that is only quantized.
+    Original,
     /// Pitch and length change together.
     Repitch,
     /// Only the length changes.
@@ -81,6 +85,7 @@ pub struct TempoChange {
     project_bpm: f64,
     mode: Mode,
     one_shot: bool,
+    quantize: Option<Quantize>,
 }
 
 impl TempoChange {
@@ -97,7 +102,28 @@ impl TempoChange {
             project_bpm,
             mode,
             one_shot: false,
+            quantize: None,
         })
+    }
+
+    /// For a loop that keeps its own tempo.
+    pub fn original(loop_bpm: f64) -> Result<Self> {
+        // Any project will do; its tempo does not count.
+        let change = Self::new(Mode::Original, loop_bpm, *PROJECT_RANGE.start())?;
+        Ok(Self {
+            project_bpm: loop_bpm,
+            ..change
+        })
+    }
+
+    /// Also moves the hits onto a grid. A sample that is too long for that
+    /// keeps them where they are, see [`Quantize::fits`].
+    pub fn quantized(self, quantize: Option<Quantize>) -> Self {
+        Self { quantize, ..self }
+    }
+
+    pub fn quantize(&self) -> Option<Quantize> {
+        self.quantize
     }
 
     /// For a sample that is not known to be a loop. Stretching spreads a hit
@@ -119,6 +145,7 @@ impl TempoChange {
         self.mode
     }
 
+    /// The project's tempo, or the loop's own when it keeps that.
     pub fn project_bpm(&self) -> f64 {
         self.project_bpm
     }
@@ -126,6 +153,9 @@ impl TempoChange {
     /// The tempo the loop gets: the project's, half of it or twice it,
     /// whichever changes the speed least.
     pub fn target_bpm(&self) -> f64 {
+        if self.mode == Mode::Original {
+            return self.loop_bpm;
+        }
         let change = |bpm: &f64| (bpm / self.loop_bpm).ln().abs();
         [1.0, 0.5, 2.0]
             .map(|factor| self.project_bpm * factor)
@@ -137,6 +167,9 @@ impl TempoChange {
     /// `end` is at least the last [`END_SECS`] of the sample, if it has that
     /// much, as interleaved samples of `width` channels.
     fn plan(&self, frames: u64, rate: u32, end: &[f32], width: usize) -> Plan {
+        if self.mode == Mode::Original {
+            return Plan::new(frames as f64, 1.0, false, true);
+        }
         let last = (f64::from(rate) * END_SECS) as usize * width;
         let end = &end[end.len().saturating_sub(last)..];
         // One that is still heard at its end may be a loop that was not
@@ -559,11 +592,15 @@ fn render_whole(
 ) -> Result<Rendered> {
     let width = usize::from(channels);
     let frames = (samples.len() / width) as u64;
+    let samples = match &change.quantize {
+        Some(q) => quantize::apply(samples, width, rate, change.loop_bpm, q, is_cancelled)?,
+        None => samples,
+    };
     let plan = change.plan(frames, rate, &samples, width);
     let render = |samples: &[f32], width| {
         render_frames(samples, width, change.mode, &plan, rate, is_cancelled)
     };
-    let samples = if change.mode == Mode::Stretch || width == 1 {
+    let samples = if change.mode != Mode::Repitch || width == 1 {
         // The channels belong together, or what is in the middle would move.
         render(&samples, width)?
     } else {
@@ -603,6 +640,22 @@ enum Read {
         rate: u32,
     },
     Long(Long),
+}
+
+/// The interleaved samples of a file with their channels and rate; `None` for
+/// a long one.
+pub(super) fn read_short(
+    path: &Path,
+    is_cancelled: Cancel<'_>,
+) -> Result<Option<(Vec<f32>, u16, u32)>> {
+    Ok(match read(path, is_cancelled)? {
+        Read::Short {
+            samples,
+            channels,
+            rate,
+        } => Some((samples, channels, rate)),
+        Read::Long(_) => None,
+    })
 }
 
 /// Decodes a file. Of a long one only both ends are kept.

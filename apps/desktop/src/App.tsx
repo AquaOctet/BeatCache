@@ -21,9 +21,10 @@ import {
   type Scope,
   type ScopeSummary,
   type Sort,
+  type LoopTempo,
   type Started,
 } from "./lib/api";
-import { heardAs, loopTempo, tempoMode, useProject } from "./lib/project";
+import { dragAs, heardAs, loopTempo, quantizeOf, useProject } from "./lib/project";
 import { EXTRA_COLUMNS, parseColumns, type ExtraColumn } from "./lib/columns";
 import { useAppVersion } from "./lib/useAppVersion";
 import { useStored } from "./lib/useStored";
@@ -35,7 +36,7 @@ import { ActiveFilters, CategoryChips } from "./components/FilterBar";
 import Icon from "./components/Icon";
 import SampleList from "./components/SampleList";
 import Waveform, { type Playback } from "./components/Waveform";
-import ProjectControls, { TempoChange } from "./components/ProjectControls";
+import ProjectControls, { SampleChange } from "./components/ProjectControls";
 import SimilarPanel from "./components/SimilarPanel";
 import ProgressBar from "./components/ProgressBar";
 import ThemeMenu from "./components/ThemeMenu";
@@ -536,14 +537,15 @@ export default function App() {
   // The shown loop is the next one to be dragged, most of the time.
   const shownTempo = loopTempo(current, project);
   const shownId = current?.sampleId ?? null;
-  const { bpm: shownBpm = null, projectBpm = null, mode: shownMode = null, oneShot = false } = shownTempo ?? {};
+  // As text, which stays the same while nothing changes.
+  const shownChange = shownTempo && JSON.stringify(shownTempo);
   useEffect(() => {
-    if (shownId === null || shownBpm === null || projectBpm === null || shownMode === null) return;
+    if (shownId === null || shownChange === null) return;
     let running = false;
     const timer = setTimeout(() => {
       running = true;
       api
-        .prepareLoop(shownId, { bpm: shownBpm, projectBpm, mode: shownMode, oneShot })
+        .prepareLoop(shownId, JSON.parse(shownChange) as LoopTempo)
         // Playing or dragging it says what is wrong.
         .catch(() => {})
         .finally(() => (running = false));
@@ -552,7 +554,7 @@ export default function App() {
       clearTimeout(timer);
       if (running) api.cancelPrepare().catch(() => {});
     };
-  }, [shownId, shownBpm, projectBpm, shownMode, oneShot]);
+  }, [shownId, shownChange]);
 
   const pick = useCallback(
     (row: SampleRow, autoPlay: boolean) => {
@@ -666,8 +668,7 @@ export default function App() {
 
   /** Loops go as new files at this tempo; undefined when all go as they are. */
   const dragProject = useRef<DragProject>(undefined);
-  const mode = tempoMode(project);
-  dragProject.current = mode ? { bpm: project.bpm, mode, choices: Object.fromEntries(choices) } : undefined;
+  dragProject.current = dragAs(project, Object.fromEntries(choices));
 
   const onDrag = useCallback<OnDrag>(async (paths, press) => {
     try {
@@ -936,7 +937,8 @@ export default function App() {
           onPlay={(_, start) => current && play(current, start)}
           onStop={stop}
           onCorrectBpm={onCorrectBpm}
-          note={<TempoChange project={project} sample={current} />}
+          showHits={quantizeOf(current, project) !== null && quantizeOf(current, project) !== "long"}
+          note={<SampleChange project={project} sample={current} />}
         >
           <ProjectControls project={project} onChange={setProject} />
         </Waveform>

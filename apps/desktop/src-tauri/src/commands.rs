@@ -11,7 +11,7 @@ use std::sync::Arc;
 use engine::analyze::category::{self, CONFIDENCE_FLOOR};
 use engine::analyze::taxonomy::Category;
 use engine::db::{AnalysisState, Library, PathEntry, RootId, RootState, Sample, SampleId};
-use engine::player::{Heard, Mode, Started, TempoChange};
+use engine::player::{Heard, Line, Mode, Quantize, Started, TempoChange};
 use engine::search::{self, Filter, Scope, Sort, SortKey};
 use engine::tempo::{self, Tempo, TempoSource};
 use serde::{Deserialize, Serialize};
@@ -814,30 +814,74 @@ pub struct LoopTempoDto {
     pub mode: ModeDto,
     /// Neither taken for a loop nor whole bars long by its name.
     pub one_shot: bool,
+    pub quantize: Option<QuantizeDto>,
+}
+
+/// Mirrors [`engine::player::Quantize`].
+#[derive(Deserialize, Clone, Copy, Debug)]
+pub struct QuantizeDto {
+    to: LineDto,
+    /// Percent.
+    strength: u8,
+}
+
+/// Mirrors [`engine::player::Line`].
+#[derive(Deserialize, Clone, Copy, Debug)]
+enum LineDto {
+    #[serde(rename = "1/4")]
+    Quarter,
+    #[serde(rename = "1/8")]
+    Eighth,
+    #[serde(rename = "1/16")]
+    Sixteenth,
+    #[serde(rename = "1/32")]
+    ThirtySecond,
+    #[serde(rename = "1/8T")]
+    EighthTriplet,
+    #[serde(rename = "1/16T")]
+    SixteenthTriplet,
+}
+
+impl QuantizeDto {
+    pub fn to_quantize(self) -> Result<Quantize, String> {
+        let line = match self.to {
+            LineDto::Quarter => Line::Quarter,
+            LineDto::Eighth => Line::Eighth,
+            LineDto::Sixteenth => Line::Sixteenth,
+            LineDto::ThirtySecond => Line::ThirtySecond,
+            LineDto::EighthTriplet => Line::EighthTriplet,
+            LineDto::SixteenthTriplet => Line::SixteenthTriplet,
+        };
+        Quantize::new(line, self.strength).map_err(err)
+    }
 }
 
 /// Mirrors [`engine::player::Mode`].
 #[derive(Deserialize, Clone, Copy, Debug)]
 #[serde(rename_all = "camelCase")]
 pub enum ModeDto {
+    /// At its own tempo, whatever the project's is.
+    Original,
     Repitch,
     Stretch,
 }
 
 impl ModeDto {
-    pub fn to_mode(self) -> Mode {
+    pub fn to_change(self, bpm: f64, project_bpm: f64) -> Result<TempoChange, String> {
         match self {
-            Self::Repitch => Mode::Repitch,
-            Self::Stretch => Mode::Stretch,
+            Self::Original => TempoChange::original(bpm),
+            Self::Repitch => TempoChange::new(Mode::Repitch, bpm, project_bpm),
+            Self::Stretch => TempoChange::new(Mode::Stretch, bpm, project_bpm),
         }
+        .map_err(err)
     }
 }
 
 impl LoopTempoDto {
     fn to_change(self) -> Result<TempoChange, String> {
-        TempoChange::new(self.mode.to_mode(), self.bpm, self.project_bpm)
-            .map(|c| c.of_one_shot(self.one_shot))
-            .map_err(err)
+        let quantize = self.quantize.map(QuantizeDto::to_quantize).transpose()?;
+        let change = self.mode.to_change(self.bpm, self.project_bpm)?;
+        Ok(change.of_one_shot(self.one_shot).quantized(quantize))
     }
 }
 
@@ -950,6 +994,16 @@ pub async fn peaks(
     blocking(&state, move |s| {
         let path = sample_path(&s.library, SampleId(sample))?;
         s.player.peaks(&path, width.clamp(1, 8192)).map_err(err)
+    })
+    .await
+}
+
+/// Where the hits start that Quantize moves, as fractions of the length.
+#[tauri::command]
+pub async fn hits(state: AppStateRef<'_>, sample: i64) -> Result<Vec<f64>, String> {
+    blocking(&state, move |s| {
+        let path = sample_path(&s.library, SampleId(sample))?;
+        engine::player::hits_of(&path).map_err(err)
     })
     .await
 }

@@ -764,6 +764,17 @@ h3 {
 .tempo-source {
   white-space: pre;
 }
+.tempo-reset {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+}
+.tempo-reset:hover {
+  color: var(--accent);
+}
 .player-controls {
   display: flex;
   align-items: center;
@@ -792,6 +803,7 @@ h3 {
   gap: 4px;
 }
 .grid-label,
+.quantize-toggle,
 .project-bpm {
   display: inline-flex;
   align-items: center;
@@ -864,7 +876,7 @@ h3 {
   background: var(--on-accent);
 }
 /* The controls get a line of their own. */
-@container (max-width: 1120px) {
+@container (max-width: 1500px) {
   .player-row {
     flex-wrap: wrap;
   }
@@ -873,9 +885,13 @@ h3 {
   }
   .player-controls {
     flex-basis: 100%;
+    flex-wrap: wrap;
   }
 }
-@container (max-width: 800px) {
+@container (max-width: 1080px) {
+  .quantize-controls .grid-select {
+    max-width: 66px;
+  }
   .player-controls {
     gap: 6px;
     font-size: 12px;
@@ -916,6 +932,10 @@ h3 {
 }
 .waveform-grid .grid-sub {
   stroke: var(--grid-sub);
+}
+.waveform-grid .hit-marks {
+  fill: var(--accent);
+  stroke: var(--panel);
 }
 .waveform-grid text {
   fill: var(--grid-label);
