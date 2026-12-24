@@ -1464,11 +1464,14 @@ describe("loops at the project's tempo", () => {
     answers.start_drag = () => new Promise(() => {});
     render(<App />);
     const pressed = await row("a.wav");
-    expect(fireEvent(document.body, new Event("selectstart", { bubbles: true, cancelable: true }))).toBe(true);
+    const root = document.documentElement;
+    expect(root).not.toHaveClass("dragging-out");
+    window.getSelection()?.selectAllChildren(document.body);
     dragOut(pressed);
-    expect(fireEvent(document.body, new Event("selectstart", { bubbles: true, cancelable: true }))).toBe(false);
+    expect(root).toHaveClass("dragging-out");
+    expect(window.getSelection()?.rangeCount).toBe(0);
     release();
-    expect(fireEvent(document.body, new Event("selectstart", { bubbles: true, cancelable: true }))).toBe(true);
+    expect(root).not.toHaveClass("dragging-out");
   });
 
   it("says when loops were left out or not ready", async () => {

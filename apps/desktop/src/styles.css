@@ -422,6 +422,9 @@ select {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
+.dragging-out * {
+  user-select: none;
+}
 .sample-row {
   user-select: none;
   cursor: grab;

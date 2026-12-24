@@ -91,18 +91,26 @@ pub fn render_files(
     Ok(done.into_iter().map(|(_, result)| result).collect())
 }
 
-/// Creates the folder, but not the music folder it belongs in.
+/// Creates the folder, and the music folder it belongs in, which a small Linux
+/// setup may not have. Nothing above that: it may be on an unplugged drive.
 fn create_folder(folder: &Path) -> Result<()> {
-    match fs::create_dir(folder) {
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            let music = folder.parent().unwrap_or(folder).display();
-            Err(PlayerError::Files(format!(
-                "the music folder {music} does not exist"
-            )))
+    let create = |dir: &Path| match fs::create_dir(dir) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    };
+    let created = create(folder).or_else(|e| match folder.parent() {
+        Some(music) if e.kind() == ErrorKind::NotFound => {
+            create(music).and_then(|()| create(folder))
         }
-        Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(cannot_write(folder, &e)),
-        _ => Ok(()),
-    }
+        _ => Err(e),
+    });
+    created.map_err(|e| match folder.parent() {
+        Some(music) if e.kind() == ErrorKind::NotFound => PlayerError::Files(format!(
+            "the music folder {} does not exist",
+            music.display()
+        )),
+        _ => cannot_write(folder, &e),
+    })
 }
 
 fn cannot_write(folder: &Path, e: &io::Error) -> PlayerError {

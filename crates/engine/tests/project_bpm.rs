@@ -584,11 +584,17 @@ fn a_cancelled_or_failed_drag_leaves_no_partial_file() {
     let files = render_files(player.renders(), &folder, &loops, &|| false).unwrap();
     assert!(files[0].is_ok() && matches!(files[1], Err(PlayerError::Analyze(_))));
 
-    let nowhere = dir.path().join("No Music").join("Out");
+    // A missing music folder is created, but not the drive it is on.
+    let new = dir.path().join("Music").join("Out");
+    let files = render_files(player.renders(), &new, &loops[..1], &|| false).unwrap();
+    assert!(files[0]
+        .as_ref()
+        .is_ok_and(|f| f.starts_with(&new) && f.is_file()));
+    let nowhere = dir.path().join("No Drive").join("Music").join("Out");
     let error = render_files(player.renders(), &nowhere, &loops, &|| false).unwrap_err();
     let error = error.to_string();
-    assert!(error.contains("No Music does not exist"), "{error}");
-    assert!(!nowhere.parent().unwrap().exists());
+    assert!(error.contains("No Drive/Music does not exist"), "{error}");
+    assert!(!dir.path().join("No Drive").exists());
 }
 
 #[test]
