@@ -1,2 +1,2 @@
-# Embedding models are stored in git LFS (see README).
+# Embedding models are stored in git LFS (see docs/DEVELOPMENT.md).
 crates/engine/models/*.onnx filter=lfs diff=lfs merge=lfs -text

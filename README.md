@@ -1,142 +1,84 @@
+<img src="apps/desktop/src-tauri/icons/128x128@2x.png" width="96" alt="">
+
 # BeatCache
 
-A fast desktop tool for browsing, auto-categorizing, searching, previewing, and
-dragging audio samples into a DAW. Built as a reusable Rust engine
-(`crates/engine`) with a Tauri 2 desktop app (`apps/desktop`) as its first
-client. Targets macOS and Linux. Windows is parked: the code still builds there,
-but nobody is testing it.
+**Find the right sample without digging through folders.**
 
-Loops can play and be dragged at the tempo of your song. Type it into
-**Project BPM** in the player and switch it on: with **Re-pitch**, a loop whose
-BPM is known plays faster or slower, and its pitch moves along, like a record.
-**Original** leaves everything as it is, and **Loop** repeats loops until you
-stop them. A loop dragged this way arrives in the DAW as a new WAV file with
-the tempo in its name. These files are kept in a folder called
-`BeatCache Loops` in your music folder, which the app neither lists nor
-cleans up; your own samples are only ever read.
+Sample collections grow faster than anyone can sort them, and the sound you need
+is in a pack you forgot about. BeatCache listens to your sample folders, works
+out what is in them, and lets you search, preview and drag sounds into your DAW.
+It is a desktop app for Mac and Linux.
 
-Installers and release notes are in the public project
-[beatcache-downloads](https://gitlab.com/void-realm-solutions/beatcache-downloads/-/releases).
-The app asks GitLab for a newer version when it starts, at most once a day, and
-shows a note with a link when there is one. It sends nothing about you or your
-samples and installs nothing by itself. To turn this off, click the version
-number in the bottom bar.
+Your samples are only ever read: BeatCache does not move, rename or change them.
+The listening happens on your own computer, and nothing is uploaded.
 
-## Layout
+## What it does
 
-```
-Cargo.toml                 Cargo workspace
-deny.toml                  licence allowlist enforced by cargo-deny
-crates/engine/             pure Rust library: scanning, analysis, search, playback
-apps/desktop/              React 19 + TypeScript + Vite frontend
-apps/desktop/src-tauri/    Tauri 2 shell (depends on `engine`)
-docs/plans/                implementation plan
-.gitlab-ci.yml             test, clippy, licence check, frontend build; started by hand only
-scripts/linux.sh           Linux checks and bundles in local Docker
-scripts/release.sh         builds and publishes a release
-```
+- **Sorts by sound.** Kicks, snares, hi-hats, bass, pads, vocals and so on, plus
+  BPM, key, length and loudness, and whether something is a loop or a one-shot.
+- **Finds similar sounds.** Pick a sample and see what else sounds like it, in
+  the same folder or your whole library.
+- **Plays as you browse.** Click a sample or use the arrow keys to hear it. The
+  waveform shows the bars and beats of a loop.
+- **Follows your song's tempo.** Type in your project's BPM and loops play at
+  that speed. *Re-pitch* works like a record, *Stretch* keeps the pitch.
+- **Drags what you hear.** Drop one sample or a whole selection into your DAW.
+  At your project's BPM, you get a new WAV with the tempo in its name.
+- **Learns from you.** Wrong category? Change it in the list. After some
+  corrections, press **Retrain now** and BeatCache sorts the rest again with
+  what you taught it.
 
-Embedding models under `crates/engine/models/*.onnx` are stored in git LFS.
+It reads WAV, AIFF, FLAC, MP3, OGG, M4A and CAF files.
 
-## Development setup
+## Get it
 
-Prerequisites on both platforms:
+**[Download the newest version](https://github.com/AquaOctet/BeatCache/releases/latest)**
+(also on [GitLab](https://gitlab.com/void-realm-solutions/beatcache-downloads/-/releases))
 
-- Rust via [rustup](https://rustup.rs), which picks the version in `rust-toolchain.toml`
-- Node 22 (for example via [nvm](https://github.com/nvm-sh/nvm))
-- [pnpm](https://pnpm.io) (`corepack enable` or `npm i -g pnpm`)
-- git LFS (`git lfs install`)
-- Tauri CLI and cargo-deny:
+| Your system | File |
+| --- | --- |
+| Mac with Apple silicon (M1 or newer) | `macos_arm64.dmg` |
+| Ubuntu 24.04, Debian 13 or newer | `linux_amd64.deb` |
+| Fedora 43 or newer, openSUSE, Red Hat 10 | `linux_amd64.rpm` |
+| Other recent Linux | `linux_amd64.AppImage`, runs without installing |
 
-  ```sh
-  cargo install tauri-cli --version "^2" --locked
-  cargo install cargo-deny --locked
-  ```
+For Linux on ARM, take the same file with `linux_arm64`. The
+[release notes](https://github.com/AquaOctet/BeatCache/releases/latest) have the
+install commands.
 
-macOS additionally needs Xcode command line tools (`xcode-select --install`).
-Linux additionally needs WebKitGTK, ALSA and a few build packages. On Debian or
-Ubuntu (other distributions: see the
-[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)):
+**First start on a Mac:** macOS blocks the app, because it is not notarized by
+Apple. Open it once, then go to System Settings, Privacy & Security, and choose
+**Open Anyway**.
 
-```sh
-sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file \
-  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
-  libasound2-dev xdg-utils
-```
+## First steps
 
-Then:
+1. Click **+** next to **Folders** and choose a folder with samples.
+2. Start browsing right away. Categories and similar sounds fill in while
+   BeatCache works through the folder, which can take a while for a big library.
+3. Click a sound to hear it, and drag it into your DAW when you like it.
 
-```sh
-git lfs pull
-pnpm --dir apps/desktop install
-pnpm --dir apps/desktop tauri dev
-```
+To work at your song's tempo, set **Project BPM** in the player and switch it
+on. The WAV files made this way are kept in a folder called `BeatCache Loops` in
+your music folder. BeatCache never deletes them, because your songs may be using
+them.
 
-## Linux from a Mac
+## Good to know
 
-GitLab pipelines do not start by themselves, to save runner minutes. Linux is
-checked and built in local Docker (Docker Desktop or OrbStack):
+- **It guesses, and it can be wrong.** How often the categories are right has
+  not been measured yet. Sounds it is unsure about are marked "uncertain", and a
+  BPM can come out at half or double the real one. You can correct both.
+- **Linux is less tested than the Mac.** It has been tried in containers, not
+  yet on a real desktop with a DAW.
+- **No Windows and no Intel Macs** for now.
+- **Some files cannot be read**, for example damaged ones. They are marked as
+  failed, and the rest carries on.
+- **It checks for updates** by asking GitLab for the newest version, at most
+  once a day. It sends nothing about you or your samples and installs nothing by
+  itself. You can turn this off under the gear at the top right.
 
-```sh
-scripts/linux.sh check             # format, clippy, licences, all tests
-scripts/linux.sh build             # .deb, .rpm and .AppImage into dist-linux/
-scripts/linux.sh smoke             # run the .deb and drag samples out of it
-scripts/linux.sh smoke-rpm         # the same with the .rpm on Fedora
-scripts/linux.sh load ~/Samples    # index a real folder, then play, seek, drag
-ARCH=amd64 scripts/linux.sh build  # for x86-64 PCs; slower, it is emulated
-```
+## For developers
 
-The bundles need Ubuntu 24.04, Debian 13, or something as recent: glibc 2.39
-and the libstdc++ of GCC 14. For the `.rpm` that means:
-
-| System | |
-|---|---|
-| Fedora 43, 44, 45 | `sudo dnf install ./<file>.rpm` |
-| openSUSE Tumbleweed, Leap 16.0 | `sudo zypper install --allow-unsigned-rpm ./<file>.rpm` |
-| RHEL 10, AlmaLinux 10 and the like | as on Fedora, with the EPEL repository enabled (`sudo dnf install epel-release` on AlmaLinux): WebKitGTK is only there |
-| RHEL 9, openSUSE Leap 15 and older | too old; the package refuses to install |
-
-`scripts/linux.sh smoke-rpm IMAGE` tests another one, for example
-`opensuse/tumbleweed`. The package is not signed, and is called `beat-cache`
-when it is removed, like the `.deb`. On Leap 16.0 for ARM, tried in Docker on a Mac, the window
-stays empty: its WebKitGTK crashes there on every page with a script, not only
-on ours. On x86-64 it works.
-
-### Releases
-
-A release is checked and built on this Mac, and published by a small GitLab
-pipeline that starts when its version tag is pushed. Raise the version in
-`Cargo.toml` and `tauri.conf.json`, write `docs/releases/v<version>.md`, merge
-to `main`, and then:
-
-```sh
-scripts/release.sh build           # run the checks, build every installer
-scripts/release.sh publish         # upload them and push the tag
-scripts/release.sh publish-downloads  # offer them to users
-```
-
-`publish-downloads` copies the installers, `SHA256SUMS` and the release notes of
-a published version into the public downloads project, which is where the app
-looks for updates. It refuses release notes that mention this private project,
-an issue number, a folder or an email address, and it stops if GitLab would show
-your real address: choose "Use a private email" as commit email in your profile. After a failure, run it again; the release appears only when
-every file is up and can be downloaded without signing in.
-
-`build` smoke-tests only the Linux `.deb` and `.rpm` files, by installing and
-starting them on Ubuntu and Fedora.
-The macOS app is checked for a valid signature but not started, and neither are
-the AppImages, so try those by hand. Leave the checkout alone while it runs: it
-refuses to finish if the commit or the files changed. `scripts/test-release.sh`
-tests the release script itself, with stand-ins for the build tools.
-
-## Verification
-
-```sh
-cargo test --workspace
-cargo clippy --workspace -- -D warnings
-cargo deny check licenses
-pnpm --dir apps/desktop build
-```
-
-Production bundles: `pnpm --dir apps/desktop tauri build` (`.app` and `.dmg` on
-macOS, `.deb`, `.rpm` and `.AppImage` on Linux).
+BeatCache is a Rust engine with a Tauri 2 and React app on top. How to build,
+check and release it is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Work by
+others that it includes is listed in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
