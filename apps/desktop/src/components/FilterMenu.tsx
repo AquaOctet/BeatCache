@@ -9,6 +9,9 @@ import { filterTags } from "../lib/filterTags";
 import { usePopover } from "../lib/usePopover";
 import Icon from "./Icon";
 
+/** The id of the button, for what gives it the focus. */
+export const FILTERS_BUTTON = "filters-button";
+
 const MODES = ["major", "minor"] as const;
 const TYPES = [
   { name: "Both", isLoop: null },
@@ -71,6 +74,7 @@ export default function FilterMenu({ filter, onChange, open, onOpenChange }: Fil
     <div className="menu" ref={menu}>
       <button
         type="button"
+        id={FILTERS_BUTTON}
         className="top-button"
         ref={button}
         aria-haspopup="dialog"

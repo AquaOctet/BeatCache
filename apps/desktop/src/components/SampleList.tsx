@@ -379,7 +379,7 @@ export default function SampleList(props: SampleListProps) {
                         onClick={() => onAnalyzeNow(row.sampleId)}
                         onPointerDown={(e) => e.stopPropagation()}
                       >
-                        analyze now
+                        {row.state === "failed" ? "retry" : "analyze now"}
                       </button>
                     )}
                   </>

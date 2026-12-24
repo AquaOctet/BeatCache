@@ -825,7 +825,7 @@ h3 {
   background: var(--accent);
   color: var(--on-accent);
 }
-.loop-toggle:focus-within {
+.loop-toggle:has(input:focus-visible) {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
@@ -859,7 +859,7 @@ h3 {
   background: var(--on-accent);
 }
 /* The controls get a line of their own. */
-@container (max-width: 1040px) {
+@container (max-width: 1120px) {
   .player-row {
     flex-wrap: wrap;
   }
@@ -926,15 +926,26 @@ h3 {
   pointer-events: none;
 }
 
+/* One line each, which scrolls sideways, rather than fewer rows in the list. */
+@media (max-width: 960px), (max-height: 640px) {
+  .chips,
+  .list-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .list-bar > * {
+    flex: none;
+  }
+}
+
 /* A low window: the list needs the room more. */
 @media (max-height: 640px) {
   .top-bar {
     padding-block: 7px;
   }
   .chips {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    padding: 8px 12px 2px;
+    padding-block: 8px 2px;
   }
   .list-bar {
     min-height: 30px;

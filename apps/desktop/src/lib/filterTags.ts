@@ -19,7 +19,10 @@ export function filterTags(f: FilterState): FilterTag[] {
   const tags: FilterTag[] = [];
   if (f.isLoop === false) tags.push({ label: "One-shots", clear: { isLoop: null } });
   if (bpm) tags.push({ label: `BPM ${bpm}`, clear: { bpm: emptyRange } });
-  if (f.keys.length > 0) tags.push({ label: `Key ${f.keys.join(", ")}`, clear: { keys: [] } });
+  const more = f.keys.length > 4 ? ` and ${f.keys.length - 3} more` : "";
+  if (f.keys.length > 0) {
+    tags.push({ label: `Key ${f.keys.slice(0, more ? 3 : 4).join(", ")}${more}`, clear: { keys: [] } });
+  }
   if (length) tags.push({ label: `Length ${length} s`, clear: { duration: emptyRange } });
   if (loudness) tags.push({ label: `Loudness ${loudness} LUFS`, clear: { loudness: emptyRange } });
   if (f.showMissing) tags.push({ label: "With missing files", clear: { showMissing: false } });

@@ -792,11 +792,19 @@ export default function App() {
 
   const currentId = current?.sampleId ?? null;
 
-  /** Samples per root, as far as the engine has told. */
-  const rootCounts = useMemo(
-    () => new Map(progress.map((r) => [r.root, r.waiting + r.done + r.failed])),
-    [progress],
-  );
+  /** Files per root, counted as in the list. The analysis progress counts
+   * identical files once. */
+  const [rootCounts, setRootCounts] = useState<Map<number, number>>(new Map());
+  useEffect(() => {
+    let live = true;
+    const online = roots.filter((r) => r.state !== "offline");
+    Promise.all(online.map(async ({ id }) => [id, (await api.scopeSummary({ root: id, folder: null })).total] as const))
+      .then((counts) => live && setRootCounts(new Map(counts)))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [roots, treeTick]);
   const known = [...rootCounts.values()].reduce((a, b) => a + b, 0);
 
   const showColumn = (id: ExtraColumn, on: boolean) => {

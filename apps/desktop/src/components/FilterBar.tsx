@@ -3,6 +3,7 @@
 
 import { emptyFilter, isFilterActive, type Category, type FilterState, type ScopeSummary } from "../lib/api";
 import { filterTags } from "../lib/filterTags";
+import { FILTERS_BUTTON } from "./FilterMenu";
 import Icon from "./Icon";
 
 export function CategoryChips({
@@ -37,6 +38,14 @@ export function CategoryChips({
   );
 }
 
+/** A button that is about to go hands the keyboard focus on. */
+function passFocus(gone: HTMLElement) {
+  if (document.activeElement !== gone) return;
+  const tag = gone.closest(".filter-tag");
+  const next = [tag?.nextElementSibling, tag?.previousElementSibling].find((e) => e?.matches(".filter-tag"));
+  (next?.querySelector<HTMLElement>("button:last-child") ?? document.getElementById(FILTERS_BUTTON))?.focus();
+}
+
 export function ActiveFilters({
   filter,
   summary,
@@ -56,13 +65,27 @@ export function ActiveFilters({
           <button type="button" title="Change in Filters" onClick={onEdit}>
             {label}
           </button>
-          <button type="button" aria-label={`Remove ${label}`} onClick={() => onChange({ ...filter, ...clear })}>
+          <button
+            type="button"
+            aria-label={`Remove ${label}`}
+            onClick={(e) => {
+              passFocus(e.currentTarget);
+              onChange({ ...filter, ...clear });
+            }}
+          >
             <Icon name="close" size={12} />
           </button>
         </span>
       ))}
       {(isFilterActive(filter) || filter.showMissing) && (
-        <button type="button" className="quiet" onClick={() => onChange(emptyFilter)}>
+        <button
+          type="button"
+          className="quiet"
+          onClick={(e) => {
+            passFocus(e.currentTarget);
+            onChange(emptyFilter);
+          }}
+        >
           Clear filters
         </button>
       )}

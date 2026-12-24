@@ -41,10 +41,14 @@ function over(colour: string, background: string): string {
 /** Where rows, and so most text and all badges, can stand. */
 const ROWS = ["--bg", "--panel", "--hover", "--selection"];
 /** Colours, the backgrounds they are used on, and the contrast they need. */
+/** Sizes in the list, set in styles.css or by SampleList. */
+const LAYOUT = ["category", "number", "state", "more", "width"].map((name) => `--list-${name}`);
+
 const PAIRS: [string[], string[], number][] = [
   [["--fg", "--muted"], [...ROWS, "--raised", "--field", "--notice"], 4.5],
   [["--danger"], [...ROWS, "--raised"], 4.5],
   [["--warning", "--ok", "--badge-uncertain", "--badge-missing", "--badge-loop"], ROWS, 4.5],
+  [["--badge-uncertain", "--accent"], ["--field"], 4.5],
   [["--accent"], ["--bg", "--panel", "--raised", "--selection"], 4.5],
   [["--on-accent"], ["--accent"], 4.5],
   [["--focus"], [...ROWS, "--raised", "--field", "--notice"], 3],
@@ -69,7 +73,7 @@ describe("themes.css", () => {
 
   it("defines every variable the styles use", () => {
     const used = new Set([...plain(styles).matchAll(/var\((--[\w-]+)/g)].map((m) => m[1]));
-    expect([...used].filter((name) => !names.includes(name) && !name.startsWith("--list-"))).toEqual([]);
+    expect([...used].filter((name) => !names.includes(name) && !LAYOUT.includes(name))).toEqual([]);
   });
 
   it.each(THEMES)("$name is readable", ({ id }) => {

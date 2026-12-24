@@ -1011,6 +1011,13 @@ describe("key filter (DESKTOP-24)", () => {
   });
 });
 
+it("counts files as the list does, not identical ones once", async () => {
+  answers.scope_summary = ({ scope }) => (scope.root === null ? { total: 9, analyzed: 9 } : { total: 7, analyzed: 7 });
+  render(<App />);
+  expect(await screen.findByPlaceholderText(/^Search (7|14) samples$/)).toBeInTheDocument();
+  expect(document.querySelector(".root-count")).toHaveTextContent(/^7$/);
+});
+
 describe("filters above the list", () => {
   const lastFilter = () => callsOf("search").at(-1)?.filter;
   const button = (name: string) => screen.getByRole("button", { name });
@@ -1027,11 +1034,15 @@ describe("filters above the list", () => {
 
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
+    button("Remove One-shots").focus();
     fireEvent.click(button("Remove One-shots"));
+    expect(button("Remove BPM 120 to 135")).toHaveFocus();
     await waitFor(() => expect(lastFilter()).toMatchObject({ bpm: [120, 135], isLoop: null }));
     fireEvent.click(button("BPM 120 to 135"));
     expect(screen.getByLabelText("BPM min")).toHaveValue(120);
+    button("Clear filters").focus();
     fireEvent.click(button("Clear filters"));
+    expect(button("Filters")).toHaveFocus();
     await waitFor(() => expect(lastFilter()).toMatchObject({ bpm: null }));
     expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
   });
