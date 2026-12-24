@@ -298,13 +298,15 @@ select {
   border-color: var(--accent);
   color: var(--on-accent);
 }
-.key-modes {
+.key-modes,
+.modes {
   display: inline-flex;
 }
 .key-modes .mini {
   line-height: 14px;
 }
-.key-modes .active {
+.key-modes .active,
+.modes .active {
   background: var(--selection);
   border-color: var(--accent);
   box-shadow: inset 0 -2px 0 var(--accent);
@@ -492,8 +494,49 @@ select {
 .waveform-controls .reset-text {
   display: none;
 }
+/* The tempo change gives way, and keeps its place when there is none. */
+.project-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.project-controls > * {
+  flex: none;
+}
+.project-bpm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.project-bpm input {
+  width: 52px;
+}
+.project-bpm input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.project-controls > .tempo-change {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
 /* Always two lines here, so that nothing jumps from one sample to the next. */
 @container (max-width: 470px) {
+  .project-controls {
+    gap: 5px;
+  }
+  .project-controls .mini {
+    padding: 0 4px;
+  }
+  .project-word,
+  .tempo-unit {
+    display: none;
+  }
   .timing-controls {
     flex-basis: 100%;
     justify-content: flex-end;
@@ -502,6 +545,9 @@ select {
 @container (min-width: 640px) {
   .waveform-controls {
     gap: 8px;
+  }
+  .project-controls {
+    gap: 12px;
   }
   .waveform-controls .tempo-source,
   .waveform-controls .reset-text {

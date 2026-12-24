@@ -81,5 +81,5 @@ export function useTempoChoices(onError: (message: string) => void, onSaved: () 
     setShown(new Map(wanted.current));
   }, [drop]);
 
-  return { choose, withChoice, forget };
+  return { choices: shown, choose, withChoice, forget };
 }

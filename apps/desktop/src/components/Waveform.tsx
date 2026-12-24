@@ -3,7 +3,17 @@
 // playhead follows the playback. Over it lies a beat grid, or a scale in
 // seconds when the sample has no tempo.
 
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type Ref } from "react";
+import {
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent,
+  type ReactNode,
+  type Ref,
+} from "react";
 import { api, type SampleRow, type Tempo } from "../lib/api";
 import {
   barsOf,
@@ -18,6 +28,19 @@ import {
   type GridLine,
 } from "../lib/grid";
 import { useActiveTheme } from "../lib/theme";
+import { useStored } from "../lib/useStored";
+
+/** What the playhead follows. */
+export interface Playback {
+  /** Start fraction (0..1) and `performance.now()` time. */
+  start: number;
+  at: number;
+  /** Fraction of the sample that passes in a second; without it the sample
+   * plays as it is. */
+  speed?: number;
+  /** The fraction at which it starts over; without it, it does not. */
+  repeatAt?: number;
+}
 
 export interface WaveformProps {
   sample: SampleRow | null;
@@ -25,13 +48,14 @@ export interface WaveformProps {
    * again. */
   reachable?: boolean;
   playing: boolean;
-  /** Start fraction (0..1) and `performance.now()` time of the current playback. */
-  playback?: { start: number; at: number } | null;
+  playback?: Playback | null;
   /** `start` is a fraction of the sample's length in 0..1. */
   onPlay: (sampleId: number, start?: number) => void;
   onStop: () => void;
   /** Null goes back to the automatic tempo. */
   onCorrectBpm?: (sampleId: number, bpm: number | null) => void;
+  /** A second row of controls. */
+  children?: ReactNode;
 }
 
 const HEIGHT = 96;
@@ -57,26 +81,6 @@ function lengthText(seconds: number): string {
 function barsText(bars: number): string | null {
   const text = short(wholeBars(bars), bars < 1 ? 2 : 1);
   return text === "0" ? null : `${text} ${text === "1" ? "bar" : "bars"}`;
-}
-
-/** A setting kept between starts, or only for this one without storage. */
-function useStored<T>(key: string, parse: (stored: string | null) => T) {
-  const [value, setValue] = useState(() => {
-    try {
-      return parse(localStorage.getItem(key));
-    } catch {
-      return parse(null);
-    }
-  });
-  const store = (next: T) => {
-    setValue(next);
-    try {
-      localStorage.setItem(key, String(next));
-    } catch {
-      // Not kept.
-    }
-  };
-  return [value, store] as const;
 }
 
 const parseGrid = (stored: string | null): GridChoice => DIVISIONS.find((d) => String(d) === stored) ?? "auto";
@@ -126,6 +130,7 @@ export default function Waveform({
   onPlay,
   onStop,
   onCorrectBpm,
+  children,
 }: WaveformProps) {
   const trackRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -204,6 +209,8 @@ export default function Waveform({
   // the start point and the elapsed time.
   const playStart = playback?.start ?? null;
   const playAt = playback?.at ?? null;
+  const speed = playback?.speed ?? (duration && duration > 0 ? 1 / duration : 0);
+  const repeatAt = playback?.repeatAt ?? null;
   useEffect(() => {
     const head = headRef.current;
     if (!head) return;
@@ -214,17 +221,18 @@ export default function Waveform({
     head.style.display = "block";
     const place = () => {
       const elapsed = (performance.now() - playAt) / 1000;
-      const at = duration && duration > 0 ? playStart + elapsed / duration : playStart;
+      let at = playStart + elapsed * speed;
+      if (repeatAt) at %= repeatAt;
       head.style.left = `${Math.min(1, Math.max(0, at)) * 100}%`;
-      return at < 1;
+      return at < 1 || repeatAt !== null;
     };
     place();
-    if (!playing || !duration) return;
+    if (!playing || !speed) return;
     let frame = requestAnimationFrame(function tick() {
       if (place()) frame = requestAnimationFrame(tick);
     });
     return () => cancelAnimationFrame(frame);
-  }, [playStart, playAt, playing, duration]);
+  }, [playStart, playAt, playing, speed, repeatAt]);
 
   const seek = (e: PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || !sample) return;
@@ -320,6 +328,7 @@ export default function Waveform({
           </label>
         </span>
       </div>
+      {children}
       <div
         ref={trackRef}
         className={`waveform-track${sample ? " seekable" : ""}`}

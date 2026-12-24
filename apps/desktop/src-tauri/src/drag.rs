@@ -14,16 +14,23 @@
 //! its own GTK drag, see [`crate::drag_linux`].
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc,
+        mpsc, Arc,
     },
     time::Instant,
 };
 
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, Runtime, Window};
+use engine::db::{Library, SampleId};
+use engine::path::RelPath;
+use engine::player::{files, PlayerError, Renders, Repitch};
+use engine::tempo;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Runtime, State, Window};
+
+use crate::state::AppState;
 
 /// Preview image shown under the cursor while dragging (the app icon).
 const DRAG_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
@@ -45,13 +52,29 @@ struct DragResult {
 /// MAX_DRAG_FILES in the frontend's api.ts.
 const MAX_FILES: usize = 2000;
 
+/// Most loops one drag may render: they stay on disk, and take a moment.
+const MAX_RENDERED: usize = 200;
+
 /// What [`start_drag`] tells the frontend.
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Default)]
 pub struct DragStarted {
     /// Files being dragged; 0 when the press ended before the start.
     count: usize,
     /// Requested files that are not on disk and were left out.
     skipped: Vec<String>,
+    /// Loops that could not be rendered and were left out, with the reasons.
+    unreadable: Vec<String>,
+    /// The press ended while loops were still being rendered.
+    unfinished: bool,
+}
+
+/// The tempo that loops are dragged at.
+#[derive(Deserialize, Clone, Debug)]
+pub struct ProjectDto {
+    bpm: f64,
+    /// Tempos chosen for samples in this session, saved or not; `None` is the
+    /// automatic one.
+    choices: HashMap<i64, Option<f64>>,
 }
 
 /// Splits `paths` into the files that can be dragged and the ones that are
@@ -76,6 +99,92 @@ fn split_existing(paths: Vec<String>) -> Result<(Vec<PathBuf>, Vec<String>), Str
         });
     }
     Ok((found.into_iter().map(PathBuf::from).collect(), skipped))
+}
+
+/// The tempo change for each file: `None` for those that are dragged as they
+/// are, which is all but loops with a BPM.
+fn tempo_changes(
+    lib: &Library,
+    paths: &[PathBuf],
+    project: &ProjectDto,
+) -> Result<Vec<Option<Repitch>>, String> {
+    let roots = lib.list_roots().map_err(|e| e.to_string())?;
+    let change = |path: &PathBuf| {
+        let found = roots
+            .iter()
+            .find_map(|r| Some((r.id, RelPath::relative_to(&r.path, path)?)));
+        let Some((root, rel)) = found else {
+            return Ok(None);
+        };
+        let Some(id) = lib
+            .sample_id_by_path(root, rel.as_str())
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let Some(sample) = lib.get_sample(id).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let SampleId(id) = id;
+        let chosen = project.choices.get(&id).copied();
+        tempo::resolve(
+            rel.as_str(),
+            sample.duration,
+            sample.descriptors.is_loop == Some(true),
+            chosen.unwrap_or(sample.corrected_bpm),
+        )
+        .map(|t| Repitch::new(t.bpm, project.bpm).map_err(|e| e.to_string()))
+        .transpose()
+    };
+    paths.iter().map(change).collect()
+}
+
+/// The files to drag, and the loops left out with the reasons.
+type ReadyFiles = (Vec<PathBuf>, Vec<String>);
+
+/// Puts rendered loops in place of the originals among `paths`; `None` when it
+/// was cancelled.
+fn render_loops(
+    lib: &Library,
+    renders: &Renders,
+    folder: Option<&Path>,
+    paths: Vec<PathBuf>,
+    project: &ProjectDto,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<ReadyFiles>, String> {
+    let changes = tempo_changes(lib, &paths, project)?;
+    let loops: Vec<(PathBuf, Repitch)> = paths
+        .iter()
+        .zip(&changes)
+        .filter_map(|(path, change)| Some((path.clone(), (*change)?)))
+        .collect();
+    if loops.len() > MAX_RENDERED {
+        return Err(format!(
+            "{} loops would have to be made into new files, and at most {MAX_RENDERED} can be in one drag",
+            loops.len()
+        ));
+    }
+    if loops.is_empty() {
+        return Ok(Some((paths, Vec::new())));
+    }
+    let folder = folder.ok_or("there is no music folder to save the loops in")?;
+    let rendered = match files::render_files(renders, folder, &loops, is_cancelled) {
+        Err(PlayerError::Cancelled) => return Ok(None),
+        result => result.map_err(|e| e.to_string())?,
+    };
+    let mut rendered = rendered.into_iter();
+    let (mut ready, mut unreadable) = (Vec::new(), Vec::new());
+    for (path, change) in paths.into_iter().zip(changes) {
+        match change.and_then(|_| rendered.next()) {
+            None => ready.push(path),
+            Some(Ok(file)) => ready.push(file),
+            Some(Err(e)) => unreadable.push(format!("{}: {e}", path.display())),
+        }
+    }
+    if ready.is_empty() {
+        return Err(unreadable.swap_remove(0));
+    }
+    Ok(Some((ready, unreadable)))
 }
 
 /// The highest press that has ended. The frontend numbers its presses upwards,
@@ -169,7 +278,8 @@ fn release_button<R: Runtime>(window: &Window<R>) {
 }
 
 /// Starts a native file drag for `paths` (one or many), without the files
-/// that are not on disk. Must be invoked
+/// that are not on disk. With a `project`, loops go as new files at its tempo;
+/// see [`render_loops`]. Must be invoked
 /// while the mouse button is held (from a pointer-down or pointer-move
 /// handler); macOS needs the live mouse session to attach the dragging
 /// session to.
@@ -177,10 +287,37 @@ fn release_button<R: Runtime>(window: &Window<R>) {
 pub async fn start_drag<R: Runtime>(
     app: AppHandle<R>,
     window: Window<R>,
+    state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
     press: u64,
+    project: Option<ProjectDto>,
 ) -> Result<DragStarted, String> {
-    let (files, skipped) = split_existing(paths)?;
+    let (mut files, skipped) = split_existing(paths)?;
+    let mut unreadable = Vec::new();
+    if let Some(project) = project {
+        let st = Arc::clone(state.inner());
+        let render = move || {
+            render_loops(
+                &st.library,
+                st.player.renders(),
+                st.render_folder.as_deref(),
+                files,
+                &project,
+                &|| ENDED.has_ended(press),
+            )
+        };
+        let rendered = tauri::async_runtime::spawn_blocking(render)
+            .await
+            .map_err(|e| e.to_string())??;
+        let Some((ready, left_out)) = rendered else {
+            eprintln!("[drag] the press ended before the loops were rendered");
+            return Ok(DragStarted {
+                unfinished: true,
+                ..Default::default()
+            });
+        };
+        (files, unreadable) = (ready, left_out);
+    }
     let count = files.len();
     let started = Instant::now();
     eprintln!("[drag] starting drag of {count} file(s)");
@@ -241,12 +378,14 @@ pub async fn start_drag<R: Runtime>(
         .map_err(|_| "main thread dropped the drag request".to_string())??;
     if !dragging {
         eprintln!("[drag] the press ended before the drag could start");
-        return Ok(DragStarted {
-            count: 0,
-            skipped: Vec::new(),
-        });
+        return Ok(DragStarted::default());
     }
-    Ok(DragStarted { count, skipped })
+    Ok(DragStarted {
+        count,
+        skipped,
+        unreadable,
+        unfinished: false,
+    })
 }
 
 /// Windows-only watchdog for the modal `DoDragDrop` loop (drag-rs #94): if the
@@ -350,5 +489,171 @@ mod tests {
         );
         let (files, _) = split_existing(vec![path("a kick.wav"); MAX_FILES]).unwrap();
         assert_eq!(files.len(), MAX_FILES);
+    }
+
+    /// A library over real files: loops at 120 BPM and a one-shot.
+    struct Fixture {
+        dir: tempfile::TempDir,
+        lib: Library,
+        renders: Renders,
+    }
+
+    impl Fixture {
+        fn new(loops: usize) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = Library::open(&dir.path().join("library.db")).unwrap();
+            let samples = dir.path().join("Samples");
+            std::fs::create_dir(&samples).unwrap();
+            let root = lib.add_root(&samples).unwrap();
+            let names = (0..loops).map(|i| format!("loop {i} 120bpm.wav"));
+            for name in names.chain(["kick.wav".into()]) {
+                let path = samples.join(&name);
+                // One bar of silence at 8 kHz, 16 bit, mono.
+                let data = vec![0; 16_000 * 2];
+                let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+                wav.extend(8000u32.to_le_bytes());
+                wav.extend(16_000u32.to_le_bytes());
+                wav.extend(b"\x02\0\x10\0data");
+                wav.extend((data.len() as u32).to_le_bytes());
+                wav.extend(data);
+                std::fs::write(&path, wav).unwrap();
+                let observed = lib.observe(&engine::db::Observation {
+                    root,
+                    rel_path: &name,
+                    hash: engine::hash::content_hash_bytes(name.as_bytes()),
+                    mtime: 0,
+                });
+                let engine::db::ObserveOutcome::Added { sample } = observed.unwrap() else {
+                    panic!("{name} is new");
+                };
+                let descriptors = engine::db::Descriptors {
+                    is_loop: Some(name != "kick.wav"),
+                    ..Default::default()
+                };
+                lib.set_descriptors(sample, Some(2.0), &descriptors)
+                    .unwrap();
+            }
+            Self {
+                dir,
+                lib,
+                renders: Renders::default(),
+            }
+        }
+
+        fn sample(&self, name: &str) -> PathBuf {
+            self.dir.path().join("Samples").join(name)
+        }
+
+        fn out(&self) -> PathBuf {
+            self.dir.path().join("Out")
+        }
+
+        fn render(
+            &self,
+            paths: Vec<PathBuf>,
+            project: &ProjectDto,
+        ) -> Result<Option<ReadyFiles>, String> {
+            let out = self.out();
+            render_loops(
+                &self.lib,
+                &self.renders,
+                Some(&out),
+                paths,
+                project,
+                &|| false,
+            )
+        }
+    }
+
+    fn project(bpm: f64) -> ProjectDto {
+        ProjectDto {
+            bpm,
+            choices: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn loops_are_rendered_and_everything_else_is_dragged_as_it_is() {
+        let f = Fixture::new(2);
+        let stranger = f.dir.path().join("elsewhere 120bpm.wav");
+        let paths = vec![
+            f.sample("kick.wav"),
+            f.sample("loop 1 120bpm.wav"),
+            stranger.clone(),
+            f.sample("loop 0 120bpm.wav"),
+        ];
+        let (files, unreadable) = f.render(paths, &project(128.0)).unwrap().unwrap();
+        let expected = [
+            f.sample("kick.wav"),
+            f.out().join("loop 1 120bpm [128 BPM].wav"),
+            stranger,
+            f.out().join("loop 0 120bpm [128 BPM].wav"),
+        ];
+        assert_eq!(files, expected);
+        assert!(unreadable.is_empty());
+
+        // One-shots alone need no folder.
+        let kick = vec![f.sample("kick.wav")];
+        let as_it_is = render_loops(
+            &f.lib,
+            &f.renders,
+            None,
+            kick.clone(),
+            &project(128.0),
+            &|| false,
+        );
+        assert_eq!(as_it_is.unwrap().unwrap().0, kick);
+    }
+
+    #[test]
+    fn a_choice_that_is_not_saved_yet_counts() {
+        let f = Fixture::new(1);
+        let paths = [f.sample("loop 0 120bpm.wav")];
+        let id = SampleId(1);
+        let changes = |choice: Option<Option<f64>>| {
+            let choices = choice.map(|c| (id.0, c)).into_iter().collect();
+            let project = ProjectDto { bpm: 90.0, choices };
+            tempo_changes(&f.lib, &paths, &project).unwrap()[0]
+        };
+        let at = |bpm| Some(Repitch::new(bpm, 90.0).unwrap());
+        assert_eq!(changes(None), at(120.0));
+        assert_eq!(changes(Some(Some(60.0))), at(60.0));
+        f.lib.correct_bpm(id, Some(240.0)).unwrap();
+        assert_eq!(changes(None), at(240.0));
+        // Reset, but not saved yet.
+        assert_eq!(changes(Some(None)), at(120.0));
+        // What no owner's choice can be is not used.
+        assert_eq!(changes(Some(Some(9e9))), at(120.0));
+
+        let odd = tempo_changes(&f.lib, &paths, &project(f64::NAN));
+        assert!(odd.unwrap_err().contains("40 to 250"));
+    }
+
+    #[test]
+    fn too_many_loops_are_refused_before_any_is_rendered() {
+        let f = Fixture::new(MAX_RENDERED + 1);
+        let mut paths: Vec<PathBuf> = (0..=MAX_RENDERED)
+            .map(|i| f.sample(&format!("loop {i} 120bpm.wav")))
+            .collect();
+        let error = f.render(paths.clone(), &project(128.0)).unwrap_err();
+        assert!(error.contains("201") && error.contains("200"), "{error}");
+        assert!(!f.out().exists());
+        // One-shots do not count.
+        paths[0] = f.sample("kick.wav");
+        let (files, _) = f.render(paths, &project(128.0)).unwrap().unwrap();
+        assert_eq!(files.len(), MAX_RENDERED + 1);
+    }
+
+    #[test]
+    fn a_loop_that_cannot_be_read_is_left_out_with_the_reason() {
+        let f = Fixture::new(2);
+        let broken = f.sample("loop 0 120bpm.wav");
+        std::fs::write(&broken, b"junk").unwrap();
+        let both = vec![broken.clone(), f.sample("loop 1 120bpm.wav")];
+        let (files, unreadable) = f.render(both, &project(128.0)).unwrap().unwrap();
+        assert_eq!(files, [f.out().join("loop 1 120bpm [128 BPM].wav")]);
+        assert_eq!(unreadable.len(), 1);
+        assert!(unreadable[0].contains("loop 0 120bpm.wav: "));
+        assert!(f.render(vec![broken], &project(128.0)).is_err());
     }
 }

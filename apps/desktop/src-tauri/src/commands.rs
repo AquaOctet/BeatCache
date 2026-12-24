@@ -11,6 +11,7 @@ use std::sync::Arc;
 use engine::analyze::category::{self, CONFIDENCE_FLOOR};
 use engine::analyze::taxonomy::Category;
 use engine::db::{AnalysisState, Library, PathEntry, RootId, RootState, Sample, SampleId};
+use engine::player::{Heard, Repitch, Started};
 use engine::search::{self, Filter, Scope, Sort, SortKey};
 use engine::tempo::{self, Tempo, TempoSource};
 use serde::{Deserialize, Serialize};
@@ -742,11 +743,101 @@ pub async fn failed_samples(
 
 // ---- preview ---------------------------------------------------------------
 
+/// How a sample is to be heard; without a `tempo` it plays as it is.
+#[derive(Deserialize, Clone, Copy, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HeardDto {
+    pub tempo: Option<LoopTempoDto>,
+    pub repeat: bool,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopTempoDto {
+    /// The loop's tempo as the app shows it, saved or not.
+    pub bpm: f64,
+    pub project_bpm: f64,
+}
+
+impl LoopTempoDto {
+    fn to_repitch(self) -> Result<Repitch, String> {
+        Repitch::new(self.bpm, self.project_bpm).map_err(err)
+    }
+}
+
+impl HeardDto {
+    fn to_heard(self) -> Result<Heard, String> {
+        Ok(Heard {
+            repitch: self.tempo.map(LoopTempoDto::to_repitch).transpose()?,
+            repeat: self.repeat,
+        })
+    }
+}
+
+/// Mirrors [`engine::player::Started`].
+#[derive(Serialize, Clone, Copy, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct StartedDto {
+    pub at: f64,
+    pub seconds: Option<f64>,
+    pub speed: f64,
+}
+
+fn started_dto(s: Started) -> StartedDto {
+    StartedDto {
+        at: s.at,
+        seconds: s.seconds,
+        speed: s.speed,
+    }
+}
+
+/// `None` when something else was played, or it was stopped, before the
+/// sample could start.
 #[tauri::command]
-pub async fn play(state: AppStateRef<'_>, sample: i64, start: Option<f64>) -> Result<(), String> {
+pub async fn play(
+    state: AppStateRef<'_>,
+    sample: i64,
+    start: Option<f64>,
+    heard: Option<HeardDto>,
+) -> Result<Option<StartedDto>, String> {
     blocking(&state, move |s| {
+        let heard = heard.unwrap_or_default().to_heard()?;
         let path = sample_path(&s.library, SampleId(sample))?;
-        s.player.play_from(&path, start.unwrap_or(0.0)).map_err(err)
+        let started = s.player.play_as(&path, start.unwrap_or(0.0), heard);
+        Ok(started.map_err(err)?.map(started_dto))
+    })
+    .await
+}
+
+/// Changes how the playing sample is heard, from where it is. `None` when it
+/// is not playing any more.
+#[tauri::command]
+pub async fn change_heard(
+    state: AppStateRef<'_>,
+    sample: i64,
+    heard: HeardDto,
+) -> Result<Option<StartedDto>, String> {
+    blocking(&state, move |s| {
+        let heard = heard.to_heard()?;
+        let path = sample_path(&s.library, SampleId(sample))?;
+        let started = s.player.change(&path, heard);
+        Ok(started.map_err(err)?.map(started_dto))
+    })
+    .await
+}
+
+/// Renders a loop ahead of time, so that playing or dragging it is quick. A
+/// later call ends this one.
+#[tauri::command]
+pub async fn prepare_loop(
+    state: AppStateRef<'_>,
+    sample: i64,
+    tempo: LoopTempoDto,
+) -> Result<(), String> {
+    blocking(&state, move |s| {
+        let repitch = tempo.to_repitch()?;
+        let path = sample_path(&s.library, SampleId(sample))?;
+        s.player.prepare(&path, &repitch).map_err(err)
     })
     .await
 }

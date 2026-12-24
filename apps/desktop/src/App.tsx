@@ -10,6 +10,7 @@ import {
   MAX_DRAG_FILES,
   rowKey,
   type Category,
+  type DragProject,
   type FilterState,
   type ListingPos,
   type ListingQuery,
@@ -20,13 +21,16 @@ import {
   type Scope,
   type ScopeSummary,
   type Sort,
+  type Started,
 } from "./lib/api";
+import { changesTempo, heardAs, loopTempo, useProject } from "./lib/project";
 import type { OnDrag } from "./lib/useFileDrag";
 import { useTempoChoices } from "./lib/useTempoChoices";
 import FolderTree from "./components/FolderTree";
 import FilterBar from "./components/FilterBar";
 import SampleList from "./components/SampleList";
-import Waveform from "./components/Waveform";
+import Waveform, { type Playback } from "./components/Waveform";
+import ProjectControls from "./components/ProjectControls";
 import SimilarPanel from "./components/SimilarPanel";
 import ProgressBar from "./components/ProgressBar";
 import ThemeMenu from "./components/ThemeMenu";
@@ -41,6 +45,8 @@ const REFRESH_MS = 2000;
 const SCROLL_SETTLE_MS = 80;
 /** Minimum spacing between folder tree refreshes driven by engine events. */
 const TREE_REFRESH_MS = 5000;
+/** Quiet time before the shown loop is rendered ahead for a drag. */
+const PREPARE_MS = 300;
 /** Debounce for text typed into the filter bar. */
 const TEXT_DEBOUNCE_MS = 150;
 
@@ -85,6 +91,12 @@ function skippedMessage(paths: string[]): string {
   return `Not dragged because the file was not found: ${shown}${more}`;
 }
 
+/** Names the loops a drag left out because they could not be rendered. */
+function unreadableMessage(loops: string[]): string {
+  const more = loops.length > 1 ? ` (and ${(loops.length - 1).toLocaleString("en-US")} more)` : "";
+  return `Not dragged because the loop could not be read: ${loops[0]}${more}`;
+}
+
 /** Messages kept at most; a scan can report every folder it cannot read. */
 const MAX_MESSAGES = 100;
 
@@ -122,9 +134,11 @@ export default function App() {
   const wanted = useRef<Lookup | null>(null);
   const lookingUp = useRef(false);
   const [selecting, setSelecting] = useState(false);
-  const [playingId, setPlayingId] = useState<number | null>(null);
-  /** Where and when the current playback started, for the playhead. */
-  const [playback, setPlayback] = useState<{ sampleId: number; start: number; at: number } | null>(null);
+  const [project, setProject] = useProject();
+  const [playingRow, setPlayingRow] = useState<SampleRow | null>(null);
+  const playingId = playingRow?.sampleId ?? null;
+  /** For the playhead. */
+  const [playback, setPlayback] = useState<(Playback & { sampleId: number }) | null>(null);
   const [progress, setProgress] = useState<RootProgress[]>([]);
   const [messages, setLastError] = useReducer(messagesReducer, []);
   const [retrainSuggested, setRetrainSuggested] = useState(false);
@@ -196,7 +210,7 @@ export default function App() {
     // The row may belong elsewhere now, or not in the list at all.
     if (sort.key === "bpm" || filter.bpm.min !== null || filter.bpm.max !== null) scheduleRefresh();
   }, [scheduleRefresh]);
-  const { choose: onCorrectBpm, withChoice, forget: forgetTempos } = useTempoChoices(setLastError, onBpmSaved);
+  const { choices, choose: onCorrectBpm, withChoice, forget: forgetTempos } = useTempoChoices(setLastError, onBpmSaved);
   const current = useMemo(() => withChoice(picked), [withChoice, picked]);
 
   useEffect(() => {
@@ -412,16 +426,22 @@ export default function App() {
     };
   }, [scope, listTick]);
 
+  /** Counts what the player was asked for, and the last one it has answered. */
+  const playRequest = useRef(0);
+  const answeredRequest = useRef(0);
   // Poll the player while something is playing so the stop button and
   // waveform colour follow one-shots to their end.
   useEffect(() => {
     if (playingId === null) return;
     const t = setInterval(() => {
+      const asked = playRequest.current;
+      // Nothing may be playing yet.
+      if (answeredRequest.current !== asked) return;
       api
         .playerState()
         .then((s) => {
-          if (s.playing === null) {
-            setPlayingId(null);
+          if (s.playing === null && playRequest.current === asked) {
+            setPlayingRow(null);
             setPlayback(null);
           }
         })
@@ -430,28 +450,99 @@ export default function App() {
     return () => clearInterval(t);
   }, [playingId]);
 
-  const play = useCallback((sampleId: number, start = 0) => {
-    setPlayingId(sampleId);
-    setPlayback({ sampleId, start, at: performance.now() });
-    api.play(sampleId, start).catch((e) => {
-      setPlayingId(null);
-      setPlayback(null);
-      setLastError(String(e));
+  const heard = useCallback((row: SampleRow) => heardAs(withChoice(row), project), [withChoice, project]);
+  const latestHeard = useRef(heard);
+  latestHeard.current = heard;
+  /** How the player was last asked to play. */
+  const requested = useRef("");
+  /** Done when it has answered that. */
+  const settled = useRef<Promise<void>>(Promise.resolve());
+
+  /** Lets the playhead follow what has started, unless it is outdated. */
+  const follow = useCallback((request: number, sampleId: number, repeat: boolean, started: Started | null) => {
+    if (request !== playRequest.current) return;
+    answeredRequest.current = request;
+    if (!started) return;
+    const { at, seconds, speed } = started;
+    setPlayback({
+      sampleId,
+      start: at,
+      at: performance.now(),
+      ...(speed > 0 && { speed }),
+      ...(repeat && { repeatAt: seconds !== null && speed > 0 ? seconds * speed : 1 }),
     });
   }, []);
 
+  const play = useCallback(
+    (row: SampleRow, start = 0) => {
+      const { sampleId } = row;
+      const heard = latestHeard.current(row);
+      const request = ++playRequest.current;
+      requested.current = JSON.stringify(heard);
+      setPlayingRow(row);
+      // A loop that is rendered first starts when it is ready.
+      setPlayback({ sampleId, start, at: performance.now(), ...(heard && { speed: 0 }) });
+      settled.current = api
+        .play(sampleId, start, heard)
+        .then((started) => follow(request, sampleId, heard?.repeat === true, heard ? started : null))
+        .catch((e) => {
+          setLastError(String(e));
+          if (request !== playRequest.current) return;
+          answeredRequest.current = request;
+          setPlayingRow(null);
+          setPlayback(null);
+        });
+    },
+    [follow],
+  );
+
   const stop = useCallback(() => {
-    setPlayingId(null);
+    answeredRequest.current = ++playRequest.current;
+    setPlayingRow(null);
     setPlayback(null);
     api.stop().catch(() => {});
   }, []);
+
+  // Another tempo, mode or Loop applies to what is playing, without a restart.
+  useEffect(() => {
+    if (!playingRow) return;
+    const next = heard(playingRow);
+    if (JSON.stringify(next) === requested.current) return;
+    requested.current = JSON.stringify(next);
+    const { sampleId } = playingRow;
+    const request = ++playRequest.current;
+    // One after the other, so that none can overtake the last one.
+    settled.current = settled.current
+      .then(async () => {
+        if (request !== playRequest.current) return;
+        const started = await api.changeHeard(sampleId, next ?? { tempo: null, repeat: false });
+        follow(request, sampleId, next?.repeat === true, started);
+      })
+      .catch((e) => {
+        if (request === playRequest.current) answeredRequest.current = request;
+        setLastError(String(e));
+      });
+  }, [playingRow, heard, follow]);
+
+  // The shown loop is the next one to be dragged, most of the time.
+  const shownTempo = loopTempo(current, project);
+  const shownId = current?.sampleId ?? null;
+  const [shownBpm, projectBpm] = [shownTempo?.bpm ?? null, shownTempo?.projectBpm ?? null];
+  useEffect(() => {
+    if (shownId === null || shownBpm === null || projectBpm === null) return;
+    const timer = setTimeout(() => {
+      // Playing or dragging it says what is wrong.
+      api.prepareLoop(shownId, { bpm: shownBpm, projectBpm }).catch(() => {});
+    }, PREPARE_MS);
+    return () => clearTimeout(timer);
+  }, [shownId, shownBpm, projectBpm]);
 
   const pick = useCallback(
     (row: SampleRow, autoPlay: boolean) => {
       setFocused(row);
       setReference(row);
       setCurrent(row);
-      if (autoPlay) play(row.sampleId);
+      if (autoPlay) play(row);
     },
     [play, setFocused, setReference, setCurrent],
   );
@@ -556,6 +647,10 @@ export default function App() {
     void lookUp({ run: async () => new Set(await api.listingAll(q)) });
   }, [rows, currentKeys, lookUp, replaceSelection]);
 
+  /** Loops go as new files at this tempo; undefined when all go as they are. */
+  const dragProject = useRef<DragProject>(undefined);
+  dragProject.current = changesTempo(project) ? { bpm: project.bpm, choices: Object.fromEntries(choices) } : undefined;
+
   const onDrag = useCallback<OnDrag>(async (paths, press) => {
     try {
       if (paths.length > MAX_DRAG_FILES) {
@@ -563,8 +658,10 @@ export default function App() {
         setLastError(`Nothing was dragged: ${n(paths.length)} files are selected, and at most ${n(MAX_DRAG_FILES)} can be dragged at once.`);
         return;
       }
-      const { skipped } = await api.startDrag(paths, press);
+      const { skipped, unreadable = [], unfinished } = await api.startDrag(paths, press, dragProject.current);
       if (skipped.length > 0) setLastError(skippedMessage(skipped));
+      if (unreadable.length > 0) setLastError(unreadableMessage(unreadable));
+      if (unfinished) setLastError("Nothing was dragged: the loops were not ready when you let go. Please drag them again.");
     } catch (e) {
       setLastError(`Drag failed: ${String(e)}`);
     }
@@ -654,6 +751,7 @@ export default function App() {
         // loaded again, a copy that is not in the list for good.
         setRows((prev) => prev.map(withChoice));
         setCurrent((row) => withChoice(keep(row)));
+        setPlayingRow(withChoice);
         forgetTempos();
         // The engine sends no new counts for this.
         setProgress((prev) => prev.filter((p) => p.root !== root));
@@ -734,10 +832,12 @@ export default function App() {
           reachable={current === null || rootsMap.get(current.rootId)?.state !== "offline"}
           playing={playingId !== null && playingId === currentId}
           playback={playback !== null && playback.sampleId === currentId ? playback : null}
-          onPlay={play}
+          onPlay={(_, start) => current && play(current, start)}
           onStop={stop}
           onCorrectBpm={onCorrectBpm}
-        />
+        >
+          <ProjectControls project={project} onChange={setProject} sample={current} />
+        </Waveform>
       </main>
       <SimilarPanel
         reference={reference}
@@ -747,7 +847,7 @@ export default function App() {
         refreshTick={listTick}
         onPreview={(row) => {
           setCurrent(row);
-          play(row.sampleId);
+          play(row);
         }}
         onUseAsReference={setReference}
         onDrag={onDrag}
