@@ -24,6 +24,16 @@ export interface FolderNode {
   missing: number;
 }
 
+/** The tempo of a loop. */
+export interface Tempo {
+  bpm: number;
+  /** What it was read from; null for a moment after a reset, until the row is
+   * loaded again. */
+  source: "you" | "name" | "folder" | "length" | null;
+  /** The tempo without the owner's choice. */
+  auto: number | null;
+}
+
 export interface SampleRow {
   sampleId: number;
   rootId: number;
@@ -37,6 +47,8 @@ export interface SampleRow {
   loudnessLufs: number | null;
   brightness: number | null;
   isLoop: boolean | null;
+  /** Null for a one-shot. */
+  tempo: Tempo | null;
 }
 
 export interface Page {
@@ -287,6 +299,8 @@ export const api = {
   categories: () => invoke<Category[]>("categories"),
   correctCategory: (sample: number, category: string | null) =>
     invoke<boolean>("correct_category", { sample, category }),
+  /** The owner's tempo for a loop; null goes back to the automatic one. */
+  correctBpm: (sample: number, bpm: number | null) => invoke<void>("correct_bpm", { sample, bpm }),
   retrain: () => invoke<void>("retrain"),
   analyzeNow: (sample: number) => invoke<void>("analyze_now", { sample }),
 

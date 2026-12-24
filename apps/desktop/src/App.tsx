@@ -22,6 +22,7 @@ import {
   type Sort,
 } from "./lib/api";
 import type { OnDrag } from "./lib/useFileDrag";
+import { useTempoChoices } from "./lib/useTempoChoices";
 import FolderTree from "./components/FolderTree";
 import FilterBar from "./components/FilterBar";
 import SampleList from "./components/SampleList";
@@ -110,7 +111,7 @@ export default function App() {
   /** What the Similar panel ranks against; previewing a neighbor keeps it. */
   const [reference, setReference] = usePicked(rows);
   /** What the waveform shows: the last sample picked or previewed. */
-  const [current, setCurrent] = usePicked(rows);
+  const [picked, setCurrent] = usePicked(rows);
   /** Rows and selection, for code that runs later than the render it was made in. */
   const latestRows = useRef(rows);
   latestRows.current = rows;
@@ -185,6 +186,9 @@ export default function App() {
       }, wait);
     }
   }, [outdateRows]);
+
+  const { choose: onCorrectBpm, withChoice, forget: forgetTempos } = useTempoChoices(scheduleRefresh, setLastError);
+  const current = useMemo(() => withChoice(picked), [withChoice, picked]);
 
   useEffect(() => {
     void loadRoots();
@@ -632,7 +636,10 @@ export default function App() {
         const keep = (row: SampleRow | null) => (row?.rootId === root ? null : row);
         setFocused(keep);
         setReference(keep);
-        setCurrent(keep);
+        // A copy that is not in the list is not loaded again, so it keeps its
+        // tempo by itself.
+        setCurrent((row) => withChoice(keep(row)));
+        forgetTempos();
         // The engine sends no new counts for this.
         setProgress((prev) => prev.filter((p) => p.root !== root));
       } catch (e) {
@@ -642,7 +649,7 @@ export default function App() {
       setScope((s) => (s.root === root ? { root: null, folder: null } : s));
       setListTick((t) => t + 1);
     },
-    [loadRoots, setFocused, setReference, setCurrent],
+    [loadRoots, setFocused, setReference, setCurrent, withChoice, forgetTempos],
   );
 
   const onRescanRoot = useCallback(async (root: number) => {
@@ -713,6 +720,7 @@ export default function App() {
           playback={playback !== null && playback.sampleId === currentId ? playback : null}
           onPlay={play}
           onStop={stop}
+          onCorrectBpm={onCorrectBpm}
         />
       </main>
       <SimilarPanel

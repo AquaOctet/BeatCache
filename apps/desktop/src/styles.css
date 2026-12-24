@@ -454,6 +454,35 @@ select {
   gap: 8px;
   margin-bottom: 4px;
 }
+/* One line at any width: the name and an error give way, nothing else does. */
+.waveform-controls > * {
+  flex: none;
+  white-space: nowrap;
+}
+.waveform-controls > .waveform-name {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.waveform-controls > .error-text {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.waveform-info {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.tempo-source {
+  color: var(--muted);
+  white-space: pre;
+}
+.tempo-buttons {
+  display: inline-flex;
+  gap: 2px;
+}
+.grid-select {
+  padding: 0 2px;
+  font-size: 12px;
+}
 .waveform-name {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -472,6 +501,31 @@ select {
   background: var(--bg);
   border-radius: 4px;
 }
+.waveform-grid {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.waveform-grid path {
+  stroke: var(--fg);
+  shape-rendering: crispEdges;
+}
+.grid-bar {
+  stroke-opacity: 0.45;
+}
+.grid-beat {
+  stroke-opacity: 0.25;
+}
+.grid-sub {
+  stroke-opacity: 0.12;
+}
+.waveform-grid text {
+  fill: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
 .waveform-playhead {
   position: absolute;
   top: 0;
@@ -479,6 +533,31 @@ select {
   width: 1px;
   background: #e8eef7;
   pointer-events: none;
+}
+
+/* Room for the player's controls on one line, with some of the name left. */
+.narrow-only {
+  display: none;
+}
+@media (max-width: 1300px) {
+  .waveform-controls .wide-only {
+    display: none;
+  }
+}
+@media (max-width: 1000px) {
+  .app {
+    grid-template-columns: 170px 1fr 210px;
+  }
+  .waveform-controls {
+    gap: 4px;
+  }
+  .waveform-controls .tempo-source,
+  .waveform-controls .reset-text {
+    display: none;
+  }
+  .narrow-only {
+    display: inline;
+  }
 }
 
 /* ---- similar panel ---- */
