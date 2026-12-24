@@ -187,7 +187,6 @@ h3 {
   background: var(--panel);
   border: 1px solid var(--control-border);
   border-radius: 12px;
-  box-shadow: 0 8px 28px var(--bg);
   white-space: normal;
 }
 .popover:focus {
@@ -259,7 +258,6 @@ h3 {
 .segments button.active {
   background: var(--accent);
   color: var(--on-accent);
-  font-weight: 600;
 }
 /* Some keys of this mode are on, also while the other mode is shown. */
 .segments .has-keys {
@@ -496,7 +494,6 @@ h3 {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--on-accent);
-  font-weight: 600;
 }
 .chip-divider {
   width: 1px;
@@ -827,7 +824,6 @@ h3 {
 .loop-toggle.on {
   background: var(--accent);
   color: var(--on-accent);
-  font-weight: 600;
 }
 .loop-toggle:focus-within {
   outline: 2px solid var(--focus);

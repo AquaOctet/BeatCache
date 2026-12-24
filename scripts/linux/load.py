@@ -151,7 +151,7 @@ def layout(page):
         "similar": [page.box(".similar-row", i) for i in range(4)],
         "track": page.box(".waveform-track"),
         "name": page.box(".waveform-name"),
-        "stop": page.box(".waveform-controls button", 1),
+        "stop": page.box(".play-button"),
     }
 
 
@@ -214,6 +214,9 @@ def use_with_mouse(at):
     check("clicking a row plays it", max(levels) > 300, f"peaks {levels}")
     level = record(1.5, lambda: click(spot(at["track"], 0.02)))
     check("clicking the waveform plays from there", level > 50, f"peak {level}")
+    # The same button plays when nothing is heard, so while something is.
+    click(spot(at["track"], 0.02))
+    time.sleep(0.15)
     click(spot(at["stop"], 0.5))
     time.sleep(0.8)
     check("stop is silent", record(0.5) < 20)
