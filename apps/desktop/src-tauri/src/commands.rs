@@ -12,6 +12,7 @@ use engine::analyze::category::{self, CONFIDENCE_FLOOR};
 use engine::analyze::taxonomy::Category;
 use engine::db::{AnalysisState, Library, PathEntry, RootId, RootState, Sample, SampleId};
 use engine::search::{self, Filter, Scope, Sort, SortKey};
+use engine::tempo::{self, Tempo, TempoSource};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
@@ -76,6 +77,18 @@ pub struct SampleRowDto {
     pub loudness_lufs: Option<f64>,
     pub brightness: Option<f64>,
     pub is_loop: Option<bool>,
+    /// The tempo of the timing grid; `bpm` is the detected one.
+    pub tempo: Option<TempoDto>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TempoDto {
+    pub bpm: f64,
+    /// "you" | "name" | "folder" | "length".
+    pub source: &'static str,
+    /// The tempo without the owner's choice.
+    pub auto: Option<f64>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -249,7 +262,22 @@ fn file_name(rel_path: &str) -> String {
     rel_path.rsplit('/').next().unwrap_or(rel_path).to_string()
 }
 
+fn tempo_dto(t: Tempo) -> TempoDto {
+    TempoDto {
+        bpm: t.bpm,
+        source: match t.source {
+            TempoSource::You => "you",
+            TempoSource::Name => "name",
+            TempoSource::Folder => "folder",
+            TempoSource::Length => "length",
+        },
+        auto: t.auto,
+    }
+}
+
 fn row_dto(r: engine::search::SampleRow) -> SampleRowDto {
+    let is_loop = r.is_loop == Some(true);
+    let tempo = tempo::resolve(&r.rel_path, r.duration, is_loop, r.corrected_bpm);
     SampleRowDto {
         sample_id: r.sample_id.0,
         root_id: r.root_id.0,
@@ -263,6 +291,7 @@ fn row_dto(r: engine::search::SampleRow) -> SampleRowDto {
         loudness_lufs: r.loudness_lufs,
         brightness: r.brightness,
         is_loop: r.is_loop,
+        tempo: tempo.map(tempo_dto),
     }
 }
 
@@ -274,6 +303,8 @@ fn primary_path(paths: &[PathEntry]) -> Option<&PathEntry> {
 
 /// Builds a listing row from a sample and the path it is shown under.
 fn sample_row(s: &Sample, p: &PathEntry) -> SampleRowDto {
+    let is_loop = s.descriptors.is_loop == Some(true);
+    let tempo = tempo::resolve(&p.rel_path, s.duration, is_loop, s.corrected_bpm);
     SampleRowDto {
         sample_id: s.id.0,
         root_id: p.root_id.0,
@@ -287,6 +318,7 @@ fn sample_row(s: &Sample, p: &PathEntry) -> SampleRowDto {
         loudness_lufs: s.descriptors.loudness_lufs,
         brightness: s.descriptors.brightness,
         is_loop: s.descriptors.is_loop,
+        tempo: tempo.map(tempo_dto),
     }
 }
 
@@ -778,6 +810,19 @@ pub async fn correct_category(
     .await
 }
 
+/// Stores the tempo the owner chose for a sample; `None` clears it.
+#[tauri::command]
+pub async fn correct_bpm(
+    state: AppStateRef<'_>,
+    sample: i64,
+    bpm: Option<f64>,
+) -> Result<(), String> {
+    blocking(&state, move |s| {
+        s.library.correct_bpm(SampleId(sample), bpm).map_err(err)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn retrain(state: AppStateRef<'_>) -> Result<(), String> {
     blocking(&state, |s| s.handle.retrain().map_err(err)).await
@@ -1089,6 +1134,66 @@ mod tests {
         lib.set_root_state(root, RootState::Offline).unwrap();
         let e = sample_path(&lib, id).unwrap_err();
         assert!(e.contains("drive") && e.contains("offline"), "{e}");
+    }
+
+    /// Listing rows and similar rows alike.
+    #[test]
+    fn every_row_carries_the_tempo_of_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let root = lib.add_root(dir.path()).unwrap();
+        for rel_path in ["a 130 bpm.wav", "b.wav", "90 BPM/c.wav"] {
+            lib.observe(&engine::db::Observation {
+                root,
+                rel_path,
+                hash: engine::hash::content_hash_bytes(b"loop"),
+                mtime: 0,
+            })
+            .unwrap();
+        }
+        let id = lib.sample_id_by_path(root, "b.wav").unwrap().unwrap();
+        let tempos = || {
+            let page = lib
+                .search(&Scope::Library, &Filter::default(), Sort::default(), 0, 10)
+                .unwrap();
+            let sample = lib.get_sample(id).unwrap().unwrap();
+            let paths = lib.paths_for_sample(id).unwrap();
+            let mut tempos = HashMap::new();
+            for row in page.rows.into_iter().map(row_dto) {
+                let path = paths.iter().find(|p| p.rel_path == row.rel_path).unwrap();
+                assert_eq!(sample_row(&sample, path), row);
+                let json = serde_json::to_value(&row).unwrap();
+                tempos.insert(row.rel_path, json["tempo"].clone());
+            }
+            ["a 130 bpm.wav", "b.wav", "90 BPM/c.wav"].map(|p| tempos[p].clone())
+        };
+        let tempo = |bpm: f64, source: &str, auto: f64| serde_json::json!({ "bpm": bpm, "source": source, "auto": auto });
+        let none = serde_json::Value::Null;
+        assert_eq!(tempos(), [none.clone(), none.clone(), none.clone()]);
+
+        let describe = |is_loop| {
+            let descriptors = engine::db::Descriptors {
+                bpm: Some(111.0),
+                is_loop: Some(is_loop),
+                ..Default::default()
+            };
+            lib.set_descriptors(id, Some(4.0), &descriptors).unwrap();
+        };
+        describe(true);
+        let found = [
+            tempo(130.0, "name", 130.0),
+            tempo(120.0, "length", 120.0),
+            tempo(90.0, "folder", 90.0),
+        ];
+        assert_eq!(tempos(), found);
+        lib.correct_bpm(id, Some(65.0)).unwrap();
+        let chosen = [130.0, 120.0, 90.0].map(|auto| tempo(65.0, "you", auto));
+        assert_eq!(tempos(), chosen);
+        describe(false);
+        assert_eq!(tempos(), [none.clone(), none.clone(), none]);
+        describe(true);
+        lib.correct_bpm(id, None).unwrap();
+        assert_eq!(tempos(), found);
     }
 
     #[test]

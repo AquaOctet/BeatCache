@@ -6,10 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use engine::db::{
-    AnalysisState, Library, Observation, ObserveOutcome, RootId, RootState, SampleId, VECTOR_DIM,
+    AnalysisState, Descriptors, Error, Library, Observation, ObserveOutcome, RootId, RootState,
+    SampleId, VECTOR_DIM,
 };
 use engine::hash::content_hash;
 use engine::path::{fold_key, RelPath};
+use engine::scan::reconcile_root;
 use engine::search::{Filter, Scope, Sort};
 use tempfile::TempDir;
 
@@ -458,7 +460,8 @@ fn upgrade_relists_samples_failed_by_fixed_decoder_bugs() {
     let raw = rusqlite::Connection::open(&db_path).unwrap();
     raw.execute_batch(
         "UPDATE schema_version SET version = 2;
-         ALTER TABLE category_head DROP COLUMN vectors_at_training;",
+         ALTER TABLE category_head DROP COLUMN vectors_at_training;
+         ALTER TABLE samples DROP COLUMN corrected_bpm;",
     )
     .unwrap();
     drop(raw);
@@ -775,4 +778,143 @@ fn a_purge_leaves_a_root_alone_that_took_over_the_id() {
     assert!(taken.get());
     assert_eq!(f.lib.list_samples(root, None).unwrap().len(), 1);
     assert_eq!(f.lib.list_roots().unwrap().len(), 1);
+}
+
+/// The chosen tempo of a sample, from its own row and from the listing.
+fn corrected_bpm(lib: &Library, id: SampleId) -> Option<f64> {
+    let stored = lib.get_sample(id).unwrap().unwrap().corrected_bpm;
+    let page = lib
+        .search(&Scope::Library, &Filter::default(), Sort::default(), 0, 100)
+        .unwrap();
+    let mut rows = page.rows.iter().filter(|r| r.sample_id == id).peekable();
+    assert!(rows.peek().is_some(), "{id:?} is listed");
+    assert!(rows.all(|r| r.corrected_bpm == stored), "{id:?}");
+    stored
+}
+
+#[test]
+fn a_chosen_tempo_is_stored_cleared_and_checked() {
+    let f = fixture();
+    let dir = f.roots.join("a");
+    write_file(&dir, "loop.wav", b"loop");
+    write_file(&dir, "copy.wav", b"loop");
+    write_file(&dir, "other.wav", b"other");
+    let root = f.lib.add_root(&dir).unwrap();
+    for name in ["loop.wav", "copy.wav", "other.wav"] {
+        observe(&f.lib, root, &dir, name);
+    }
+    let id = |name| f.lib.sample_id_by_path(root, name).unwrap().unwrap();
+    let (sample, other) = (id("loop.wav"), id("other.wav"));
+    assert_eq!(corrected_bpm(&f.lib, sample), None);
+
+    for bpm in [20.0, 500.0, 65.0] {
+        f.lib.correct_bpm(sample, Some(bpm)).unwrap();
+        assert_eq!(corrected_bpm(&f.lib, sample), Some(bpm));
+    }
+    assert_eq!(corrected_bpm(&f.lib, other), None);
+    for bad in [f64::NAN, f64::INFINITY, 0.0, -65.0, 19.9, 500.1, 1000.0] {
+        let result = f.lib.correct_bpm(sample, Some(bad));
+        assert!(matches!(result, Err(Error::InvalidBpm(_))), "{bad}");
+    }
+    assert_eq!(corrected_bpm(&f.lib, sample), Some(65.0));
+
+    f.lib.correct_bpm(sample, None).unwrap();
+    assert_eq!(corrected_bpm(&f.lib, sample), None);
+    for bpm in [Some(65.0), None] {
+        let result = f.lib.correct_bpm(SampleId(999), bpm);
+        assert!(matches!(result, Err(Error::UnknownSample(999))));
+    }
+}
+
+#[test]
+fn a_chosen_tempo_survives_analysis_rescans_and_a_restart() {
+    let f = fixture();
+    let dir = f.roots.join("a");
+    write_file(&dir, "loop.wav", b"loop");
+    let root = f.lib.add_root(&dir).unwrap();
+    reconcile_root(&f.lib, root).unwrap();
+    let sample = f.lib.sample_id_by_path(root, "loop.wav").unwrap().unwrap();
+    let descriptors = Descriptors {
+        bpm: Some(130.0),
+        is_loop: Some(true),
+        ..Default::default()
+    };
+    f.lib
+        .commit_descriptors(sample, Some(4.0), &descriptors)
+        .unwrap();
+
+    f.lib.correct_bpm(sample, Some(65.0)).unwrap();
+    let row = f.lib.get_sample(sample).unwrap().unwrap();
+    assert_eq!(row.analysis_state, AnalysisState::Described, "not redone");
+    assert_eq!(row.descriptors, descriptors, "the detected tempo stays");
+
+    f.lib
+        .set_descriptors(sample, Some(4.0), &descriptors)
+        .unwrap();
+    f.lib
+        .set_analysis_state(sample, AnalysisState::Listed, None)
+        .unwrap();
+    f.lib
+        .commit_descriptors(sample, Some(4.0), &descriptors)
+        .unwrap();
+    assert_eq!(corrected_bpm(&f.lib, sample), Some(65.0));
+
+    // Gone in one scan, back under another name in the next.
+    fs::rename(dir.join("loop.wav"), f.roots.join("away.wav")).unwrap();
+    write_file(&dir, "other.wav", b"other");
+    reconcile_root(&f.lib, root).unwrap();
+    let row = f.lib.get_sample(sample).unwrap().unwrap();
+    assert_eq!(row.analysis_state, AnalysisState::Missing);
+    fs::rename(f.roots.join("away.wav"), dir.join("back.wav")).unwrap();
+    reconcile_root(&f.lib, root).unwrap();
+    let back = f.lib.sample_id_by_path(root, "back.wav").unwrap();
+    assert_eq!(back, Some(sample));
+    assert_eq!(corrected_bpm(&f.lib, sample), Some(65.0));
+
+    let Fixture {
+        _tmp, lib, db_path, ..
+    } = f;
+    drop(lib);
+    let lib = Library::open(&db_path).unwrap();
+    assert_eq!(corrected_bpm(&lib, sample), Some(65.0));
+}
+
+#[test]
+fn a_library_of_schema_6_upgrades_with_its_rows() {
+    let f = fixture();
+    let dir = f.roots.join("a");
+    write_file(&dir, "loop.wav", b"loop");
+    let root = f.lib.add_root(&dir).unwrap();
+    observe(&f.lib, root, &dir, "loop.wav");
+    let sample = f.lib.sample_id_by_path(root, "loop.wav").unwrap().unwrap();
+    let descriptors = Descriptors {
+        bpm: Some(130.0),
+        is_loop: Some(true),
+        ..Default::default()
+    };
+    f.lib
+        .set_descriptors(sample, Some(4.0), &descriptors)
+        .unwrap();
+    f.lib.set_category(sample, "drum_loop", 0.9).unwrap();
+    f.lib.correct_category(sample, Some("kick")).unwrap();
+    let before = f.lib.get_sample(sample).unwrap();
+    let paths = f.lib.paths_for_sample(sample).unwrap();
+    let Fixture {
+        _tmp, lib, db_path, ..
+    } = f;
+    drop(lib);
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "UPDATE schema_version SET version = 6;
+             ALTER TABLE samples DROP COLUMN corrected_bpm;",
+        )
+        .unwrap();
+
+    let lib = Library::open(&db_path).unwrap();
+    assert_eq!(lib.schema_version().unwrap(), engine::db::SCHEMA_VERSION);
+    assert_eq!(lib.get_sample(sample).unwrap(), before);
+    assert_eq!(lib.paths_for_sample(sample).unwrap(), paths);
+    lib.correct_bpm(sample, Some(65.0)).unwrap();
+    assert_eq!(corrected_bpm(&lib, sample), Some(65.0));
 }

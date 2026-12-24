@@ -21,6 +21,7 @@ const MIGRATIONS: &[Step] = &[
     Sql(include_str!("schema_v4_paths_by_key.sql")),  // index for the path-sorted listing
     Sql(include_str!("schema_v5_head_coverage.sql")), // when to retrain the category head
     Run(queries::discard_unusable_vectors),           // v0.1.0 could store NaN vectors
+    Sql(include_str!("schema_v7_corrected_bpm.sql")), // the owner's tempo
 ];
 
 /// The schema version this build of the engine expects.

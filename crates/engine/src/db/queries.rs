@@ -14,6 +14,7 @@ use super::{
 use crate::hash::ContentHash;
 use crate::path::{fold_key, normalize_absolute, RelPath};
 use crate::progress::RootProgress;
+use crate::tempo;
 
 // ---------------------------------------------------------------------------
 // Roots
@@ -413,7 +414,7 @@ fn delete_if_orphan(tx: &Transaction<'_>, id: SampleId) -> Result<bool> {
 
 const SAMPLE_COLUMNS: &str = "id, content_hash, size, duration, analysis_state, failure_reason, \
      bpm, bpm_confidence, key, key_confidence, loudness_lufs, true_peak, brightness, is_loop, \
-     loop_confidence, category, category_confidence, corrected_category";
+     loop_confidence, category, category_confidence, corrected_category, corrected_bpm";
 
 fn sample_from_row(r: &Row<'_>) -> rusqlite::Result<Sample> {
     let hash_key: String = r.get(1)?;
@@ -445,6 +446,7 @@ fn sample_from_row(r: &Row<'_>) -> rusqlite::Result<Sample> {
         category: r.get(15)?,
         category_confidence: r.get(16)?,
         corrected_category: r.get(17)?,
+        corrected_bpm: r.get(18)?,
     })
 }
 
@@ -551,6 +553,20 @@ pub fn correct_category(conn: &mut Connection, id: SampleId, category: Option<&s
         params![id.0, category],
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+pub fn correct_bpm(conn: &Connection, id: SampleId, bpm: Option<f64>) -> Result<()> {
+    if let Some(bad) = bpm.filter(|b| !tempo::CORRECTED_RANGE.contains(b)) {
+        return Err(Error::InvalidBpm(bad));
+    }
+    let n = conn.execute(
+        "UPDATE samples SET corrected_bpm = ?2, updated_at = unixepoch() WHERE id = ?1",
+        params![id.0, bpm],
+    )?;
+    if n == 0 {
+        return Err(Error::UnknownSample(id.0));
+    }
     Ok(())
 }
 
@@ -937,7 +953,8 @@ pub(super) fn listing_conditions(scope: &Scope, filter: &Filter) -> Where {
 pub(super) fn listing_sql(w: &Where, sort: Sort) -> String {
     format!(
         "SELECT p.sample_id, p.root_id, p.rel_path, s.analysis_state, {EFFECTIVE_CATEGORY}, \
-         s.duration, s.bpm, s.key, s.loudness_lufs, s.brightness, s.is_loop \
+         s.duration, s.bpm, s.key, s.loudness_lufs, s.brightness, s.is_loop, \
+         s.corrected_bpm \
          {LISTING_FROM} WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
         w.sql(),
         order_by(sort)
@@ -977,6 +994,7 @@ pub fn search(
             loudness_lufs: r.get(8)?,
             brightness: r.get(9)?,
             is_loop: r.get::<_, Option<i64>>(10)?.map(|v| v != 0),
+            corrected_bpm: r.get(11)?,
         })
     })?;
     Ok(Page {
