@@ -185,7 +185,7 @@ release:
       --header "JOB-TOKEN: $CI_JOB_TOKEN" "$FILES/$VERSION/$1"; }
     # Stops here, with nothing published, when a file is missing or damaged.
     - mkdir files && cd files && fetch SHA256SUMS
-    - test "$(wc -l < SHA256SUMS)" -eq 5
+    - test "$(wc -l < SHA256SUMS)" -eq 7
     - while read -r _ f; do fetch "$f" || exit 1; done < SHA256SUMS
     - sha256sum -c SHA256SUMS
     - >

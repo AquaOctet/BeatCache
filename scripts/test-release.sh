@@ -100,6 +100,8 @@ case "$*" in
   if [ "${EMPTY:-}" != "$arch" ]; then
     echo "new $arch" >"$out/App_9.9.9_$arch.deb"
     echo "new $arch" >"$out/App_9.9.9_$processor.AppImage"
+    [ "$arch" = arm64 ] || processor=x86_64
+    [ -n "${NO_RPM:-}" ] || echo "new $arch" >"$out/App-9.9.9-1.$processor.rpm"
   fi
   # Something happens to the checkout during the last build.
   if [ "$arch" = amd64 ]; then
@@ -114,7 +116,11 @@ case "$*" in
     esac
   fi
   ;;
-*"/s/smoke.sh "*) fail_if "smoke-$arch" ;;
+*"ubuntu:24.04 bash /s/smoke.sh App_9.9.9_$arch.deb") fail_if "smoke-$arch" ;;
+*"fedora:45 bash /s/smoke.sh App-9.9.9-1."*.rpm)
+  case "$arch ${!#}" in "arm64 "*.aarch64.rpm | "amd64 "*.x86_64.rpm) ;; *) unexpected "$@" ;; esac
+  fail_if "smoke-rpm-$arch"
+  ;;
 *) unexpected "$@" ;;
 esac
 EOF
@@ -238,18 +244,18 @@ fresh() { # a new checkout, holding installers left over from an earlier build
   echo code >"$work/src/lib.rs"
   printf '%01000000d' 0 >"$work/crates/engine/models/mn10_as.onnx"
   local file
-  for file in arm64.deb aarch64.AppImage amd64.deb amd64.AppImage; do
-    echo stale >"$work/dist-linux/App_9.9.9_$file"
+  for file in _9.9.9_{arm64.deb,aarch64.AppImage,amd64.deb,amd64.AppImage} -9.9.9-1.{aarch64,x86_64}.rpm; do
+    echo stale >"$work/dist-linux/App$file"
   done
   echo good >"$state/head"
   echo good >"$state/origin"
   : >"$state/dirty"
 }
 
-release() { # command, with FAIL, EMPTY, DURING, QUEUED, DAMAGE, VISIBILITY, LEAK and EMAIL passed through
+release() { # command, with FAIL, EMPTY, NO_RPM, DURING, QUEUED, DAMAGE, VISIBILITY, LEAK and EMAIL passed through
   status=0
   env -i PATH="$bin" HOME="$tmp" STATE="$state" \
-    FAIL="${FAIL:-}" EMPTY="${EMPTY:-}" DURING="${DURING:-}" QUEUED="${QUEUED:-}" \
+    FAIL="${FAIL:-}" EMPTY="${EMPTY:-}" NO_RPM="${NO_RPM:-}" DURING="${DURING:-}" QUEUED="${QUEUED:-}" \
     DAMAGE="${DAMAGE:-}" VISIBILITY="${VISIBILITY:-}" LEAK="${LEAK:-}" EMAIL="${EMAIL:-}" \
     "$bin/bash" "$work/scripts/release.sh" "$1" >"$state/output" 2>&1 || status=$?
   if [ -e "$state/unexpected" ]; then
@@ -288,7 +294,7 @@ release build
 check "build succeeds" succeeded
 check "records the commit" [ "$(cat "$work/dist-release/commit" 2>/dev/null)" = good ]
 check "takes the new installers" no_stale_installer
-check "lists five installers" [ "$(wc -l <"$work/dist-release/SHA256SUMS")" -eq 5 ]
+check "lists seven installers" [ "$(wc -l <"$work/dist-release/SHA256SUMS")" -eq 7 ]
 release publish
 check "publish succeeds" succeeded
 check "pushes the tag" says "tag v9.9.9 pushed"
@@ -302,7 +308,7 @@ check "publish fails" failed
 check "nothing is uploaded or tagged" nothing_published
 
 for step in pnpm-install cargo-test tauri-build codesign linux-check \
-  linux-build-arm64 smoke-arm64 linux-build-amd64 smoke-amd64; do
+  linux-build-arm64 smoke-arm64 smoke-rpm-arm64 linux-build-amd64 smoke-amd64 smoke-rpm-amd64; do
   echo "$step fails"
   fresh
   FAIL=$step release build
@@ -327,6 +333,13 @@ for arch in arm64 amd64; do
   check "no commit is recorded" not_recorded
   check "no leftover installer is taken" no_stale_installer
 done
+
+echo "the build writes no .rpm"
+fresh
+NO_RPM=1 release build
+check "build fails" failed
+check "no commit is recorded" not_recorded
+check "no leftover installer is taken" no_stale_installer
 
 for change in newer-main edit revert; do
   echo "the checkout changes during the build: $change"
@@ -360,8 +373,10 @@ check "nothing is uploaded or tagged" nothing_published
 public=$state/public
 installers="beatcache_9.9.9_linux_amd64.AppImage
 beatcache_9.9.9_linux_amd64.deb
+beatcache_9.9.9_linux_amd64.rpm
 beatcache_9.9.9_linux_arm64.AppImage
 beatcache_9.9.9_linux_arm64.deb
+beatcache_9.9.9_linux_arm64.rpm
 beatcache_9.9.9_macos_arm64.dmg"
 released() { [ -e "$public/release.json" ]; }
 not_released() { ! released; }
@@ -534,7 +549,7 @@ check "accepts notes without such a link" succeeded
 echo "two Linux runs share the work volume"
 box=$tmp/box
 mkdir -p "$box/bin" "$box/work" "$box/a/src" "$box/a/out" "$box/b/src" "$box/b/out"
-for tool in bash cat cp find mkdir rm; do
+for tool in bash cat cp find mkdir rm tr; do
   ln -s "$(command -v "$tool")" "$box/bin/$tool"
 done
 if command -v flock >/dev/null; then
@@ -564,12 +579,13 @@ case "$*" in
   echo installing
   [ -z "${GATE:-}" ] || read -r _ <"$GATE"
   ;;
-*"--bundles deb" | *"--bundles appimage")
-  kind=${!#}
-  mkdir -p "$CARGO_TARGET_DIR/release/bundle/$kind"
-  extension=deb
-  [ "$kind" = deb ] || extension=AppImage
-  cat source >"$CARGO_TARGET_DIR/release/bundle/$kind/App.$extension"
+*"--bundles deb,rpm" | *"--bundles appimage")
+  for kind in $(tr , ' ' <<<"${!#}"); do
+    mkdir -p "$CARGO_TARGET_DIR/release/bundle/$kind"
+    extension=$kind
+    [ "$kind" != appimage ] || extension=AppImage
+    cat source >"$CARGO_TARGET_DIR/release/bundle/$kind/App.$extension"
+  done
   ;;
 esac
 EOF
@@ -620,7 +636,8 @@ wait
 exec 3<&- 4<&- 5<&-
 check "the second run succeeds" succeeded
 check "the second run says that it waits" [ "${reached%%:*}" = waiting ]
-check "the first run builds its own source" [ "$(cat "$box/a/out/App.deb")" = "from a" ]
+check "the first run builds its own source" \
+  [ "$(cat "$box/a/out/App.deb" "$box/a/out/App.rpm")" = "$(printf 'from a\nfrom a')" ]
 
 if [ "$failures" != 0 ]; then
   echo "test-release: $failures checks failed" >&2
