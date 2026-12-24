@@ -3,7 +3,7 @@
 // analysis state badge (R22). Multi-select, keyboard preview, and native
 // drag-out once the pointer moves with the button held (KTD8).
 
-import { useCallback, useEffect, useMemo, useRef, type KeyboardEvent, type PointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   rowKey,
@@ -14,7 +14,9 @@ import {
   type SortKey,
 } from "../lib/api";
 import { bpmText } from "../lib/grid";
+import type { ExtraColumn } from "../lib/columns";
 import { useFileDrag, type OnDrag } from "../lib/useFileDrag";
+import Icon from "./Icon";
 
 export interface SampleListProps {
   /**
@@ -47,9 +49,12 @@ export interface SampleListProps {
   onVisibleRange?: (start: number, end: number) => void;
   onCorrect: (sampleId: number, category: string | null) => void;
   onAnalyzeNow: (sampleId: number) => void;
-  onRetrain: () => void;
-  /** A retrain is running (it takes seconds on a large library). */
-  retraining?: boolean;
+  /** Key of the row that is heard. */
+  playingKey?: string | null;
+  /** Columns shown besides the usual ones. */
+  columns?: ExtraColumn[];
+  /** What is filtered by, on the line above the list. */
+  children?: ReactNode;
   onStop: () => void;
   /** Starts the native drag of the rows with these keys; the pointer is moving
    * with the button held. */
@@ -58,7 +63,9 @@ export interface SampleListProps {
   initialRect?: { width: number; height: number };
 }
 
-const ROW_HEIGHT = 28;
+/** The rows are placed by script, so styles.css does not set this. */
+export const ROW_HEIGHT = 38;
+const NO_COLUMNS: ExtraColumn[] = [];
 
 export function formatDuration(s: number | null): string {
   if (s === null) return "";
@@ -98,8 +105,9 @@ export default function SampleList(props: SampleListProps) {
     onVisibleRange,
     onCorrect,
     onAnalyzeNow,
-    onRetrain,
-    retraining,
+    playingKey = null,
+    columns = NO_COLUMNS,
+    children,
     onStop,
     onDrag,
     initialRect,
@@ -188,6 +196,10 @@ export default function SampleList(props: SampleListProps) {
     const toggle = e.metaKey || e.ctrlKey;
     const range = e.shiftKey;
     const key = rowKey(row);
+    if (key === playingKey && target.closest(".row-play")) {
+      onStop();
+      return;
+    }
     const selectOnly = (autoPlay: boolean) => {
       anchorRef.current = { index, row };
       onSelect(new Set([key]), row, autoPlay);
@@ -279,117 +291,88 @@ export default function SampleList(props: SampleListProps) {
     );
   };
 
+  const shows = (id: ExtraColumn) => columns.includes(id);
+  const numbers = columns.filter((id) => id !== "state").length;
+
   // While a refresh is under way a row can briefly stand in two pages.
   const rendered = new Set<string>();
 
   return (
-    <div className="sample-list" role="table" aria-rowcount={rows.length}>
-      <div className="sample-list-head" role="row">
-        <div className="col col-name">{header("name", "Name")}</div>
-        <div className="col col-category">
-          {header("category", "Category")}
-          <button type="button" className="mini" onClick={onRetrain} disabled={retraining} title="Retrain the category head from your corrections now">
-            {retraining ? "Retraining…" : "Retrain now"}
-          </button>
-        </div>
-        <div className="col col-num">{header("bpm", "BPM")}</div>
-        <div className="col col-key">Key</div>
-        <div className="col col-num">{header("duration", "Dur")}</div>
-        <div className="col col-num">{header("loudness", "LUFS")}</div>
-        <div className="col col-num">Bright</div>
-        <div className="col col-state">{header("state", "State")}</div>
+    <div
+      className={`sample-list${columns.length > 0 ? " with-extras" : ""}`}
+      role="table"
+      aria-rowcount={rows.length}
+      style={{
+        "--list-state": shows("state") ? "150px" : "",
+        "--list-more": "52px ".repeat(numbers),
+        "--list-width": columns.length > 0 ? `${395 + (shows("state") ? 155 : 0) + numbers * 57}px` : "0",
+      } as CSSProperties}
+    >
+      <div className="list-bar">
+        {children}
+        <span className="sample-list-count">
+          {total.toLocaleString("en-US")} samples
+          {selected.size > 1 ? ` · ${selected.size.toLocaleString("en-US")} selected` : ""}
+          {selecting ? " · selecting…" : ""}
+        </span>
       </div>
-      <div
-        ref={parentRef}
-        className="sample-list-body"
-        tabIndex={0}
-        onKeyDown={handleKeyDown}
-        aria-label="Samples"
-        data-testid="sample-list-body"
-      >
-        {rows.length === 0 ? (
-          <div className="empty">{loading ? "Loading…" : "No samples match this scope and filter."}</div>
-        ) : (
-          <div style={{ height: virtualizer.getTotalSize(), position: "relative", width: "100%" }}>
-            {virtualItems.map((item) => {
-              const row = rows[item.index];
-              if (!row) {
-                return (
-                  <div
-                    key={`pending-${item.index}`}
-                    role="row"
-                    data-index={item.index}
-                    className="sample-row pending"
-                    style={{
-                      position: "absolute",
-                      top: 0,
-                      left: 0,
-                      width: "100%",
-                      height: item.size,
-                      transform: `translateY(${item.start}px)`,
-                    }}
-                  >
-                    <div className="col col-name muted">…</div>
-                  </div>
-                );
-              }
-              const key = rowKey(row);
-              const reactKey = rendered.has(key) ? `${key}#${item.index}` : key;
-              rendered.add(key);
-              const isSelected = selected.has(key);
-              const uncertain = row.state === "analyzed" && row.category === null;
-              const { tempo } = withChoice(row);
-              return (
-                <div
-                  key={reactKey}
-                  role="row"
-                  data-index={item.index}
-                  aria-selected={isSelected}
-                  className={`sample-row state-${row.state}${isSelected ? " selected" : ""}${
-                    key === focusedKey ? " focused" : ""
-                  }`}
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    width: "100%",
-                    height: item.size,
-                    transform: `translateY(${item.start}px)`,
-                  }}
-                  onPointerDown={handlePointerDown(item.index)}
-                >
-                  <div className="col col-name" title={row.relPath}>
-                    {row.name}
-                  </div>
-                  <div className="col col-category">
-                    {uncertain && <span className="badge badge-uncertain">uncertain</span>}
-                    {row.state === "analyzed" || uncertain ? (
-                      <select
-                        aria-label={`Category for ${row.name}`}
-                        value={row.category ?? ""}
-                        onChange={(e) => onCorrect(row.sampleId, e.target.value === "" ? null : e.target.value)}
-                        onPointerDown={(e) => e.stopPropagation()}
-                      >
-                        <option value="">{uncertain ? "—" : categoryName(categories, row.category)}</option>
-                        {categories.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.name}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <span className="muted">{categoryName(categories, row.category)}</span>
-                    )}
-                    {row.isLoop ? <span className="badge badge-loop">loop</span> : null}
-                  </div>
-                  <div className="col col-num">{tempo && bpmText(tempo.bpm)}</div>
-                  <div className="col col-key">{row.key ?? ""}</div>
-                  <div className="col col-num">{formatDuration(row.duration)}</div>
-                  <div className="col col-num">{formatNumber(row.loudnessLufs, 1)}</div>
-                  <div className="col col-num">{formatNumber(row.brightness)}</div>
-                  <div className="col col-state">
-                    {row.state !== "analyzed" && <span className={`badge badge-${row.state}`}>{row.state}</span>}
-                    {(row.state === "waiting" || row.state === "failed") && (
+      <div className="list-table">
+        <div className="sample-list-head" role="row">
+          <div className="col" />
+          <div className="col col-name">{header("name", "Name")}</div>
+          <div className="col col-category">{header("category", "Category")}</div>
+          {shows("state") && <div className="col col-state">{header("state", "State")}</div>}
+          <div className="col col-num">{header("bpm", "BPM")}</div>
+          <div className="col col-num">Key</div>
+          <div className="col col-num">{header("duration", "Length")}</div>
+          {shows("loudness") && <div className="col col-num">{header("loudness", "LUFS")}</div>}
+          {shows("brightness") && <div className="col col-num">Bright</div>}
+        </div>
+        <div
+          ref={parentRef}
+          className="sample-list-body"
+          tabIndex={0}
+          onKeyDown={handleKeyDown}
+          aria-label="Samples"
+          data-testid="sample-list-body"
+        >
+          {rows.length === 0 ? (
+            <div className="empty">{loading ? "Loading…" : "No samples match this scope and filter."}</div>
+          ) : (
+            <div style={{ height: virtualizer.getTotalSize(), position: "relative", width: "100%" }}>
+              {virtualItems.map((item) => {
+                const row = rows[item.index];
+                if (!row) {
+                  return (
+                    <div
+                      key={`pending-${item.index}`}
+                      role="row"
+                      data-index={item.index}
+                      className="sample-row pending"
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        height: item.size,
+                        transform: `translateY(${item.start}px)`,
+                      }}
+                    >
+                      <div className="col col-name muted">…</div>
+                    </div>
+                  );
+                }
+                const key = rowKey(row);
+                const reactKey = rendered.has(key) ? `${key}#${item.index}` : key;
+                rendered.add(key);
+                const isSelected = selected.has(key);
+                const uncertain = row.state === "analyzed" && row.category === null;
+                const { tempo } = withChoice(row);
+                const isPlaying = key === playingKey;
+                const state = row.state !== "analyzed" && (
+                  <>
+                    <span className={`badge badge-${row.state}`}>{row.state}</span>
+                    {row.state !== "missing" && (
                       <button
                         type="button"
                         className="mini"
@@ -399,17 +382,68 @@ export default function SampleList(props: SampleListProps) {
                         analyze now
                       </button>
                     )}
+                  </>
+                );
+                return (
+                  <div
+                    key={reactKey}
+                    role="row"
+                    data-index={item.index}
+                    aria-selected={isSelected}
+                    className={`sample-row state-${row.state}${isSelected ? " selected" : ""}${
+                      key === focusedKey ? " focused" : ""
+                    }${isPlaying ? " playing" : ""}`}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      height: item.size,
+                      transform: `translateY(${item.start}px)`,
+                    }}
+                    onPointerDown={handlePointerDown(item.index)}
+                  >
+                    <div className="col row-play">
+                      <Icon name={isPlaying ? "stop" : "play"} />
+                    </div>
+                    <div className="col col-name" title={row.relPath}>
+                      {row.name}
+                    </div>
+                    <div className="col col-category">
+                      {!shows("state") && state}
+                      {row.state === "analyzed" ? (
+                        <select
+                          className={uncertain ? "uncertain" : undefined}
+                          aria-label={`Category for ${row.name}`}
+                          title="Change the category"
+                          value={row.category ?? ""}
+                          onChange={(e) => onCorrect(row.sampleId, e.target.value === "" ? null : e.target.value)}
+                          onPointerDown={(e) => e.stopPropagation()}
+                        >
+                          <option value="">{uncertain ? "uncertain" : categoryName(categories, row.category)}</option>
+                          {categories.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="muted">{categoryName(categories, row.category)}</span>
+                      )}
+                      {row.isLoop && <Icon name="loop" size={14} label="Loop" />}
+                    </div>
+                    {shows("state") && <div className="col col-state">{state}</div>}
+                    <div className="col col-num col-bpm">{tempo && bpmText(tempo.bpm)}</div>
+                    <div className="col col-num">{row.key ?? ""}</div>
+                    <div className="col col-num">{formatDuration(row.duration)}</div>
+                    {shows("loudness") && <div className="col col-num">{formatNumber(row.loudnessLufs, 1)}</div>}
+                    {shows("brightness") && <div className="col col-num">{formatNumber(row.brightness)}</div>}
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-      <div className="sample-list-foot">
-        {total.toLocaleString("en-US")} samples
-        {selected.size > 1 ? ` · ${selected.size.toLocaleString("en-US")} selected` : ""}
-        {selecting ? " · selecting…" : ""}
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

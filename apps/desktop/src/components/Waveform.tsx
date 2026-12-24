@@ -29,6 +29,7 @@ import {
 } from "../lib/grid";
 import { useActiveTheme } from "../lib/theme";
 import { useStored } from "../lib/useStored";
+import Icon from "./Icon";
 
 /** What the playhead follows. */
 export interface Playback {
@@ -54,10 +55,13 @@ export interface WaveformProps {
   onStop: () => void;
   /** Null goes back to the automatic tempo. */
   onCorrectBpm?: (sampleId: number, bpm: number | null) => void;
-  /** A second row of controls. */
+  /** Beside the length and tempo of the sample. */
+  note?: ReactNode;
+  /** More controls, at the end. */
   children?: ReactNode;
 }
 
+/** Where there is no layout to measure. */
 const HEIGHT = 96;
 /** The strip above the waveform with the bar numbers or seconds. */
 const RULER = 14;
@@ -88,14 +92,14 @@ const parseSnap = (stored: string | null) => stored !== "false";
 
 const KINDS = ["sub", "beat", "bar"] as const;
 
-const Grid = memo(function Grid({ lines, width }: { lines: GridLine[]; width: number }) {
+const Grid = memo(function Grid({ lines, width, height }: { lines: GridLine[]; width: number; height: number }) {
   return (
     <svg className="waveform-grid" aria-hidden="true">
       {KINDS.map((kind) => {
         const d = lines
           .filter((l) => l.kind === kind)
           // Labelled lines reach into the ruler.
-          .map((l) => `M${(l.at * width + 0.5).toFixed(2)} ${l.label ? 0 : RULER}V${RULER + HEIGHT}`)
+          .map((l) => `M${(l.at * width + 0.5).toFixed(2)} ${l.label ? 0 : RULER}V${RULER + height}`)
           .join("");
         return d && <path key={kind} className={`grid-${kind}`} d={d} />;
       })}
@@ -130,6 +134,7 @@ export default function Waveform({
   onPlay,
   onStop,
   onCorrectBpm,
+  note,
   children,
 }: WaveformProps) {
   const trackRef = useRef<HTMLDivElement>(null);
@@ -139,6 +144,7 @@ export default function Waveform({
   const [peaks, setPeaks] = useState<[number, number][] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [width, setWidth] = useState(0);
+  const [height, setHeight] = useState(HEIGHT);
   const [choice, setChoice] = useStored("player.grid", parseGrid);
   const [snapping, setSnapping] = useStored("player.snap", parseSnap);
 
@@ -152,7 +158,10 @@ export default function Waveform({
   useLayoutEffect(() => {
     const track = trackRef.current;
     if (!track) return;
-    const measure = () => setWidth(track.clientWidth);
+    const measure = () => {
+      setWidth(track.clientWidth);
+      setHeight(canvasRef.current?.clientHeight || HEIGHT);
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(track);
@@ -187,13 +196,13 @@ export default function Waveform({
     const width = Math.max(1, canvas.clientWidth);
     const dpr = window.devicePixelRatio || 1;
     canvas.width = Math.floor(width * dpr);
-    canvas.height = Math.floor(HEIGHT * dpr);
+    canvas.height = Math.floor(height * dpr);
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, width, HEIGHT);
+    ctx.clearRect(0, 0, width, height);
     if (!peaks || peaks.length === 0) return;
-    const mid = HEIGHT / 2;
+    const mid = height / 2;
     ctx.fillStyle = getComputedStyle(canvas).getPropertyValue(playing ? "--waveform-playing" : "--waveform").trim();
     const step = width / peaks.length;
     for (let i = 0; i < peaks.length; i++) {
@@ -202,7 +211,7 @@ export default function Waveform({
       const bottom = mid - Math.min(0, min) * mid;
       ctx.fillRect(i * step, top, Math.max(1, step), Math.max(1, bottom - top));
     }
-  }, [peaks, playing, theme, width]);
+  }, [peaks, playing, theme, width, height]);
 
   // The playhead is a positioned element moved on animation frames, so the
   // canvas is not redrawn while audio plays. Its position is estimated from
@@ -269,66 +278,78 @@ export default function Waveform({
 
   return (
     <div className="waveform">
-      <div className="waveform-controls">
-        <button type="button" disabled={sample === null} onClick={() => sample && onPlay(sample.sampleId)} aria-label="Play">
-          ▶<span className="wide-only"> Play</span>
+      <div className="player-row">
+        <button
+          type="button"
+          className="play-button"
+          disabled={sample === null}
+          onClick={() => (playing ? onStop() : sample && onPlay(sample.sampleId))}
+          aria-label={playing ? "Stop" : "Play"}
+        >
+          <Icon name={playing ? "stop" : "play"} size={20} />
         </button>
-        <button type="button" disabled={!playing} onClick={onStop} aria-label="Stop">
-          ■<span className="wide-only"> Stop</span>
-        </button>
-        <span className="waveform-name" title={sample?.relPath ?? ""}>
-          {sample ? sample.name : "Select a sample to preview"}
-        </span>
-        {error && (
-          <span className="error-text" title={error}>
-            {error}
+        <div className="player-title">
+          <span className="waveform-name" title={sample?.relPath ?? ""}>
+            {sample ? sample.name : "Select a sample to preview"}
           </span>
-        )}
-        <Info duration={duration} bars={bars} tempo={tempo} />
-        <span className="timing-controls">
-          {/* Left of the others, which must not move under the pointer. */}
-          {tempo?.source === "you" && (
-            <button
-              type="button"
-              className="mini"
-              aria-label="Reset tempo"
-              title="Back to the automatic tempo"
-              onClick={(e) => {
-                // This button goes away.
-                if (document.activeElement === e.currentTarget) halveRef.current?.focus();
-                if (sample) onCorrectBpm?.(sample.sampleId, null);
-              }}
-            >
-              <span className="reset-text">Reset</span>
-              <span className="reset-icon">↺</span>
-            </button>
-          )}
-          <span className="tempo-buttons">
-            {tempoButton("÷2", "Halve tempo", 0.5, halveRef)}
-            {tempoButton("×2", "Double tempo", 2)}
+          <span className="player-facts">
+            {error && (
+              <span className="error-text" title={error}>
+                {error}
+              </span>
+            )}
+            <Info duration={duration} bars={bars} tempo={tempo} />
+            {note}
           </span>
-          <select
-            className="grid-select"
-            aria-label="Grid"
-            title="Grid"
-            value={choice}
-            disabled={bars === null}
-            onChange={(e) => setChoice(parseGrid(e.target.value))}
-          >
-            <option value="auto">Auto</option>
-            {DIVISIONS.map((d) => (
-              <option key={d} value={d}>
-                1/{d}
-              </option>
-            ))}
-          </select>
-          <label className="toggle" title="Play from the nearest grid line">
-            <input type="checkbox" checked={snapping} disabled={bars === null} onChange={(e) => setSnapping(e.target.checked)} />
-            Snap
-          </label>
-        </span>
+        </div>
+        <div className="player-controls">
+          <span className="control-group timing-controls">
+            {/* Left of the others, which must not move under the pointer. */}
+            {tempo?.source === "you" && (
+              <button
+                type="button"
+                className="mini"
+                aria-label="Reset tempo"
+                title="Back to the automatic tempo"
+                onClick={(e) => {
+                  // This button goes away.
+                  if (document.activeElement === e.currentTarget) halveRef.current?.focus();
+                  if (sample) onCorrectBpm?.(sample.sampleId, null);
+                }}
+              >
+                Reset
+              </button>
+            )}
+            <span className="tempo-buttons">
+              {tempoButton("÷2", "Halve tempo", 0.5, halveRef)}
+              {tempoButton("×2", "Double tempo", 2)}
+            </span>
+            <label className="grid-label">
+              <span>Grid</span>
+              <select
+                className="grid-select"
+                aria-label="Grid"
+                title="Grid"
+                value={choice}
+                disabled={bars === null}
+                onChange={(e) => setChoice(parseGrid(e.target.value))}
+              >
+                <option value="auto">Auto</option>
+                {DIVISIONS.map((d) => (
+                  <option key={d} value={d}>
+                    1/{d}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="toggle" title="Play from the nearest grid line">
+              <input type="checkbox" checked={snapping} disabled={bars === null} onChange={(e) => setSnapping(e.target.checked)} />
+              Snap
+            </label>
+          </span>
+          {children}
+        </div>
       </div>
-      {children}
       <div
         ref={trackRef}
         className={`waveform-track${sample ? " seekable" : ""}`}
@@ -337,8 +358,8 @@ export default function Waveform({
         title={sample ? "Click to play from here" : undefined}
         data-testid="waveform-track"
       >
-        <canvas ref={canvasRef} className="waveform-canvas" style={{ height: HEIGHT }} />
-        <Grid lines={lines} width={width} />
+        <canvas ref={canvasRef} className="waveform-canvas" />
+        <Grid lines={lines} width={width} height={height} />
         <div ref={headRef} className="waveform-playhead" style={{ display: "none" }} />
       </div>
     </div>

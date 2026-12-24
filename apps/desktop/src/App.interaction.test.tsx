@@ -6,6 +6,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import capability from "../src-tauri/capabilities/default.json";
 import App from "./App";
+import { ROW_HEIGHT } from "./components/SampleList";
 import type { ProgressEvent, SampleRow, Tempo } from "./lib/api";
 
 type Args = Record<string, any>;
@@ -280,7 +281,7 @@ describe("scrolling (DESKTOP-05)", () => {
     listing = many(2000);
     render(<App />);
     click(await row(name(3)));
-    scrollList(250 * 28);
+    scrollList(250 * ROW_HEIGHT);
     await row(name(250));
     listing = [sample(9999, "new.wav"), ...listing];
     emit({ kind: "scan", events: [{ type: "changed", roots: [1], files: 1 }] });
@@ -289,7 +290,7 @@ describe("scrolling (DESKTOP-05)", () => {
       () => expect(list().querySelector("[data-index='252'] .col-name")?.textContent).toBe(name(251)),
       { timeout: 4000 },
     );
-    expect(list().scrollTop).toBe(250 * 28);
+    expect(list().scrollTop).toBe(250 * ROW_HEIGHT);
   });
 
   it("follows the arrow keys", async () => {
@@ -366,7 +367,7 @@ describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
     listing = many(30_000);
     render(<App />);
     click(await row(name(0)));
-    scrollList(to * 28);
+    scrollList(to * ROW_HEIGHT);
     click(await row(name(to)), { shiftKey: true });
   };
 
@@ -392,7 +393,7 @@ describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
     listing = many(30_000);
     render(<App />);
     click(await row(name(0)));
-    scrollList(1500 * 28);
+    scrollList(1500 * ROW_HEIGHT);
     const end = await row(name(1500));
     press(end, { shiftKey: true });
     move();
@@ -408,7 +409,7 @@ describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
       listing = [...many(3000), sample(8000, "Drums/z.wav")];
       render(<App />);
       click(await row(name(0)));
-      scrollList(1500 * 28);
+      scrollList(1500 * ROW_HEIGHT);
       click(await row(name(1500)), { shiftKey: true });
       await waitFor(() => expect(pending).toHaveLength(1));
       return () => act(async () => pending.forEach((done) => done()));
@@ -521,7 +522,7 @@ describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
   /** Scrolls through the first `n` rows, so that all of them are loaded. */
   const loadRows = async (n: number) => {
     for (let i = 0; i < n; i += 200) {
-      scrollList(i * 28);
+      scrollList(i * ROW_HEIGHT);
       await row(name(i));
     }
   };
@@ -543,7 +544,7 @@ describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
     changed();
     click(end, { shiftKey: true });
     await screen.findByText(/1,001 selected/);
-    scrollList(995 * 28);
+    scrollList(995 * ROW_HEIGHT);
     expect(await dragged(await row(name(1200)))).toEqual(listing.slice(0, 1001).map((r) => r.relPath));
   });
 
@@ -588,7 +589,7 @@ describe("Shift ranges over rows that are not loaded (DESKTOP-08)", () => {
 
 describe("a selected file that leaves the listing", () => {
   const later = { timeout: 3000 };
-  const footer = () => document.querySelector(".sample-list-foot")?.textContent;
+  const footer = () => document.querySelector(".sample-list-count")?.textContent;
   const changed = () => emit({ kind: "scan", events: [{ type: "changed", roots: [1], files: 1 }] });
   const drop = (...names: string[]) => (listing = listing.filter((r) => !names.includes(r.relPath)));
   const selectRange = async (from: string, to: string) => {
@@ -679,7 +680,7 @@ describe("a selected file that leaves the listing", () => {
     render(<App />);
     click(await row(name(0)));
     click(await row(name(3)), { ctrlKey: true });
-    scrollList(1500 * 28);
+    scrollList(1500 * ROW_HEIGHT);
     click(await row(name(1500)), { shiftKey: true });
     await waitFor(() => expect(pending).toHaveLength(1));
     // The row is in the answer, which was read before it went.
@@ -701,7 +702,7 @@ describe("a selected file that leaves the listing", () => {
     listing = many(3000);
     render(<App />);
     await row(name(0));
-    scrollList(1500 * 28);
+    scrollList(1500 * ROW_HEIGHT);
     await row(name(1500));
     drop(name(3));
     changed();
@@ -830,7 +831,8 @@ describe("retraining that cannot proceed", () => {
   it("says why next to the button, until it works", async () => {
     answers.retrain = () => Promise.reject("retraining needs examples from at least two categories: set one");
     render(<App />);
-    fireEvent.click(await screen.findByRole("button", { name: "Retrain now" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retrain now" }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Retraining needs examples from at least two categories: set one");
     expect(alert.closest("main")).not.toBeNull();
@@ -998,6 +1000,7 @@ describe("key filter (DESKTOP-24)", () => {
   it("filters by major and minor keys together", async () => {
     render(<App />);
     await screen.findByText("Drums");
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
     const keys = within(screen.getByRole("group", { name: "Keys" }));
     fireEvent.click(keys.getByRole("button", { name: "C" }));
     fireEvent.click(keys.getByRole("button", { name: "minor" }));
@@ -1005,6 +1008,61 @@ describe("key filter (DESKTOP-24)", () => {
     await waitFor(() => expect(callsOf("search").at(-1)?.filter.keys).toEqual(["C", "F#m"]));
     // The major selection is still visible from the minor keys.
     expect(keys.getByRole("button", { name: "major" })).toHaveAttribute("title", "Show major keys (filtering by C)");
+  });
+});
+
+describe("filters above the list", () => {
+  const lastFilter = () => callsOf("search").at(-1)?.filter;
+  const button = (name: string) => screen.getByRole("button", { name });
+
+  it("show what is set in the panel, take it back one by one, and open the panel again", async () => {
+    render(<App />);
+    await screen.findByText("Drums");
+    fireEvent.click(button("Filters"));
+    fireEvent.change(screen.getByLabelText("BPM min"), { target: { value: "120" } });
+    fireEvent.change(screen.getByLabelText("BPM max"), { target: { value: "135" } });
+    fireEvent.click(button("One-shots"));
+    expect(button("Filters 2")).toBeInTheDocument();
+    await waitFor(() => expect(lastFilter()).toMatchObject({ bpm: [120, 135], isLoop: false }));
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(button("Remove One-shots"));
+    await waitFor(() => expect(lastFilter()).toMatchObject({ bpm: [120, 135], isLoop: null }));
+    fireEvent.click(button("BPM 120 to 135"));
+    expect(screen.getByLabelText("BPM min")).toHaveValue(120);
+    fireEvent.click(button("Clear filters"));
+    await waitFor(() => expect(lastFilter()).toMatchObject({ bpm: null }));
+    expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
+  });
+
+  it("have a chip for all loops, which All turns off", async () => {
+    render(<App />);
+    await screen.findByText("Drums");
+    const chips = within(screen.getByRole("group", { name: "Categories" }));
+    const chip = (name: string) => chips.getByRole("button", { name });
+    fireEvent.click(chip("Loops"));
+    await waitFor(() => expect(lastFilter()?.isLoop).toBe(true));
+    expect(chip("All")).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(chip("All"));
+    await waitFor(() => expect(lastFilter()?.isLoop).toBe(null));
+    expect(chip("All")).toHaveAttribute("aria-pressed", "true");
+  });
+});
+
+describe("extra columns", () => {
+  it("are off at first, and sorting falls back when theirs goes away", async () => {
+    render(<App />);
+    await screen.findByText("Drums");
+    expect(screen.queryByRole("button", { name: "LUFS" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const loudness = screen.getByRole("checkbox", { name: "Loudness" });
+    fireEvent.click(loudness);
+    fireEvent.click(screen.getByRole("button", { name: "LUFS" }));
+    await waitFor(() => expect(callsOf("search").at(-1)?.sort.key).toBe("loudness"));
+    fireEvent.click(loudness);
+    await waitFor(() => expect(callsOf("search").at(-1)?.sort.key).toBe("path"));
+    expect(screen.queryByRole("button", { name: "LUFS" })).toBeNull();
   });
 });
 
@@ -1129,7 +1187,7 @@ describe("tempo of the shown loop", () => {
   });
 
   /** The BPM column, row by row. */
-  const bpms = () => [...list().querySelectorAll(".sample-row .col-num:nth-child(3)")].map((c) => c.textContent);
+  const bpms = () => [...list().querySelectorAll(".sample-row .col-bpm")].map((c) => c.textContent);
   const loads = () => ["search", "folder_tree", "listing_gone"].map((cmd) => callsOf(cmd).length);
   /** Longer than a refresh of the list waits. */
   const settle = () => act(() => new Promise((r) => setTimeout(r, 2200)));
@@ -1225,6 +1283,7 @@ describe("tempo of the shown loop", () => {
 
   it("keeps the shown loop when a choice takes it out of a BPM filter", async () => {
     render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
     fireEvent.change(screen.getByLabelText("BPM max"), { target: { value: "130" } });
     await waitFor(() => expect(callsOf("search").at(-1)?.filter.bpm).toEqual([0, 130]));
     click(await row("a 120bpm.wav"));

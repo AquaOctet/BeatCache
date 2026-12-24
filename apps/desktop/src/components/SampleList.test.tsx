@@ -46,7 +46,6 @@ const baseProps = {
   onDrag: () => Promise.resolve(),
   onCorrect: noop,
   onAnalyzeNow: noop,
-  onRetrain: noop,
   onStop: noop,
   withChoice: (row: SampleRow) => row,
 };
@@ -135,6 +134,22 @@ describe("SampleList", () => {
     expect(shown.map((r) => r.querySelector(".col-num")?.textContent)).toEqual(["130", "92.5", "46.3", ""]);
   });
 
+  it("stops from the row that is heard, and only from its button", () => {
+    const [onStop, onSelect] = [vi.fn(), vi.fn()];
+    const rows = makeRows(2);
+    render(
+      <SampleList {...baseProps} rows={rows} total={2} playingKey={rowKey(rows[0])} onStop={onStop} onSelect={onSelect} initialRect={{ width: 900, height: 300 }} />,
+    );
+    const [first, second] = screen.getAllByRole("row").filter((r) => r.dataset.index !== undefined);
+    fireEvent.pointerDown(first.querySelector(".row-play") as Element, { button: 0 });
+    expect(onStop).toHaveBeenCalledTimes(1);
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.pointerDown(second.querySelector(".row-play") as Element, { button: 0 });
+    fireEvent.pointerDown(first.querySelector(".col-name") as Element, { button: 0 });
+    expect(onStop).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledTimes(2);
+  });
+
   it("shows an uncertain badge distinct from the waiting state badge", () => {
     const rows = makeRows(2);
     // row 0 is waiting (no category); make row 1 analyzed but uncertain.
@@ -145,7 +160,6 @@ describe("SampleList", () => {
     expect(first[0]).not.toHaveTextContent("uncertain");
     expect(first[1]).toHaveTextContent("uncertain");
     expect(first[1]).not.toHaveTextContent("waiting");
-    expect(screen.getByRole("button", { name: /retrain now/i })).toBeInTheDocument();
   });
 
   it("goes on from where the focused row was when it moves out of the loaded rows", () => {

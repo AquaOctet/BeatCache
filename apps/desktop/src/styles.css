@@ -1,6 +1,6 @@
 :root {
   font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.4;
 }
 
@@ -27,8 +27,8 @@ select {
 button {
   background: var(--raised);
   border: 1px solid var(--control-border);
-  border-radius: 4px;
-  padding: 2px 8px;
+  border-radius: 7px;
+  padding: 3px 10px;
   cursor: pointer;
 }
 button:hover:not(:disabled, [aria-disabled="true"]) {
@@ -40,9 +40,9 @@ button[aria-disabled="true"] {
   cursor: default;
 }
 button.mini {
-  padding: 0 6px;
-  font-size: 11px;
-  line-height: 18px;
+  padding: 0 7px;
+  font-size: 12px;
+  line-height: 20px;
 }
 button.mini.danger {
   color: var(--danger);
@@ -51,8 +51,8 @@ input,
 select {
   background: var(--field);
   border: 1px solid var(--control-border);
-  border-radius: 4px;
-  padding: 2px 6px;
+  border-radius: 7px;
+  padding: 3px 8px;
   accent-color: var(--accent);
 }
 /* Drawn here, arrow included: Linux would paint its own grey menus, whatever
@@ -78,16 +78,249 @@ select {
   outline-offset: 1px;
 }
 
+.icon {
+  flex: none;
+  display: block;
+}
+button.quiet {
+  background: none;
+  border-color: transparent;
+  color: var(--muted);
+}
+button.quiet:hover:not(:disabled) {
+  color: var(--fg);
+}
+h2,
+h3 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
 .app {
   display: grid;
   /* The side panels give way between 1200 and 900 px. */
-  grid-template-columns: clamp(170px, 30vw - 100px, 260px) minmax(0, 1fr) clamp(210px, 23.333vw, 280px);
-  grid-template-rows: 1fr auto;
+  grid-template-columns: clamp(170px, 30vw - 100px, 240px) minmax(0, 1fr) clamp(200px, 24vw, 290px);
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
   grid-template-areas:
+    "top top top"
     "tree center similar"
+    "player player player"
     "progress progress progress";
   height: 100%;
   overflow: hidden;
+}
+
+/* ---- top bar ---- */
+.top-bar {
+  grid-area: top;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  /* The search begins about where the list does. */
+  min-width: clamp(140px, 30vw - 126px, 214px);
+  font-size: 17px;
+}
+.brand img {
+  width: 34px;
+  height: 34px;
+}
+.search {
+  position: relative;
+  flex: 1;
+  min-width: 80px;
+}
+.search .icon {
+  position: absolute;
+  left: 12px;
+  top: 10px;
+  color: var(--muted);
+  pointer-events: none;
+}
+.search input {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px 0 36px;
+  border-radius: 9px;
+}
+.top-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 9px;
+}
+.count {
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 20px;
+}
+.menu {
+  position: relative;
+  flex: none;
+}
+.popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 5;
+  display: grid;
+  gap: 14px;
+  max-height: calc(100vh - 80px);
+  overflow: auto;
+  padding: 16px;
+  background: var(--panel);
+  border: 1px solid var(--control-border);
+  border-radius: 12px;
+  box-shadow: 0 8px 28px var(--bg);
+  white-space: normal;
+}
+.popover:focus {
+  outline: none;
+}
+
+/* ---- filters panel ---- */
+.filter-panel {
+  width: 400px;
+}
+.filter-line {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+.filter-line[aria-label="Keys"] {
+  align-items: start;
+}
+.filter-label {
+  color: var(--muted);
+}
+.keys {
+  display: grid;
+  gap: 8px;
+}
+.key-grid {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 6px;
+}
+.key-grid .chip {
+  padding: 3px 0;
+}
+.range {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+}
+.range input {
+  width: 84px;
+  height: 30px;
+  color: var(--fg);
+}
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* A choice of a few, side by side. */
+.segments {
+  display: flex;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--field);
+}
+.segments button {
+  flex: 1;
+  border: none;
+  background: none;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.segments button:hover:not(:disabled) {
+  color: var(--fg);
+}
+.segments button.active {
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+/* Some keys of this mode are on, also while the other mode is shown. */
+.segments .has-keys {
+  text-decoration: underline;
+}
+
+/* ---- settings panel ---- */
+.settings-menu {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.settings-menu > .top-button {
+  padding: 0 9px;
+}
+.settings-panel {
+  width: 360px;
+}
+.settings-panel section {
+  display: grid;
+  gap: 8px;
+}
+.settings-panel section + section {
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.settings-panel label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.settings-panel p {
+  margin: 0;
+  font-size: 12px;
+}
+.toggles {
+  display: flex;
+  gap: 16px;
+}
+.theme-menu,
+.setting-line {
+  justify-content: space-between;
+}
+.theme-menu select {
+  width: 170px;
+  height: 30px;
+}
+.setting-line,
+.update-result {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.setting-line button,
+.update-result button {
+  flex: none;
+}
+.update-address {
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 /* ---- folder tree ---- */
@@ -102,8 +335,7 @@ select {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 8px;
-  border-bottom: 1px solid var(--border);
+  padding: 12px 8px 6px 14px;
   position: sticky;
   top: 0;
   background: var(--panel);
@@ -118,8 +350,10 @@ select {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
-  min-height: 24px;
+  margin: 0 6px;
+  padding: 3px 8px;
+  min-height: 31px;
+  border-radius: 8px;
   white-space: nowrap;
 }
 .tree-row:hover {
@@ -127,20 +361,12 @@ select {
 }
 .tree-row.active {
   background: var(--selection);
-  box-shadow: inset 3px 0 0 var(--accent);
 }
 .tree-label {
   cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   flex: 1;
-}
-.tree-label.all {
-  font-weight: 600;
-}
-.tree-label.all.active {
-  color: var(--accent);
-  text-decoration: underline;
 }
 .root-row .tree-label {
   font-weight: 600;
@@ -155,10 +381,16 @@ select {
 .root-row:hover .root-actions {
   display: inline-flex;
 }
+.root-row:hover .root-count {
+  display: none;
+}
+.icon-button {
+  padding: 4px;
+}
 .disclosure {
   border: none;
   background: none;
-  padding: 0 2px;
+  padding: 2px 0;
   width: 16px;
   color: var(--muted);
 }
@@ -190,10 +422,6 @@ select {
   color: var(--badge-missing);
   border-style: dashed;
 }
-.badge-uncertain {
-  color: var(--badge-uncertain);
-  margin-right: 4px;
-}
 /* Counts in the tree have no word in them, so a sign says what they count. */
 .counts .badge-waiting::before {
   content: "… ";
@@ -207,11 +435,6 @@ select {
 .badge-offline {
   color: var(--danger);
 }
-.badge-loop {
-  color: var(--badge-loop);
-  margin-left: 4px;
-}
-
 .banner {
   margin: 6px 8px;
   padding: 6px 8px;
@@ -255,90 +478,30 @@ select {
   min-height: 0;
 }
 
-.filter-bar {
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--border);
-  background: var(--panel);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.filter-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.text-search {
-  min-width: 220px;
-  flex: 1;
-}
 .chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px;
+  padding: 12px 16px 4px;
 }
 .chip {
-  padding: 1px 8px;
-  border-radius: 10px;
-  font-size: 12px;
-}
-.chip.small {
-  padding: 0 6px;
-  font-size: 11px;
-}
-/* One width for "C" and "C#m": switching modes must not move the list. */
-.keys .chip {
-  min-width: 32px;
-  padding: 0 2px;
-  text-align: center;
+  flex: none;
+  padding: 3px 11px;
+  border-color: transparent;
+  border-radius: 14px;
+  font-size: 13px;
+  white-space: nowrap;
 }
 .chip.on {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--on-accent);
-}
-.key-modes,
-.modes {
-  display: inline-flex;
-}
-.key-modes .mini {
-  line-height: 14px;
-}
-.key-modes .active,
-.modes .active {
-  background: var(--selection);
-  border-color: var(--accent);
-  box-shadow: inset 0 -2px 0 var(--accent);
-}
-/* Some keys of this mode are on, also while the other mode is shown. */
-.key-modes .has-keys {
-  color: var(--accent);
   font-weight: 600;
-  text-decoration: underline;
 }
-.range {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 12px;
-  color: var(--muted);
-}
-.range input {
-  width: 64px;
-}
-.toggle,
-.loop-select {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 12px;
-}
-.summary {
-  margin-left: auto;
-  color: var(--muted);
-  font-size: 12px;
-  white-space: nowrap;
+.chip-divider {
+  width: 1px;
+  margin: 4px 2px;
+  background: var(--border);
 }
 
 /* ---- sample list ---- */
@@ -348,22 +511,90 @@ select {
   flex-direction: column;
   min-height: 0;
 }
+/* What is filtered by, and how much is left. */
+.list-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 36px;
+  padding: 4px 16px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.filter-tag {
+  display: inline-flex;
+  border: 1px solid var(--control-border);
+  border-radius: 7px;
+  color: var(--fg);
+}
+.filter-tag button {
+  padding: 1px 4px 1px 9px;
+  border: none;
+  background: none;
+}
+.filter-tag button + button {
+  padding: 1px 7px 1px 4px;
+}
+.filter-tag button:hover {
+  color: var(--accent);
+}
+.summary {
+  margin-left: auto;
+}
+.sample-list {
+  container-type: inline-size;
+  --list-category: 150px;
+  --list-number: 56px;
+}
 .sample-list-head,
 .sample-row {
   display: grid;
-  grid-template-columns: minmax(120px, 2fr) minmax(150px, 1fr) 40px 40px 50px 46px 46px minmax(60px, 120px);
+  grid-template-columns:
+    20px minmax(90px, 1fr) var(--list-category) var(--list-state,) var(--list-number) 48px var(--list-number)
+    var(--list-more,);
   align-items: center;
-  gap: 6px;
-  padding: 0 8px;
+  gap: 8px;
+  padding: 0 16px 0 12px;
+}
+@container (max-width: 560px) {
+  .sample-list-head,
+  .sample-row {
+    --list-category: 104px;
+    --list-number: 46px;
+    gap: 5px;
+    padding: 0 8px;
+  }
+  .col-category .badge-waiting {
+    display: none;
+  }
+}
+@container (max-width: 800px) {
+  .with-extras .sample-list-head,
+  .with-extras .sample-row {
+    --list-category: 104px;
+    --list-number: 46px;
+    gap: 5px;
+    padding: 0 8px;
+  }
+}
+/* Scrolls sideways when the extra columns do not fit. */
+.list-table {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto hidden;
+}
+.list-table > * {
+  min-width: var(--list-width);
 }
 .sample-list-head {
-  height: 26px;
+  flex: none;
+  height: 30px;
   border-bottom: 1px solid var(--border);
-  background: var(--panel);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted);
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
 }
 .col-head {
   border: none;
@@ -371,10 +602,16 @@ select {
   padding: 0;
   font-size: inherit;
   color: inherit;
-  text-transform: inherit;
-  letter-spacing: inherit;
+  white-space: nowrap;
 }
 .col-head.active {
+  color: var(--accent);
+}
+.row-play {
+  color: var(--control-border);
+}
+.sample-row:hover .row-play,
+.sample-row.playing .row-play {
   color: var(--accent);
 }
 .col-category {
@@ -382,30 +619,49 @@ select {
   align-items: center;
   gap: 4px;
   min-width: 0;
+  overflow: hidden;
 }
-/* The badges keep their size and the select gives way: it is wider on Linux,
-   where the loop badge would otherwise cover the BPM. */
-.col-category .badge {
+.col-category .icon {
+  color: var(--badge-loop);
+}
+.col-category .badge,
+.col-category .mini {
   flex: none;
 }
+/* In line with the text in the menus. */
+.col-category > :first-child:not(select) {
+  margin-left: 6px;
+}
+/* Plain text until it is pointed at: there is one in every row. */
 .col-category select {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 120px;
-  padding: 0 18px 0 4px;
-  font-size: 12px;
+  max-width: 130px;
+  padding: 1px 18px 1px 5px;
+  text-overflow: ellipsis;
 }
-/* One in every row: the text and the arrow say what it is, so the frame stays
-   quiet until it is needed. */
 .col-category select:not(:hover, :focus-visible) {
-  border-color: var(--border);
+  border-color: transparent;
+  background: none;
 }
-.sample-list-head .col-category {
-  justify-content: space-between;
+.col-category select.uncertain {
+  color: var(--badge-uncertain);
+}
+/* The menu itself is not part of the row. */
+.col-category option {
+  color: var(--fg);
+  background: var(--field);
 }
 .col-num {
   text-align: right;
+  color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+.sample-row .col-bpm {
+  color: var(--fg);
+}
+.sample-list-head .col-num {
+  color: inherit;
 }
 .col-state {
   display: flex;
@@ -443,6 +699,8 @@ select {
 }
 .sample-row.state-missing {
   color: var(--muted);
+}
+.sample-row.state-missing .col-name {
   text-decoration: line-through;
 }
 .sample-row.state-waiting .col-name {
@@ -452,140 +710,179 @@ select {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.sample-list-foot {
-  padding: 2px 8px;
-  border-top: 1px solid var(--border);
-  font-size: 11px;
-  color: var(--muted);
-  background: var(--panel);
-}
-
 /* ---- waveform ---- */
 .waveform {
   border-top: 1px solid var(--border);
   background: var(--panel);
-  padding: 6px 8px;
+  grid-area: player;
+  padding: 12px 16px 4px;
   container-type: inline-size;
 }
-/* The name and an error give way, nothing else does. If the rest does not fit,
-   the timing controls go to a second line as a whole. What the row shows
-   depends on its own width; without container queries it stays short. */
-.waveform-controls {
+.player-row {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+}
+.play-button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.player-title {
+  flex: 1;
+  display: grid;
+  min-width: 0;
+}
+.waveform-name,
+.player-facts {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.waveform-name {
+  font-size: 15px;
+  font-weight: 600;
+}
+/* Has its line also without a sample, so that nothing jumps. */
+.player-facts {
+  min-height: 1.4em;
+  font-size: 13px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.player-facts > * + *:not(:empty) {
+  margin-left: 10px;
+}
+.tempo-change {
+  color: var(--accent);
+}
+.tempo-source {
+  white-space: pre;
+}
+.player-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.control-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--field);
+}
+.control-group > label:not(.toggle) > span {
+  color: var(--muted);
+}
+.control-group .segments {
+  padding: 0;
+  background: none;
+}
+.tempo-buttons {
+  display: inline-flex;
   gap: 4px;
-  margin-bottom: 4px;
 }
-.waveform-controls > * {
-  flex: none;
-  white-space: nowrap;
-}
-.waveform-controls > .waveform-name,
-.waveform-controls > .error-text {
-  flex: 1 1 48px;
-  min-width: 48px;
-}
-.timing-controls {
-  display: flex;
-  align-items: center;
-  gap: inherit;
-  margin-left: auto;
-}
-.waveform-controls .wide-only,
-.waveform-controls .tempo-source,
-.waveform-controls .reset-text {
-  display: none;
-}
-/* The tempo change gives way, and keeps its place when there is none. */
-.project-controls {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 4px;
-  font-size: 12px;
-  white-space: nowrap;
-}
-.project-controls > * {
-  flex: none;
-}
+.grid-label,
 .project-bpm {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
+}
+.grid-select {
+  padding: 1px 18px 1px 6px;
 }
 .project-bpm input {
-  width: 52px;
+  width: 58px;
+  font-size: 15px;
+  font-weight: 600;
 }
 .project-bpm input[aria-invalid="true"] {
   border-color: var(--danger);
 }
-.project-controls > .tempo-change {
-  flex: 0 1 auto;
-  min-width: 0;
-  margin-left: auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-variant-numeric: tabular-nums;
+/* The whole field is the button; the box itself is not drawn. */
+.loop-toggle {
+  position: relative;
+  cursor: pointer;
+  color: var(--muted);
 }
-/* Always two lines here, so that nothing jumps from one sample to the next. */
-@container (max-width: 470px) {
-  .project-controls {
-    gap: 5px;
+.loop-toggle input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.loop-toggle.on {
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+.loop-toggle:focus-within {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.switch {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border-radius: 10px;
+  cursor: pointer;
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--control-border);
+}
+.switch:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.switch:checked::after {
+  left: 17px;
+  background: var(--on-accent);
+}
+/* The controls get a line of their own. */
+@container (max-width: 1040px) {
+  .player-row {
+    flex-wrap: wrap;
   }
-  .project-controls .mini {
-    padding: 0 4px;
+  .player-title {
+    flex-basis: calc(100% - 60px);
   }
-  .project-word,
-  .tempo-unit {
-    display: none;
-  }
-  .timing-controls {
+  .player-controls {
     flex-basis: 100%;
-    justify-content: flex-end;
   }
 }
-@container (min-width: 640px) {
-  .waveform-controls {
-    gap: 8px;
+@container (max-width: 800px) {
+  .player-controls {
+    gap: 6px;
+    font-size: 12px;
   }
-  .project-controls {
-    gap: 12px;
+  .control-group {
+    gap: 6px;
+    padding: 0 7px;
   }
-  .waveform-controls .tempo-source,
-  .waveform-controls .reset-text {
-    display: inline;
-  }
-  .waveform-controls .reset-icon {
-    display: none;
-  }
-}
-@container (min-width: 740px) {
-  .waveform-controls .wide-only {
-    display: inline;
-  }
-}
-.waveform-info {
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-.tempo-source {
-  color: var(--muted);
-  white-space: pre;
-}
-.tempo-buttons {
-  display: inline-flex;
-  gap: 2px;
-}
-.grid-select {
-  padding: 0 18px 0 4px;
-  font-size: 12px;
-}
-.waveform-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--muted);
 }
 .waveform-track {
   position: relative;
@@ -596,8 +893,9 @@ select {
 .waveform-canvas {
   display: block;
   width: 100%;
+  height: 96px;
   background: var(--waveform-bg);
-  border-radius: 4px;
+  border-radius: 8px;
 }
 .waveform-grid {
   position: absolute;
@@ -632,6 +930,35 @@ select {
   pointer-events: none;
 }
 
+/* A low window: the list needs the room more. */
+@media (max-height: 640px) {
+  .top-bar {
+    padding-block: 7px;
+  }
+  .chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding: 8px 12px 2px;
+  }
+  .list-bar {
+    min-height: 30px;
+    padding-block: 2px;
+  }
+  .waveform {
+    padding-top: 6px;
+  }
+  .player-row {
+    row-gap: 4px;
+    margin-bottom: 2px;
+  }
+  .control-group {
+    height: 32px;
+  }
+  .waveform-canvas {
+    height: 48px;
+  }
+}
+
 /* The side panels are narrower here. */
 @media (max-width: 1150px) {
   /* Counts go below a folder's name rather than push it out. */
@@ -660,30 +987,28 @@ select {
   flex-shrink: 0;
 }
 .panel-header {
-  padding: 8px;
-  border-bottom: 1px solid var(--border);
+  padding: 17px 12px 8px;
   position: sticky;
   top: 0;
   background: var(--panel);
 }
 .panel-header h2 {
-  margin: 0 0 6px;
-  font-size: 13px;
+  margin: 0 0 12px;
 }
-.scope-toggle {
-  display: flex;
-  gap: 4px;
+.panel-header .segments button {
+  padding-inline: 4px;
 }
 .reference {
-  padding: 6px 8px;
+  padding: 0 14px 6px;
+  color: var(--muted);
   font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .note {
-  padding: 0 8px 6px;
-  font-size: 11px;
+  padding: 0 14px 6px;
+  font-size: 12px;
 }
 .similar-list {
   list-style: none;
@@ -692,13 +1017,15 @@ select {
 }
 .similar-row {
   display: grid;
-  grid-template-columns: 1fr auto auto auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 6px;
-  padding: 3px 8px;
+  gap: 8px;
+  min-height: 48px;
+  margin: 0 6px;
+  padding: 4px 8px;
+  border-radius: 8px;
   cursor: grab;
   user-select: none;
-  font-size: 12px;
   white-space: nowrap;
 }
 .similar-row:hover {
@@ -706,7 +1033,6 @@ select {
 }
 .similar-row.current {
   background: var(--selection);
-  box-shadow: inset 3px 0 0 var(--accent);
 }
 .similar-row .mini {
   line-height: 14px;
@@ -716,13 +1042,16 @@ select {
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 .similar-name {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.distance {
+.similar-facts {
+  display: grid;
+  justify-items: end;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -738,9 +1067,9 @@ select {
   grid-area: 1 / 1 / 2 / -1;
   display: grid;
   grid-template-columns: subgrid;
-  border-top: 1px solid var(--border);
   background: var(--panel);
-  padding: 4px 8px;
+  color: var(--muted);
+  padding: 4px 16px 8px;
   font-size: 12px;
 }
 .progress-summary {
@@ -784,65 +1113,10 @@ select {
   color: var(--danger);
 }
 
-/* ---- updates and theme, at the right end of the bottom bar ---- */
-.bottom-end {
+.version {
   grid-area: 1 / 2;
   align-self: start;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 5px 8px 4px 12px;
+  padding: 4px 16px 8px 12px;
   font-size: 12px;
-  white-space: nowrap;
-}
-.update-menu {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.update-popover {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 8px);
-  z-index: 2;
-  display: grid;
-  gap: 8px;
-  width: 340px;
-  padding: 10px 12px;
-  background: var(--panel);
-  border: 1px solid var(--control-border);
-  border-radius: 6px;
-  white-space: normal;
-}
-.update-popover label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.update-popover p {
-  margin: 0;
-}
-.update-result {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.update-result button {
-  flex: none;
-}
-.update-address {
-  overflow-wrap: anywhere;
-  user-select: text;
-}
-.theme-menu {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
   color: var(--muted);
-}
-.theme-menu select {
-  width: 110px;
-  padding: 0 4px;
-  color: var(--fg);
 }

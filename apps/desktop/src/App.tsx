@@ -24,17 +24,23 @@ import {
   type Started,
 } from "./lib/api";
 import { changesTempo, heardAs, loopTempo, useProject } from "./lib/project";
+import { EXTRA_COLUMNS, parseColumns, type ExtraColumn } from "./lib/columns";
+import { useAppVersion } from "./lib/useAppVersion";
+import { useStored } from "./lib/useStored";
 import type { OnDrag } from "./lib/useFileDrag";
 import { useTempoChoices } from "./lib/useTempoChoices";
 import FolderTree from "./components/FolderTree";
-import FilterBar from "./components/FilterBar";
+import FilterMenu from "./components/FilterMenu";
+import { ActiveFilters, CategoryChips } from "./components/FilterBar";
+import Icon from "./components/Icon";
 import SampleList from "./components/SampleList";
 import Waveform, { type Playback } from "./components/Waveform";
-import ProjectControls from "./components/ProjectControls";
+import ProjectControls, { TempoChange } from "./components/ProjectControls";
 import SimilarPanel from "./components/SimilarPanel";
 import ProgressBar from "./components/ProgressBar";
 import ThemeMenu from "./components/ThemeMenu";
-import UpdateMenu from "./components/UpdateMenu";
+import SettingsMenu from "./components/SettingsMenu";
+import logo from "./assets/logo.png";
 
 /** Rows per page; pages load on demand as the list scrolls to them. */
 const PAGE = 200;
@@ -135,6 +141,9 @@ export default function App() {
   const lookingUp = useRef(false);
   const [selecting, setSelecting] = useState(false);
   const [project, setProject] = useProject();
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [columns, setColumns] = useStored("list.columns", parseColumns);
+  const version = useAppVersion();
   const [playingRow, setPlayingRow] = useState<SampleRow | null>(null);
   const playingId = playingRow?.sampleId ?? null;
   /** For the playhead. */
@@ -783,10 +792,67 @@ export default function App() {
 
   const currentId = current?.sampleId ?? null;
 
+  /** Samples per root, as far as the engine has told. */
+  const rootCounts = useMemo(
+    () => new Map(progress.map((r) => [r.root, r.waiting + r.done + r.failed])),
+    [progress],
+  );
+  const known = [...rootCounts.values()].reduce((a, b) => a + b, 0);
+
+  const showColumn = (id: ExtraColumn, on: boolean) => {
+    setColumns(EXTRA_COLUMNS.map((c) => c.id).filter((c) => (c === id ? on : columns.includes(c))));
+    // Its heading is gone, and with it the way to sort by something else.
+    if (!on && sort.key === id) setSort({ key: "path", descending: false });
+  };
+
   return (
     <div className="app">
+      <header className="top-bar">
+        <div className="brand">
+          <img src={logo} alt="" />
+          <strong>BeatCache</strong>
+        </div>
+        <label className="search">
+          <Icon name="search" />
+          <input
+            type="search"
+            placeholder={known > 0 ? `Search ${known.toLocaleString("en-US")} samples` : "Search file names and paths"}
+            aria-label="Text search"
+            title="Searches file names and paths"
+            value={filter.text}
+            onChange={(e) => setFilter({ ...filter, text: e.target.value })}
+          />
+        </label>
+        <FilterMenu filter={filter} onChange={setFilter} open={filtersOpen} onOpenChange={setFiltersOpen} />
+        <SettingsMenu>
+          <section>
+            <ThemeMenu />
+          </section>
+          <section role="group" aria-label="Extra columns">
+            <h3>Extra columns in the list</h3>
+            <div className="toggles">
+              {EXTRA_COLUMNS.map(({ id, name }) => (
+                <label key={id} className="toggle">
+                  <input type="checkbox" checked={columns.includes(id)} onChange={(e) => showColumn(id, e.target.checked)} />
+                  {name}
+                </label>
+              ))}
+            </div>
+          </section>
+          <section>
+            <h3>Categories</h3>
+            <div className="setting-line">
+              <span className="muted">Learn from the categories you corrected.</span>
+              <button type="button" onClick={onRetrain} disabled={retraining}>
+                {retraining ? "Retraining…" : "Retrain now"}
+              </button>
+            </div>
+          </section>
+        </SettingsMenu>
+      </header>
       <FolderTree
         roots={roots}
+        counts={rootCounts}
         scope={scope}
         refreshTick={treeTick}
         onSelectScope={onSelectScope}
@@ -795,7 +861,7 @@ export default function App() {
         onRescanRoot={onRescanRoot}
       />
       <main className="center">
-        <FilterBar filter={filter} categories={categories} summary={summary} onChange={setFilter} />
+        <CategoryChips filter={filter} categories={categories} onChange={setFilter} />
         {retrainSuggested && (
           <div className="banner">
             Enough corrections have accumulated to improve predictions.{" "}
@@ -831,27 +897,19 @@ export default function App() {
           onVisibleRange={onVisibleRange}
           onCorrect={onCorrect}
           onAnalyzeNow={onAnalyzeNow}
-          onRetrain={onRetrain}
-          retraining={retraining}
+          playingKey={playingRow && rowKey(playingRow)}
+          columns={columns}
           onStop={stop}
-        />
-        <Waveform
-          sample={current}
-          reachable={current === null || rootsMap.get(current.rootId)?.state !== "offline"}
-          playing={playingId !== null && playingId === currentId}
-          playback={playback !== null && playback.sampleId === currentId ? playback : null}
-          onPlay={(_, start) => current && play(current, start)}
-          onStop={stop}
-          onCorrectBpm={onCorrectBpm}
         >
-          <ProjectControls project={project} onChange={setProject} sample={current} />
-        </Waveform>
+          <ActiveFilters filter={filter} summary={summary} onChange={setFilter} onEdit={() => setFiltersOpen(true)} />
+        </SampleList>
       </main>
       <SimilarPanel
         reference={reference}
         currentId={currentId}
         scope={scope}
         roots={rootsMap}
+        withChoice={withChoice}
         refreshTick={listTick}
         onPreview={(row) => {
           setCurrent(row);
@@ -861,6 +919,18 @@ export default function App() {
         onDrag={onDrag}
         onAnalyzeNow={onAnalyzeNow}
       />
+        <Waveform
+          sample={current}
+          reachable={current === null || rootsMap.get(current.rootId)?.state !== "offline"}
+          playing={playingId !== null && playingId === currentId}
+          playback={playback !== null && playback.sampleId === currentId ? playback : null}
+          onPlay={(_, start) => current && play(current, start)}
+          onStop={stop}
+          onCorrectBpm={onCorrectBpm}
+          note={<TempoChange project={project} sample={current} />}
+        >
+          <ProjectControls project={project} onChange={setProject} />
+        </Waveform>
       <div className="bottom-bar">
         <ProgressBar
           progress={progress}
@@ -869,10 +939,7 @@ export default function App() {
           onNextMessage={() => setLastError({ drop: "shown" })}
           onDismissMessages={() => setLastError({ drop: "all" })}
         />
-        <div className="bottom-end">
-          <UpdateMenu />
-          <ThemeMenu />
-        </div>
+        <span className="version">{version}</span>
       </div>
     </div>
   );
