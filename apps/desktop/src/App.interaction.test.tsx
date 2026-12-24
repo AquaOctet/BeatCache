@@ -1417,6 +1417,32 @@ describe("loops at the project's tempo", () => {
     ]);
   });
 
+  it("takes a typed BPM for a one-shot, which then follows the project", async () => {
+    kept.set("project.on", "true");
+    render(<App />);
+    click(await row("kick.wav"));
+    await settle();
+    expect(screen.getByText("No BPM, so it plays as it is")).toBeInTheDocument();
+    const field = screen.getByRole("spinbutton", { name: "Sample BPM" });
+    fireEvent.change(field, { target: { value: "7" } });
+    expect(field).toBeInvalid();
+    fireEvent.change(field, { target: { value: "70" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await settle();
+    expect(callsOf("correct_bpm")).toEqual([{ sample: 2, bpm: 70 }]);
+    expect(callsOf("change_heard")).toEqual([{ sample: 2, heard: heard(70) }]);
+    dragOut(await row("kick.wav"));
+    await waitFor(() => expect(drags()).toHaveLength(1));
+    expect(callsOf("start_drag")[0]).toMatchObject({ project: { bpm: 100, choices: { 2: 70 } } });
+    setBpm("70");
+    await settle();
+    expect(screen.getByText("Already fits 70 BPM")).toBeInTheDocument();
+    fireEvent.change(field, { target: { value: "" } });
+    fireEvent.blur(field);
+    await settle();
+    expect(callsOf("correct_bpm").at(-1)).toEqual({ sample: 2, bpm: null });
+  });
+
   it("applies every change to what is playing, from where it is", async () => {
     render(<App />);
     click(await row("a.wav"));

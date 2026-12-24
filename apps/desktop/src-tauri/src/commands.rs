@@ -1323,7 +1323,7 @@ mod tests {
         };
         let tempo = |bpm: f64, source: &str, auto: f64, auto_source: &str| serde_json::json!({ "bpm": bpm, "source": source, "auto": auto, "autoSource": auto_source });
         let none = serde_json::Value::Null;
-        assert_eq!(tempos(), [none.clone(), none.clone(), none.clone()]);
+        assert_eq!(tempos(), [none.clone(), none.clone(), none]);
 
         let describe = |is_loop| {
             let descriptors = engine::db::Descriptors {
@@ -1345,7 +1345,10 @@ mod tests {
             .map(|(auto, source)| tempo(65.0, "you", auto, source));
         assert_eq!(tempos(), chosen);
         describe(false);
-        assert_eq!(tempos(), [none.clone(), none.clone(), none]);
+        // A choice also counts for a one-shot, which has no other tempo here.
+        let only_chosen =
+            serde_json::json!({ "bpm": 65.0, "source": "you", "auto": null, "autoSource": null });
+        assert_eq!(tempos(), [&only_chosen; 3].map(Clone::clone));
         describe(true);
         lib.correct_bpm(id, None).unwrap();
         assert_eq!(tempos(), found);

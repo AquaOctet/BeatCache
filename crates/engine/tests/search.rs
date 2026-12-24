@@ -560,7 +560,7 @@ fn bpm_sort_and_filter_use_the_tempo_of_each_path() {
     // 130.0043 BPM from the length, shown as 130 like the name of the next.
     add("z.wav", "z", Some(480.0 / 130.0043), Some(true));
     add("d 130bpm.wav", "d", None, Some(true));
-    add("e 130 bpm one-shot.wav", "e", Some(4.0), Some(false));
+    let one_shot = add("e 130 bpm one-shot.wav", "e", Some(4.0), Some(false));
     add("f 130 bpm unknown.wav", "f", Some(4.0), None);
     let long = add("g.wav", "g", Some(3600.0), Some(true));
 
@@ -615,6 +615,9 @@ fn bpm_sort_and_filter_use_the_tempo_of_each_path() {
     assert_eq!(list(None, by_bpm(false))[..5], ["g.wav", a, b, c, d]);
     f.lib.correct_bpm(copied, None).unwrap();
     assert_eq!(list(Some((65.0, 180.0)), sort), [a, b, d, c, z]);
+    // So does the choice for a one-shot.
+    f.lib.correct_bpm(one_shot, Some(70.0)).unwrap();
+    assert_eq!(list(Some((70.0, 70.0)), sort), ["e 130 bpm one-shot.wav"]);
 }
 
 /// R20 / KTD5: on a generated 20k-row library, listing, filtering, text

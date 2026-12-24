@@ -805,7 +805,12 @@ h3 {
   font-size: 15px;
   font-weight: 600;
 }
-.project-bpm input[aria-invalid="true"] {
+.tempo-buttons .bpm-field {
+  width: 52px;
+  padding: 1px 4px;
+  text-align: center;
+}
+.bpm-field[aria-invalid="true"] {
   border-color: var(--danger);
 }
 /* The whole field is the button; the box itself is not drawn. */

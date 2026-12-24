@@ -30,12 +30,10 @@ describe("useTempoChoices", () => {
     };
   };
 
-  it("gives a one-shot no tempo", async () => {
+  it("gives any sample the choice, also without an automatic tempo", async () => {
     const { choose, withChoice } = start();
     await choose(60);
-    expect(withChoice({ ...loop, isLoop: false, tempo: null }).tempo).toBeNull();
-    // A loop without an automatic tempo gets the choice, and loses it again.
-    const none = { ...loop, tempo: null };
+    const none = { ...loop, isLoop: false, tempo: null };
     expect(withChoice(none).tempo).toEqual({ bpm: 60, source: "you", auto: null, autoSource: null });
     await choose(null);
     expect(withChoice(none).tempo).toBeNull();

@@ -1,4 +1,4 @@
-// The owner's ÷2 / ×2 choices of this session. They are kept by sample and laid
+// The tempos the owner chose of this session. They are kept by sample and laid
 // over whatever row is shown, so every copy of a row has them at once, and a
 // page or ranking loaded before the change cannot bring the old tempo back.
 
@@ -8,10 +8,10 @@ import { api, type SampleRow, type Tempo } from "./api";
 /** A chosen BPM; null for the automatic tempo. */
 type Choice = number | null;
 
-function chosenTempo({ tempo, isLoop }: SampleRow, choice: Choice): Tempo | null {
+function chosenTempo({ tempo }: SampleRow, choice: Choice): Tempo | null {
   // Two names of the same audio can have two automatic tempos.
   const { auto, autoSource } = tempo ?? { auto: null, autoSource: null };
-  if (choice !== null) return isLoop ? { bpm: choice, source: "you", auto, autoSource } : null;
+  if (choice !== null) return { bpm: choice, source: "you", auto, autoSource };
   return auto === null || autoSource === null ? null : { bpm: auto, source: autoSource, auto, autoSource };
 }
 

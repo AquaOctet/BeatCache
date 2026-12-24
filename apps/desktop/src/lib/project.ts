@@ -24,11 +24,13 @@ export const MIN_PROJECT_BPM = 40;
 export const MAX_PROJECT_BPM = 250;
 
 /** The tempo that was typed, to two decimals; null when it cannot be used. */
-export function parseProjectBpm(text: string): number | null {
+export function parseBpm(text: string, min: number, max: number): number | null {
   const number = text.trim().replace(",", ".");
   const bpm = /^\d+\.?\d*$/.test(number) ? Math.round(Number(number) * 100) / 100 : NaN;
-  return bpm >= MIN_PROJECT_BPM && bpm <= MAX_PROJECT_BPM ? bpm : null;
+  return bpm >= min && bpm <= max ? bpm : null;
 }
+
+export const parseProjectBpm = (text: string) => parseBpm(text, MIN_PROJECT_BPM, MAX_PROJECT_BPM);
 
 export function useProject() {
   const [bpm, setBpm] = useStored("project.bpm", (stored) => parseProjectBpm(stored ?? "") ?? 120);
@@ -45,19 +47,19 @@ export function useProject() {
   return [project, change] as const;
 }
 
-/** Whether loops are played and dragged at the project's tempo. */
+/** Whether samples with a BPM are played and dragged at the project's tempo. */
 export const changesTempo = ({ on, mode }: Project) => on && mode !== "original";
 
 /** The tempos to play this sample with; null when it plays as it is. */
 export function loopTempo(row: SampleRow | null, project: Project): LoopTempo | null {
-  if (!changesTempo(project) || !row?.isLoop || !row.tempo) return null;
+  if (!changesTempo(project) || !row?.tempo) return null;
   return { bpm: row.tempo.bpm, projectBpm: project.bpm };
 }
 
 /** How this sample is to be heard; undefined for once through, as it is. */
 export function heardAs(row: SampleRow, project: Project): Heard | undefined {
   const tempo = loopTempo(row, project);
-  const repeat = project.repeat && row.isLoop === true;
+  const repeat = project.repeat && (row.isLoop === true || row.tempo !== null);
   return tempo || repeat ? { tempo, repeat } : undefined;
 }
 
@@ -68,12 +70,13 @@ function factor({ bpm, projectBpm }: LoopTempo): number {
   return [1, 0.5, 2].reduce((best, f) => (change(f) < change(best) ? f : best));
 }
 
-/** What happens to a loop, and in more words. */
-export function describeChange(tempo: LoopTempo): { change: string; counted: string; title: string } {
+/** What happens to a loop, and in more words; `same` when nothing does. */
+export function describeChange(tempo: LoopTempo): { same: boolean; change: string; counted: string; title: string } {
   const times = factor(tempo);
   const counted = times === 2 ? " · half time" : times === 0.5 ? " · double time" : "";
   const speed = short(((tempo.projectBpm * times) / tempo.bpm) * 100, 1);
   return {
+    same: speed === "100",
     change: `${bpmText(tempo.bpm)} → ${short(tempo.projectBpm, 2)}`,
     counted,
     title: `Plays at ${speed}% of its speed${times === 1 ? "" : ", which fits the bars of the project"}`,
