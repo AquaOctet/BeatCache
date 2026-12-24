@@ -196,8 +196,8 @@ fn kick_filter_follows_the_producer_to_a_sibling_folder() {
 fn descriptor_filters_and_paging_apply_within_scope() {
     let f = fixture();
     let root = f.root("Packs");
-    let slow = f.add_cat(root, "Loops/slow.wav", "loop", Some(90.0));
-    let fast = f.add_cat(root, "Loops/fast.wav", "loop", Some(140.0));
+    let slow = f.add_cat(root, "Loops/slow 90 bpm.wav", "loop", Some(90.0));
+    let fast = f.add_cat(root, "Loops/fast 140 bpm.wav", "loop", Some(140.0));
     let oneshot = f.add_cat(root, "Loops/hit.wav", "kick", None);
     let corrected = f.add_cat(root, "Loops/mislabeled.wav", "snare", None);
     f.lib.correct_category(corrected, Some("kick")).unwrap();
@@ -538,6 +538,85 @@ fn folder_tree_reports_children_with_sample_and_state_counts() {
     assert!(f.lib.folder_tree(root, Some("Nope")).unwrap().is_empty());
 }
 
+/// The BPM of a listing is the one the player shows, never the detected one.
+#[test]
+fn bpm_sort_and_filter_use_the_tempo_of_each_path() {
+    let f = fixture();
+    let root = f.root("Packs");
+    let add = |path: &str, content: &str, duration: Option<f64>, is_loop: Option<bool>| {
+        let id = f.add(root, path, content);
+        let descriptors = Descriptors {
+            bpm: Some(111.0),
+            is_loop,
+            ..Default::default()
+        };
+        f.lib.set_descriptors(id, duration, &descriptors).unwrap();
+        id
+    };
+    // One sample under three paths, each with a tempo of its own.
+    let copied = add("a 90 bpm.wav", "copied", Some(4.0), Some(true));
+    add("b.wav", "copied", Some(4.0), Some(true));
+    add("Loops 174 BPM/c.wav", "copied", Some(4.0), Some(true));
+    // 130.0043 BPM from the length, shown as 130 like the name of the next.
+    add("z.wav", "z", Some(480.0 / 130.0043), Some(true));
+    add("d 130bpm.wav", "d", None, Some(true));
+    add("e 130 bpm one-shot.wav", "e", Some(4.0), Some(false));
+    add("f 130 bpm unknown.wav", "f", Some(4.0), None);
+    let long = add("g.wav", "g", Some(3600.0), Some(true));
+
+    let list = |bpm: Option<(f64, f64)>, sort: Sort| -> Vec<String> {
+        let filter = Filter {
+            bpm,
+            ..Default::default()
+        };
+        let search = |offset, limit| {
+            f.lib
+                .search(&Scope::Library, &filter, sort, offset, limit)
+                .unwrap()
+        };
+        let all = search(0, 100);
+        assert_eq!(all.total, all.rows.len());
+        for (i, row) in all.rows.iter().enumerate() {
+            let page = search(i, 1);
+            assert_eq!((&page.rows[0], page.total), (row, all.total));
+        }
+        let everything = f
+            .lib
+            .search(&Scope::Library, &Filter::default(), sort, 0, 100)
+            .unwrap();
+        let key = |r: &engine::search::SampleRow| (r.root_id, r.rel_path.clone());
+        let asked: Vec<_> = everything.rows.iter().map(key).collect();
+        let listed = engine::search::listed(&f.lib, &Scope::Library, &filter, &asked).unwrap();
+        assert_eq!(listed, all.rows.iter().map(key).collect());
+        all.rows.into_iter().map(|r| r.rel_path).collect()
+    };
+    let by_bpm = |descending| Sort::new(SortKey::Bpm, descending);
+    let without = ["e 130 bpm one-shot.wav", "f 130 bpm unknown.wav", "g.wav"];
+    let (a, b, c) = ("a 90 bpm.wav", "b.wav", "Loops 174 BPM/c.wav");
+    let (d, z) = ("d 130bpm.wav", "z.wav");
+
+    // Equal as shown, so by path; without a tempo last, both ways.
+    let (up, down) = ([a, b, d, z, c], [c, d, z, b, a]);
+    assert_eq!(list(None, by_bpm(false)), [&up[..], &without].concat());
+    assert_eq!(list(None, by_bpm(true)), [&down[..], &without].concat());
+
+    let sort = Sort::default();
+    assert_eq!(list(Some((130.0, 130.0)), sort), [d, z]);
+    assert_eq!(list(Some((120.0, 130.0)), by_bpm(true)), [d, z, b]);
+    assert_eq!(list(Some((0.0, 10_000.0)), sort), [a, b, d, c, z]);
+    assert!(list(Some((111.0, 111.0)), sort).is_empty(), "the detected");
+    assert!(list(Some((130.01, 131.0)), sort).is_empty());
+
+    // The owner's choice counts for every copy, also without another tempo.
+    f.lib.correct_bpm(copied, Some(65.0)).unwrap();
+    f.lib.correct_bpm(long, Some(46.25)).unwrap();
+    assert_eq!(list(Some((65.0, 65.0)), sort), [a, b, c]);
+    assert_eq!(list(Some((46.3, 46.3)), sort), ["g.wav"]);
+    assert_eq!(list(None, by_bpm(false))[..5], ["g.wav", a, b, c, d]);
+    f.lib.correct_bpm(copied, None).unwrap();
+    assert_eq!(list(Some((65.0, 180.0)), sort), [a, b, d, c, z]);
+}
+
 /// R20 / KTD5: on a generated 20k-row library, listing, filtering, text
 /// search, and similarity each answer in under 50 ms. The threshold is only
 /// asserted in release builds (or with `SEARCH_BENCH_ASSERT=1`); debug builds
@@ -806,7 +885,10 @@ fn a_nan_vector_neither_breaks_nor_distorts_similarity() {
     // Opening a library of v0.1.0 (schema 5) removes it before any search.
     rusqlite::Connection::open(f.lib.path())
         .unwrap()
-        .execute("UPDATE schema_version SET version = 5", [])
+        .execute_batch(
+            "UPDATE schema_version SET version = 5;
+             ALTER TABLE samples DROP COLUMN corrected_bpm;",
+        )
         .unwrap();
     let lib = Library::open(f.lib.path()).unwrap();
     assert!(lib.get_vector(bad).unwrap().is_none());

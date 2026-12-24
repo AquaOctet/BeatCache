@@ -6,6 +6,13 @@ dragging audio samples into a DAW. Built as a reusable Rust engine
 client. Targets macOS and Linux. Windows is parked: the code still builds there,
 but nobody is testing it.
 
+Installers and release notes are in the public project
+[sample-organizer-downloads](https://gitlab.com/void-realm-solutions/sample-organizer-downloads/-/releases).
+The app asks GitLab for a newer version when it starts, at most once a day, and
+shows a note with a link when there is one. It sends nothing about you or your
+samples and installs nothing by itself. To turn this off, click the version
+number in the bottom bar.
+
 ## Layout
 
 ```
@@ -81,7 +88,15 @@ to `main`, and then:
 ```sh
 scripts/release.sh build           # run the checks, build every installer
 scripts/release.sh publish         # upload them and push the tag
+scripts/release.sh publish-downloads  # offer them to users
 ```
+
+`publish-downloads` copies the installers, `SHA256SUMS` and the release notes of
+a published version into the public downloads project, which is where the app
+looks for updates. It refuses release notes that mention this private project,
+an issue number, a folder or an email address, and it stops if GitLab would show
+your real address: choose "Use a private email" as commit email in your profile. After a failure, run it again; the release appears only when
+every file is up and can be downloaded without signing in.
 
 `build` smoke-tests only the Linux `.deb` files, by installing and starting them.
 The macOS app is checked for a valid signature but not started, and neither are

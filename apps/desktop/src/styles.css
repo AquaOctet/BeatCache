@@ -2,38 +2,6 @@
   font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
   font-size: 13px;
   line-height: 1.4;
-  color-scheme: light dark;
-  --bg: #f6f6f6;
-  --panel: #ffffff;
-  --fg: #0f0f0f;
-  --muted: #6b7280;
-  --border: #dcdfe4;
-  --accent: #4c8bf5;
-  --accent-soft: #e3ecfd;
-  --row-hover: #f0f3f8;
-  --waiting: #b8860b;
-  --failed: #c62828;
-  --missing: #6b7280;
-  --uncertain: #7b3fe4;
-  --offline: #c62828;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #1e1f22;
-    --panel: #26282c;
-    --fg: #ececec;
-    --muted: #9aa3ad;
-    --border: #3a3d42;
-    --accent: #6ea0ff;
-    --accent-soft: #2b3c5e;
-    --row-hover: #2f3238;
-    --waiting: #e0b040;
-    --failed: #ff6b6b;
-    --missing: #9aa3ad;
-    --uncertain: #b48cff;
-    --offline: #ff6b6b;
-  }
 }
 
 * {
@@ -57,16 +25,17 @@ select {
 }
 
 button {
-  background: var(--panel);
-  border: 1px solid var(--border);
+  background: var(--raised);
+  border: 1px solid var(--control-border);
   border-radius: 4px;
   padding: 2px 8px;
   cursor: pointer;
 }
-button:hover:not(:disabled) {
+button:hover:not(:disabled, [aria-disabled="true"]) {
   border-color: var(--accent);
 }
-button:disabled {
+button:disabled,
+button[aria-disabled="true"] {
   opacity: 0.5;
   cursor: default;
 }
@@ -76,19 +45,43 @@ button.mini {
   line-height: 18px;
 }
 button.mini.danger {
-  color: var(--failed);
+  color: var(--danger);
 }
 input,
 select {
-  background: var(--panel);
-  border: 1px solid var(--border);
+  background: var(--field);
+  border: 1px solid var(--control-border);
   border-radius: 4px;
   padding: 2px 6px;
+  accent-color: var(--accent);
+}
+/* Drawn here, arrow included: Linux would paint its own grey menus, whatever
+   the theme. */
+select {
+  appearance: none;
+  padding-right: 20px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position:
+    right 10px center,
+    right 5px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 
 .app {
   display: grid;
-  grid-template-columns: 260px 1fr 280px;
+  /* The side panels give way between 1200 and 900 px. */
+  grid-template-columns: clamp(170px, 30vw - 100px, 260px) minmax(0, 1fr) clamp(210px, 23.333vw, 280px);
   grid-template-rows: 1fr auto;
   grid-template-areas:
     "tree center similar"
@@ -130,10 +123,11 @@ select {
   white-space: nowrap;
 }
 .tree-row:hover {
-  background: var(--row-hover);
+  background: var(--hover);
 }
 .tree-row.active {
-  background: var(--accent-soft);
+  background: var(--selection);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .tree-label {
   cursor: pointer;
@@ -146,6 +140,7 @@ select {
 }
 .tree-label.all.active {
   color: var(--accent);
+  text-decoration: underline;
 }
 .root-row .tree-label {
   font-weight: 600;
@@ -186,24 +181,34 @@ select {
   vertical-align: middle;
 }
 .badge-waiting {
-  color: var(--waiting);
+  color: var(--warning);
 }
 .badge-failed {
-  color: var(--failed);
+  color: var(--danger);
 }
 .badge-missing {
-  color: var(--missing);
+  color: var(--badge-missing);
   border-style: dashed;
 }
 .badge-uncertain {
-  color: var(--uncertain);
+  color: var(--badge-uncertain);
   margin-right: 4px;
 }
+/* Counts in the tree have no word in them, so a sign says what they count. */
+.counts .badge-waiting::before {
+  content: "… ";
+}
+.counts .badge-failed::before {
+  content: "! ";
+}
+.counts .badge-missing::before {
+  content: "? ";
+}
 .badge-offline {
-  color: var(--offline);
+  color: var(--danger);
 }
 .badge-loop {
-  color: var(--muted);
+  color: var(--badge-loop);
   margin-left: 4px;
 }
 
@@ -212,17 +217,17 @@ select {
   padding: 6px 8px;
   border: 1px solid var(--border);
   border-radius: 4px;
-  background: var(--accent-soft);
+  background: var(--notice);
   font-size: 12px;
 }
 .banner.offline {
-  border-color: var(--offline);
+  border-color: var(--danger);
   background: transparent;
-  color: var(--offline);
+  color: var(--danger);
 }
 .banner.error {
-  border-color: var(--failed);
-  color: var(--failed);
+  border-color: var(--danger);
+  color: var(--danger);
   background: transparent;
 }
 .empty {
@@ -234,7 +239,7 @@ select {
   color: var(--muted);
 }
 .error-text {
-  color: var(--failed);
+  color: var(--danger);
   font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -291,7 +296,7 @@ select {
 .chip.on {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .key-modes {
   display: inline-flex;
@@ -300,8 +305,9 @@ select {
   line-height: 14px;
 }
 .key-modes .active {
-  background: var(--accent-soft);
+  background: var(--selection);
   border-color: var(--accent);
+  box-shadow: inset 0 -2px 0 var(--accent);
 }
 /* Some keys of this mode are on, also while the other mode is shown. */
 .key-modes .has-keys {
@@ -384,8 +390,13 @@ select {
   flex: 0 1 auto;
   min-width: 0;
   max-width: 120px;
-  padding: 0 2px;
+  padding: 0 18px 0 4px;
   font-size: 12px;
+}
+/* One in every row: the text and the arrow say what it is, so the frame stays
+   quiet until it is needed. */
+.col-category select:not(:hover, :focus-visible) {
+  border-color: var(--border);
 }
 .sample-list-head .col-category {
   justify-content: space-between;
@@ -406,7 +417,8 @@ select {
   position: relative;
 }
 .sample-list-body:focus-visible {
-  box-shadow: inset 0 0 0 1px var(--accent);
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 .sample-row {
   user-select: none;
@@ -415,13 +427,14 @@ select {
   white-space: nowrap;
 }
 .sample-row:hover {
-  background: var(--row-hover);
+  background: var(--hover);
 }
 .sample-row.selected {
-  background: var(--accent-soft);
+  background: var(--selection);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .sample-row.focused {
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px var(--accent);
 }
 .sample-row.state-missing {
   color: var(--muted);
@@ -447,12 +460,77 @@ select {
   border-top: 1px solid var(--border);
   background: var(--panel);
   padding: 6px 8px;
+  container-type: inline-size;
 }
+/* The name and an error give way, nothing else does. If the rest does not fit,
+   the timing controls go to a second line as a whole. What the row shows
+   depends on its own width; without container queries it stays short. */
 .waveform-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   margin-bottom: 4px;
+}
+.waveform-controls > * {
+  flex: none;
+  white-space: nowrap;
+}
+.waveform-controls > .waveform-name,
+.waveform-controls > .error-text {
+  flex: 1 1 48px;
+  min-width: 48px;
+}
+.timing-controls {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  margin-left: auto;
+}
+.waveform-controls .wide-only,
+.waveform-controls .tempo-source,
+.waveform-controls .reset-text {
+  display: none;
+}
+/* Always two lines here, so that nothing jumps from one sample to the next. */
+@container (max-width: 470px) {
+  .timing-controls {
+    flex-basis: 100%;
+    justify-content: flex-end;
+  }
+}
+@container (min-width: 640px) {
+  .waveform-controls {
+    gap: 8px;
+  }
+  .waveform-controls .tempo-source,
+  .waveform-controls .reset-text {
+    display: inline;
+  }
+  .waveform-controls .reset-icon {
+    display: none;
+  }
+}
+@container (min-width: 740px) {
+  .waveform-controls .wide-only {
+    display: inline;
+  }
+}
+.waveform-info {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.tempo-source {
+  color: var(--muted);
+  white-space: pre;
+}
+.tempo-buttons {
+  display: inline-flex;
+  gap: 2px;
+}
+.grid-select {
+  padding: 0 18px 0 4px;
+  font-size: 12px;
 }
 .waveform-name {
   overflow: hidden;
@@ -469,16 +547,54 @@ select {
 .waveform-canvas {
   display: block;
   width: 100%;
-  background: var(--bg);
+  background: var(--waveform-bg);
   border-radius: 4px;
+}
+.waveform-grid {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.waveform-grid path {
+  shape-rendering: crispEdges;
+}
+.waveform-grid .grid-bar {
+  stroke: var(--grid-bar);
+}
+.waveform-grid .grid-beat {
+  stroke: var(--grid-beat);
+}
+.waveform-grid .grid-sub {
+  stroke: var(--grid-sub);
+}
+.waveform-grid text {
+  fill: var(--grid-label);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
 }
 .waveform-playhead {
   position: absolute;
   top: 0;
   bottom: 0;
   width: 1px;
-  background: #e8eef7;
+  background: var(--playhead);
   pointer-events: none;
+}
+
+/* The side panels are narrower here. */
+@media (max-width: 1150px) {
+  /* Counts go below a folder's name rather than push it out. */
+  .tree-row.folder {
+    flex-wrap: wrap;
+  }
+  .tree-row.folder .tree-label {
+    flex-basis: 60px;
+  }
+  .tree-row.folder .counts {
+    margin-left: auto;
+  }
 }
 
 /* ---- similar panel ---- */
@@ -537,10 +653,11 @@ select {
   white-space: nowrap;
 }
 .similar-row:hover {
-  background: var(--row-hover);
+  background: var(--hover);
 }
 .similar-row.current {
-  background: var(--accent-soft);
+  background: var(--selection);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .similar-row .mini {
   line-height: 14px;
@@ -554,8 +671,17 @@ select {
 }
 
 /* ---- progress ---- */
-.progress-bar {
+/* What stands at the right end takes its room from the first line only; the
+   list of failed samples below has the whole width. */
+.bottom-bar {
   grid-area: progress;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.progress-bar {
+  grid-area: 1 / 1 / 2 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
   border-top: 1px solid var(--border);
   background: var(--panel);
   padding: 4px 8px;
@@ -571,7 +697,7 @@ select {
   width: 160px;
   height: 8px;
   border-radius: 4px;
-  background: var(--border);
+  background: var(--meter);
   overflow: hidden;
 }
 .meter-fill {
@@ -590,6 +716,7 @@ select {
   overflow-wrap: anywhere;
 }
 .failed-list {
+  grid-column: 1 / -1;
   list-style: none;
   margin: 4px 0 0;
   padding: 4px 0 0;
@@ -598,5 +725,68 @@ select {
   border-top: 1px solid var(--border);
 }
 .failed-path {
-  color: var(--failed);
+  color: var(--danger);
+}
+
+/* ---- updates and theme, at the right end of the bottom bar ---- */
+.bottom-end {
+  grid-area: 1 / 2;
+  align-self: start;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 8px 4px 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.update-menu {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.update-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 2;
+  display: grid;
+  gap: 8px;
+  width: 340px;
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  white-space: normal;
+}
+.update-popover label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.update-popover p {
+  margin: 0;
+}
+.update-result {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.update-result button {
+  flex: none;
+}
+.update-address {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.theme-menu {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+.theme-menu select {
+  width: 110px;
+  padding: 0 4px;
+  color: var(--fg);
 }

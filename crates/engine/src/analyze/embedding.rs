@@ -54,13 +54,28 @@ pub struct Embedding {
 /// Path of the committed model: `$ENGINE_MODEL_PATH` when set, otherwise
 /// `models/mn10_as.onnx` next to this crate's `Cargo.toml`. The desktop app
 /// bundles the model as a resource and passes its own path to
-/// [`Embedder::load`] instead.
+/// [`Embedder::load`] instead. A release build must not contain the folders of
+/// whoever built it, so it looks from the working directory.
 pub fn default_model_path() -> PathBuf {
     match std::env::var_os(MODEL_PATH_ENV) {
         Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("models")
-            .join(MODEL_FILE),
+        _ => crate_dir().join("models").join(MODEL_FILE),
+    }
+}
+
+#[cfg(debug_assertions)]
+fn crate_dir() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Cargo runs tests in the crate's folder, everything else starts elsewhere.
+#[cfg(not(debug_assertions))]
+fn crate_dir() -> &'static Path {
+    let from_repository = Path::new("crates/engine");
+    if from_repository.is_dir() {
+        from_repository
+    } else {
+        Path::new("")
     }
 }
 

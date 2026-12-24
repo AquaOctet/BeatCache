@@ -6,7 +6,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import capability from "../src-tauri/capabilities/default.json";
 import App from "./App";
-import type { ProgressEvent, SampleRow } from "./lib/api";
+import type { ProgressEvent, SampleRow, Tempo } from "./lib/api";
 
 type Args = Record<string, any>;
 
@@ -18,11 +18,11 @@ const sample = (sampleId: number, relPath: string, rootId = 1): SampleRow => ({
   state: "analyzed",
   category: null,
   duration: 1,
-  bpm: null,
   key: null,
   loudnessLufs: null,
   brightness: null,
   isLoop: false,
+  tempo: null,
 });
 
 let listing: SampleRow[];
@@ -1005,5 +1005,290 @@ describe("key filter (DESKTOP-24)", () => {
     await waitFor(() => expect(callsOf("search").at(-1)?.filter.keys).toEqual(["C", "F#m"]));
     // The major selection is still visible from the minor keys.
     expect(keys.getByRole("button", { name: "major" })).toHaveAttribute("title", "Show major keys (filtering by C)");
+  });
+});
+
+describe("tempo of the shown loop", () => {
+  const loop = (sampleId: number, relPath: string, tempo: Tempo): SampleRow => ({
+    ...sample(sampleId, relPath),
+    duration: 4,
+    isLoop: true,
+    tempo,
+  });
+  const named = (bpm: number): Tempo => ({ bpm, source: "name", auto: bpm, autoSource: "name" });
+  const info = () => document.querySelector(".waveform-info")?.textContent;
+  const tap = (name: "Halve tempo" | "Double tempo" | "Reset tempo") => fireEvent.click(screen.getByRole("button", { name }));
+  /** Holds back the answers to `correct_bpm`; `fail` rejects one. */
+  const deferSaves = () => {
+    const pending: { done: () => Promise<void>; fail: () => Promise<void> }[] = [];
+    answers.correct_bpm = () =>
+      new Promise<void>((resolve, reject) =>
+        pending.push({
+          done: () => act(async () => resolve()),
+          fail: () => act(async () => reject("the disk is full")),
+        }),
+      );
+    return pending;
+  };
+
+  beforeEach(() => {
+    // The same audio under two names, and another loop.
+    listing = [loop(1, "a 120bpm.wav", named(120)), loop(1, "b 60bpm.wav", named(60)), loop(2, "c.wav", named(100))];
+    neighbors = [loop(1, "b 60bpm.wav", named(60)), loop(3, "d.wav", named(90))];
+  });
+
+  it("changes every copy of the sample at once, and no other", async () => {
+    const saves = deferSaves();
+    render(<App />);
+    click(await row("a 120bpm.wav"));
+    expect(info()).toContain("120 BPM (from name)");
+    tap("Double tempo");
+    expect(info()).toContain("240 BPM (set by you)");
+    expect(callsOf("correct_bpm")).toEqual([{ sample: 1, bpm: 240 }]);
+
+    click(await row("b 60bpm.wav"));
+    expect(info()).toContain("240 BPM (set by you)");
+    click(await row("c.wav"));
+    expect(info()).toContain("100 BPM (from name)");
+    click(await within(similarPanel()).findByText("d.wav"));
+    expect(info()).toContain("90 BPM (from name)");
+    click(within(similarPanel()).getByText("b 60bpm.wav"));
+    expect(info()).toContain("240 BPM (set by you)");
+    await saves[0].done();
+    expect(info()).toContain("240 BPM (set by you)");
+
+    // Each name has its own automatic tempo.
+    tap("Reset tempo");
+    expect(info()).toContain("60 BPM (from name)");
+    click(await row("a 120bpm.wav"));
+    expect(info()).toContain("120 BPM (from name)");
+  });
+
+  it("keeps the choice when a page asked for before it arrives", async () => {
+    render(<App />);
+    click(await row("a 120bpm.wav"));
+    let answer = () => {};
+    const old = listing;
+    answers.search = () => new Promise((done) => (answer = () => done({ rows: old.map((r) => ({ ...r })), total: 3 })));
+    const before = callsOf("search").length;
+    emit({ kind: "scan", events: [] });
+    await waitFor(() => expect(callsOf("search").length).toBeGreaterThan(before), { timeout: 3000 });
+    tap("Halve tempo");
+    await act(async () => answer());
+    expect(info()).toContain("60 BPM (set by you)");
+  });
+
+  it("resets a choice made before this start", async () => {
+    listing = [loop(1, "a.wav", { bpm: 65, source: "you", auto: 130, autoSource: "folder" })];
+    render(<App />);
+    click(await row("a.wav"));
+    expect(info()).toContain("65 BPM (set by you)");
+    tap("Double tempo");
+    expect(callsOf("correct_bpm")).toEqual([{ sample: 1, bpm: null }]);
+    expect(info()).toContain("130 BPM (from folder)");
+  });
+
+  it("puts the old tempo back and says so when it was not saved", async () => {
+    const saves = deferSaves();
+    render(<App />);
+    click(await row("a 120bpm.wav"));
+    tap("Halve tempo");
+    await saves[0].fail();
+    expect(info()).toContain("120 BPM (from name)");
+    expect(screen.getByText(/the disk is full/)).toBeInTheDocument();
+
+    tap("Halve tempo");
+    await saves[1].done();
+    tap("Halve tempo");
+    // Failing late does not touch the sample shown by then.
+    click(await row("c.wav"));
+    await saves[2].fail();
+    expect(info()).toContain("100 BPM (from name)");
+    click(await row("a 120bpm.wav"));
+    expect(info()).toContain("60 BPM (set by you)");
+  });
+
+  it("ends on the last of several quick choices", async () => {
+    const saves = deferSaves();
+    render(<App />);
+    click(await row("a 120bpm.wav"));
+    tap("Double tempo");
+    tap("Double tempo");
+    tap("Reset tempo");
+    tap("Halve tempo");
+    tap("Halve tempo");
+    expect(info()).toContain("30 BPM (set by you)");
+    // One at a time, so that none can overtake another.
+    expect(callsOf("correct_bpm")).toEqual([{ sample: 1, bpm: 240 }]);
+    await saves[0].fail();
+    expect(info()).toContain("30 BPM (set by you)");
+    expect(callsOf("correct_bpm")).toEqual([{ sample: 1, bpm: 240 }, { sample: 1, bpm: 30 }]);
+    await saves[1].done();
+    expect(info()).toContain("30 BPM (set by you)");
+    expect(callsOf("correct_bpm")).toHaveLength(2);
+  });
+
+  /** The BPM column, row by row. */
+  const bpms = () => [...list().querySelectorAll(".sample-row .col-num:nth-child(3)")].map((c) => c.textContent);
+  const loads = () => ["search", "folder_tree", "listing_gone"].map((cmd) => callsOf(cmd).length);
+  /** Longer than a refresh of the list waits. */
+  const settle = () => act(() => new Promise((r) => setTimeout(r, 2200)));
+
+  it("shows the choice in the list at once, for every copy, and takes it back", async () => {
+    const saves = deferSaves();
+    render(<App />);
+    click(await row("a 120bpm.wav"));
+    expect(bpms()).toEqual(["120", "60", "100"]);
+    tap("Double tempo");
+    expect(bpms()).toEqual(["240", "240", "100"]);
+    await saves[0].done();
+    tap("Reset tempo");
+    expect(bpms()).toEqual(["120", "60", "100"]);
+    await saves[1].done();
+    tap("Halve tempo");
+    await saves[2].fail();
+    expect(bpms()).toEqual(["120", "60", "100"]);
+  });
+
+  it("loads nothing again when the list does not depend on the BPM", async () => {
+    render(<App />);
+    click(await row("a 120bpm.wav"));
+    await within(similarPanel()).findByText("d.wav");
+    const before = loads();
+    tap("Double tempo");
+    await settle();
+    expect(loads()).toEqual(before);
+    expect(info()).toContain("240 BPM (set by you)");
+  });
+
+  it("loads the list again when it is sorted by BPM, once the choice is saved", async () => {
+    const saves = deferSaves();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /^BPM/ }));
+    await waitFor(() => expect(callsOf("search").at(-1)?.sort.key).toBe("bpm"));
+    click(await row("a 120bpm.wav"));
+    const before = callsOf("search").length;
+    tap("Double tempo");
+    await settle();
+    expect(callsOf("search")).toHaveLength(before);
+
+    listing = [listing[2], listing[0], listing[1]];
+    await saves[0].done();
+    await waitFor(() => expect(bpms()).toEqual(["100", "240", "240"]));
+    expect(info()).toContain("240 BPM (set by you)");
+
+    // A choice that was not saved changed nothing.
+    const after = callsOf("search").length;
+    tap("Halve tempo");
+    await saves[1].fail();
+    await settle();
+    expect(callsOf("search")).toHaveLength(after);
+  }, 10_000);
+
+  it("loads a page again that was asked for before the choice was saved", async () => {
+    render(<App />);
+    click(await row("a 120bpm.wav"));
+    const old = [listing[1], listing[2], listing[0]];
+    let answer = () => {};
+    const quick = answers.search;
+    answers.search = () => new Promise((done) => (answer = () => done({ rows: old, total: 3 })));
+    fireEvent.click(screen.getByRole("button", { name: /^BPM/ }));
+    await waitFor(() => expect(callsOf("search").at(-1)?.sort.key).toBe("bpm"));
+    listing = [...listing].reverse();
+    answers.search = quick;
+    tap("Double tempo");
+    await settle();
+    await act(async () => answer());
+    await settle();
+    expect(bpms()).toEqual(["100", "240", "240"]);
+  }, 15_000);
+
+  it("loads a page again that was asked for before a category was corrected", async () => {
+    answers.categories = () => [{ id: "kick", name: "Kick" }];
+    answers.correct_category = () => false;
+    render(<App />);
+    await row("a 120bpm.wav");
+    const old = [...listing];
+    let answer = () => {};
+    const quick = answers.search;
+    answers.search = () => new Promise((done) => (answer = () => done({ rows: old, total: 3 })));
+    emit({ kind: "scan", events: [] });
+    await settle();
+    answers.search = quick;
+    listing = listing.slice(1);
+    fireEvent.change(screen.getByLabelText("Category for c.wav"), { target: { value: "kick" } });
+    await settle();
+    await act(async () => answer());
+    await settle();
+    expect(within(list()).queryByTitle("a 120bpm.wav")).toBeNull();
+  }, 15_000);
+
+  it("keeps the shown loop when a choice takes it out of a BPM filter", async () => {
+    render(<App />);
+    fireEvent.change(screen.getByLabelText("BPM max"), { target: { value: "130" } });
+    await waitFor(() => expect(callsOf("search").at(-1)?.filter.bpm).toEqual([0, 130]));
+    click(await row("a 120bpm.wav"));
+    answers.correct_bpm = () => void (listing = listing.filter((r) => r.sampleId !== 1));
+    tap("Double tempo");
+    await waitFor(() => expect(within(list()).queryByTitle("a 120bpm.wav")).toBeNull(), { timeout: 3000 });
+    expect(bpms()).toEqual(["100"]);
+    expect(selectedNames()).toEqual([]);
+    expect(info()).toContain("240 BPM (set by you)");
+    tap("Reset tempo");
+    expect(info()).toContain("120 BPM (from name)");
+  });
+
+  it("keeps the tempo of a shown sample that is not in the list when another folder is removed", async () => {
+    answers["plugin:dialog|message"] = () => "Remove folder";
+    answers.remove_root = () => null;
+    answers.list_roots = () => [
+      { id: 1, path: "/lib", state: "available" },
+      { id: 2, path: "/other", state: "available" },
+    ];
+    neighbors = [{ ...loop(9, "far.wav", named(90)), rootId: 2 }];
+    render(<App />);
+    click(await row("a 120bpm.wav"));
+    click(await within(similarPanel()).findByText("far.wav"));
+    tap("Double tempo");
+    await act(async () => {});
+    fireEvent.click(screen.getAllByRole("button", { name: "remove" })[0]);
+    await waitFor(() => expect(callsOf("remove_root")).toEqual([{ root: 1 }]));
+    await act(async () => {});
+    expect(info()).toContain("180 BPM (set by you)");
+  });
+
+  it("keeps a tempo choice in the list when another folder is removed", async () => {
+    answers["plugin:dialog|message"] = () => "Remove folder";
+    answers.remove_root = () => null;
+    answers.list_roots = () => [
+      { id: 1, path: "/lib", state: "available" },
+      { id: 2, path: "/other", state: "available" },
+    ];
+    render(<App />);
+    click(await row("a 120bpm.wav"));
+    tap("Double tempo");
+    await act(async () => {});
+    // The list is not answered again, as when the engine is slow.
+    answers.search = () => new Promise(() => {});
+    fireEvent.click(screen.getAllByRole("button", { name: "remove" })[1]);
+    await waitFor(() => expect(callsOf("remove_root")).toEqual([{ root: 2 }]));
+    await act(async () => {});
+    click(await row("c.wav"));
+    click(await row("a 120bpm.wav"));
+    expect(info()).toContain("240 BPM (set by you)");
+  });
+
+  it("does not hand a choice on to a new sample with the id of a removed one", async () => {
+    answers["plugin:dialog|message"] = () => "Remove folder";
+    render(<App />);
+    click(await row("a 120bpm.wav"));
+    tap("Double tempo");
+    await waitFor(() => expect(callsOf("correct_bpm")).toHaveLength(1));
+    await act(async () => {});
+    answers.remove_root = () => void (listing = [loop(1, "new.wav", named(80))]);
+    fireEvent.click(screen.getByRole("button", { name: "remove" }));
+    await waitFor(() => expect(callsOf("remove_root")).toHaveLength(1));
+    click(await row("new.wav"));
+    expect(info()).toContain("80 BPM (from name)");
   });
 });

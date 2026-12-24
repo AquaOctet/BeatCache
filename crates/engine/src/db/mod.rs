@@ -53,6 +53,8 @@ pub enum Error {
     VectorDimension { expected: usize, got: usize },
     #[error("the vector holds numbers that are not finite or far too large")]
     UnusableVector,
+    #[error("a tempo must be between 20 and 500 BPM, not {0}")]
+    InvalidBpm(f64),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -163,6 +165,8 @@ pub struct Sample {
     pub category: Option<String>,
     pub category_confidence: Option<f64>,
     pub corrected_category: Option<String>,
+    /// The tempo the owner chose; `descriptors.bpm` stays the detected one.
+    pub corrected_bpm: Option<f64>,
 }
 
 /// A `paths` row.
@@ -312,6 +316,7 @@ impl Library {
         )?;
         migrations::migrate(&mut conn)?;
         queries::track_sample_ids(&conn)?;
+        queries::add_functions(&conn)?;
         let mut readers = Vec::with_capacity(READERS);
         for _ in 0..READERS {
             let reader = Connection::open(path)?;
@@ -319,6 +324,7 @@ impl Library {
                 "PRAGMA busy_timeout = 5000; \
                  PRAGMA query_only = ON;",
             )?;
+            queries::add_functions(&reader)?;
             readers.push(Mutex::new(reader));
         }
         Ok(Self {
@@ -507,6 +513,11 @@ impl Library {
     /// and on the sample row.
     pub fn correct_category(&self, id: SampleId, category: Option<&str>) -> Result<()> {
         self.with(|c| queries::correct_category(c, id, category))
+    }
+
+    /// Stores the tempo the owner chose, 20 to 500 BPM; `None` clears it.
+    pub fn correct_bpm(&self, id: SampleId, bpm: Option<f64>) -> Result<()> {
+        self.with(|c| queries::correct_bpm(c, id, bpm))
     }
 
     /// Every path row of a sample, those in available roots first, so the

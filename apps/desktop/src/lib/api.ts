@@ -24,6 +24,15 @@ export interface FolderNode {
   missing: number;
 }
 
+/** The tempo of a loop. */
+export interface Tempo {
+  bpm: number;
+  source: "you" | "name" | "folder" | "length";
+  /** The tempo without the owner's choice, and its source. */
+  auto: number | null;
+  autoSource: "name" | "folder" | "length" | null;
+}
+
 export interface SampleRow {
   sampleId: number;
   rootId: number;
@@ -32,11 +41,12 @@ export interface SampleRow {
   state: UiState;
   category: string | null;
   duration: number | null;
-  bpm: number | null;
   key: string | null;
   loudnessLufs: number | null;
   brightness: number | null;
   isLoop: boolean | null;
+  /** Null for one-shots and loops without a usable tempo. */
+  tempo: Tempo | null;
 }
 
 export interface Page {
@@ -236,6 +246,8 @@ const toKeys = (paths: [number, string][]) => paths.map(([rootId, relPath]) => r
 
 export const api = {
   engineVersion: () => invoke<string>("engine_version"),
+  /** The version in tauri.conf.json, which the installers carry. */
+  appVersion: () => invoke<string>("plugin:app|version"),
 
   addRoot: (path: string) => invoke<Root>("add_root", { path }),
   removeRoot: (root: number) => invoke<void>("remove_root", { root }),
@@ -287,6 +299,8 @@ export const api = {
   categories: () => invoke<Category[]>("categories"),
   correctCategory: (sample: number, category: string | null) =>
     invoke<boolean>("correct_category", { sample, category }),
+  /** The owner's tempo for a loop; null goes back to the automatic one. */
+  correctBpm: (sample: number, bpm: number | null) => invoke<void>("correct_bpm", { sample, bpm }),
   retrain: () => invoke<void>("retrain"),
   analyzeNow: (sample: number) => invoke<void>("analyze_now", { sample }),
 

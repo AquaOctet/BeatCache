@@ -9,7 +9,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 import SampleList from "./SampleList";
-import type { SampleRow } from "../lib/api";
+import { rowKey, type SampleRow } from "../lib/api";
 
 function makeRows(n: number): SampleRow[] {
   const rows: SampleRow[] = [];
@@ -22,11 +22,11 @@ function makeRows(n: number): SampleRow[] {
       state: i % 7 === 0 ? "waiting" : "analyzed",
       category: i % 7 === 0 ? null : i % 5 === 0 ? null : "kick",
       duration: 0.5,
-      bpm: 120,
       key: "C",
       loudnessLufs: -12,
       brightness: 2400,
       isLoop: false,
+      tempo: null,
     });
   }
   return rows;
@@ -48,6 +48,7 @@ const baseProps = {
   onAnalyzeNow: noop,
   onRetrain: noop,
   onStop: noop,
+  withChoice: (row: SampleRow) => row,
 };
 
 describe("SampleList", () => {
@@ -124,6 +125,16 @@ describe("SampleList", () => {
     expect(onDrag).toHaveBeenCalledTimes(1);
   });
 
+  it("shows the BPM as the player does, and none without a tempo", () => {
+    const rows = makeRows(4);
+    [130.0043, 92.5, 46.25].forEach((bpm, i) => {
+      rows[i] = { ...rows[i], isLoop: true, tempo: { bpm, source: "length", auto: bpm, autoSource: "length" } };
+    });
+    render(<SampleList {...baseProps} rows={rows} total={4} initialRect={{ width: 900, height: 300 }} />);
+    const shown = screen.getAllByRole("row").filter((r) => r.dataset.index !== undefined);
+    expect(shown.map((r) => r.querySelector(".col-num")?.textContent)).toEqual(["130", "92.5", "46.3", ""]);
+  });
+
   it("shows an uncertain badge distinct from the waiting state badge", () => {
     const rows = makeRows(2);
     // row 0 is waiting (no category); make row 1 analyzed but uncertain.
@@ -135,5 +146,34 @@ describe("SampleList", () => {
     expect(first[1]).toHaveTextContent("uncertain");
     expect(first[1]).not.toHaveTextContent("waiting");
     expect(screen.getByRole("button", { name: /retrain now/i })).toBeInTheDocument();
+  });
+
+  it("goes on from where the focused row was when it moves out of the loaded rows", () => {
+    const rows = makeRows(20);
+    const onSelect = vi.fn();
+    const list = (shown: (SampleRow | undefined)[], focusedKey: string | null) => (
+      <SampleList
+        {...baseProps}
+        rows={shown as SampleRow[]}
+        total={shown.length}
+        focusedKey={focusedKey}
+        onSelect={onSelect}
+        initialRect={{ width: 900, height: 600 }}
+      />
+    );
+    const key = rowKey(rows[5]);
+    const { rerender } = render(list(rows, key));
+    const moved: (SampleRow | undefined)[] = [...rows.slice(0, 5), ...rows.slice(6), undefined];
+    rerender(list(moved, key));
+    const body = screen.getByTestId("sample-list-body");
+    fireEvent.keyDown(body, { key: "ArrowDown" });
+    expect(onSelect.mock.lastCall?.[1]).toBe(rows[6]);
+    fireEvent.keyDown(body, { key: "ArrowUp" });
+    expect(onSelect.mock.lastCall?.[1]).toBe(rows[4]);
+    // Another listing starts at its first row.
+    rerender(list([], key));
+    rerender(list(moved, key));
+    fireEvent.keyDown(body, { key: "ArrowDown" });
+    expect(onSelect.mock.lastCall?.[1]).toBe(rows[0]);
   });
 });

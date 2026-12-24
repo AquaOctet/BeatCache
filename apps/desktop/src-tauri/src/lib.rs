@@ -120,6 +120,7 @@ pub fn run() {
             commands::peaks,
             commands::categories,
             commands::correct_category,
+            commands::correct_bpm,
             commands::retrain,
             commands::analyze_now,
             commands::subscribe_progress,

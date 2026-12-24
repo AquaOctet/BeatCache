@@ -13,6 +13,7 @@ import {
   type Sort,
   type SortKey,
 } from "../lib/api";
+import { bpmText } from "../lib/grid";
 import { useFileDrag, type OnDrag } from "../lib/useFileDrag";
 
 export interface SampleListProps {
@@ -22,6 +23,8 @@ export interface SampleListProps {
    */
   rows: (SampleRow | undefined)[];
   total: number;
+  /** The row with the tempo chosen for it. */
+  withChoice: (row: SampleRow) => SampleRow;
   categories: Category[];
   /** Keys of the selected rows and of the focused one, see `rowKey`. */
   selected: Set<string>;
@@ -80,6 +83,7 @@ export default function SampleList(props: SampleListProps) {
   const {
     rows,
     total,
+    withChoice,
     categories,
     selected,
     focusedKey,
@@ -133,6 +137,11 @@ export default function SampleList(props: SampleListProps) {
     onVisibleRange?.(firstVisible, lastVisible);
   }, [firstVisible, lastVisible, rows.length, onVisibleRange]);
 
+  /** Where the focused row was last seen in this listing: the arrow keys go on
+   * from there when a refresh has moved it to a page that is not loaded. */
+  const lastFocused = useRef(-1);
+  if (rows.length === 0 || focusedKey === null) lastFocused.current = -1;
+  else if (focusedIndex >= 0) lastFocused.current = focusedIndex;
   // A new listing (scope, filter, or sort changed) starts from the top.
   const hadRows = useRef(false);
   useEffect(() => {
@@ -235,7 +244,9 @@ export default function SampleList(props: SampleListProps) {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       const delta = e.key === "ArrowDown" ? 1 : -1;
-      const base = focusedIndex < 0 ? (delta > 0 ? -1 : rows.length) : focusedIndex;
+      // The next row has moved up into the place the focused one left.
+      const left = lastFocused.current < 0 ? (delta > 0 ? 0 : rows.length) : lastFocused.current;
+      const base = focusedIndex >= 0 ? focusedIndex : delta > 0 ? left - 1 : left;
       const next = Math.min(rows.length - 1, Math.max(0, base + delta));
       navigate(next, e.shiftKey ? "range" : "single");
     } else if (e.key === " ") {
@@ -327,6 +338,7 @@ export default function SampleList(props: SampleListProps) {
               rendered.add(key);
               const isSelected = selected.has(key);
               const uncertain = row.state === "analyzed" && row.category === null;
+              const { tempo } = withChoice(row);
               return (
                 <div
                   key={reactKey}
@@ -370,7 +382,7 @@ export default function SampleList(props: SampleListProps) {
                     )}
                     {row.isLoop ? <span className="badge badge-loop">loop</span> : null}
                   </div>
-                  <div className="col col-num">{formatNumber(row.bpm)}</div>
+                  <div className="col col-num">{tempo && bpmText(tempo.bpm)}</div>
                   <div className="col col-key">{row.key ?? ""}</div>
                   <div className="col col-num">{formatDuration(row.duration)}</div>
                   <div className="col col-num">{formatNumber(row.loudnessLufs, 1)}</div>

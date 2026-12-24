@@ -92,11 +92,11 @@ describe("App list loading", () => {
         state: "analyzed",
         category: "kick",
         duration: 1,
-        bpm: null,
         key: null,
         loudnessLufs: null,
         brightness: null,
         isLoop: false,
+        tempo: null,
       }));
       return Promise.resolve({ rows, total: 50_000 });
     });

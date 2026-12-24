@@ -41,6 +41,41 @@ fn a_changed_file_is_looked_up_by_root_and_key() {
     check();
 }
 
+/// The tempo of every path in the library is a cost only those pay who ask.
+#[test]
+fn only_a_listing_by_bpm_works_out_tempos() {
+    use crate::search::SortKey;
+    let sql = |filter: &Filter, key| {
+        let w = queries::listing_conditions(&Scope::Library, filter);
+        queries::listing_sql(&w, Sort::new(key, false))
+    };
+    let others = Filter {
+        categories: vec!["loop".into()],
+        is_loop: Some(true),
+        keys: vec!["C".into()],
+        duration: Some((0.0, 1.0)),
+        loudness: Some((-20.0, 0.0)),
+        text: Some("bpm".into()),
+        ..Default::default()
+    };
+    for key in [
+        SortKey::Path,
+        SortKey::Name,
+        SortKey::Duration,
+        SortKey::Loudness,
+        SortKey::Category,
+        SortKey::AnalysisState,
+    ] {
+        assert!(!sql(&others, key).contains("shown_bpm"), "{key:?}");
+    }
+    assert!(sql(&others, SortKey::Bpm).contains("shown_bpm"));
+    let by_bpm = Filter {
+        bpm: Some((100.0, 130.0)),
+        ..Default::default()
+    };
+    assert!(sql(&by_bpm, SortKey::Path).contains("shown_bpm"));
+}
+
 #[test]
 fn the_default_listing_walks_the_path_index_without_sorting() {
     let tmp = tempfile::tempdir().unwrap();
