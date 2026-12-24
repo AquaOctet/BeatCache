@@ -6,6 +6,7 @@
 import { useEffect, useState } from "react";
 import { api, type Root, type SampleDetail, type SampleRow, type Scope, type SimilarResult } from "../lib/api";
 import { absolutePath } from "../lib/api";
+import { useStored } from "../lib/useStored";
 import { useFileDrag, type OnDrag } from "../lib/useFileDrag";
 import { formatDuration } from "./SampleList";
 
@@ -29,6 +30,8 @@ const K = 50;
  * keys does not run a library-wide search for every sample passed. */
 const SETTLE_MS = 200;
 
+const folderOf = (row: SampleRow) => row.relPath.split("/").slice(0, -1).join("/");
+
 export default function SimilarPanel({
   reference,
   currentId,
@@ -41,7 +44,7 @@ export default function SimilarPanel({
   onAnalyzeNow,
 }: SimilarPanelProps) {
   const { arm: armDrag } = useFileDrag(onDrag);
-  const [wholeLibrary, setWholeLibrary] = useState(false);
+  const [wholeLibrary, setWholeLibrary] = useStored("similar.library", (stored) => stored !== "false");
   const [detail, setDetail] = useState<SampleDetail | null>(null);
   const [result, setResult] = useState<SimilarResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -55,7 +58,11 @@ export default function SimilarPanel({
   // A folder that went offline, returned, or was removed changes who can be a
   // neighbor.
   const reachable = [...roots.values()].filter((r) => r.state !== "offline").map((r) => r.id).join();
-  const effectiveScope: Scope = wholeLibrary ? { root: null, folder: null } : scope;
+  // Without a folder picked in the tree, "This folder" is the one the
+  // reference is in; everything would be the same as "Whole library".
+  const folder: Scope =
+    scope.folder === null && reference ? { root: reference.rootId, folder: folderOf(reference) || null } : scope;
+  const effectiveScope: Scope = wholeLibrary ? { root: null, folder: null } : folder;
 
   useEffect(() => {
     setQueued(false);
@@ -92,7 +99,7 @@ export default function SimilarPanel({
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [referenceId, wholeLibrary, scope.root, scope.folder, pendingTick, reachable]);
+  }, [referenceId, effectiveScope.root, effectiveScope.folder, pendingTick, reachable]);
 
   const analyzeNow = () => {
     if (referenceId === null) return;
@@ -105,7 +112,7 @@ export default function SimilarPanel({
       <div className="panel-header">
         <h2>Similar</h2>
         <div className="scope-toggle" role="group" aria-label="Similarity scope">
-          <button type="button" className={`chip${!wholeLibrary ? " on" : ""}`} aria-pressed={!wholeLibrary} onClick={() => setWholeLibrary(false)}>
+          <button type="button" className={`chip${!wholeLibrary ? " on" : ""}`} aria-pressed={!wholeLibrary} title={folder.folder ?? undefined} onClick={() => setWholeLibrary(false)}>
             This folder
           </button>
           <button type="button" className={`chip${wholeLibrary ? " on" : ""}`} aria-pressed={wholeLibrary} onClick={() => setWholeLibrary(true)}>
@@ -161,7 +168,10 @@ export default function SimilarPanel({
                   }}
                   title={row.relPath}
                 >
-                  <span className="similar-name">{row.name}</span>
+                  <span className="similar-name">
+                    {row.name}
+                    <span className="similar-folder">{folderOf(row).split("/").slice(-2).join(" / ")}</span>
+                  </span>
                   <span className="muted">{row.category ?? ""}</span>
                   <span className="muted">{formatDuration(row.duration)}</span>
                   <span className="muted distance">{distance.toFixed(3)}</span>

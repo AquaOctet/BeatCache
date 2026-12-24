@@ -711,6 +711,13 @@ select {
 .similar-row .mini {
   line-height: 14px;
 }
+.similar-folder {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 11px;
+}
 .similar-name {
   overflow: hidden;
   text-overflow: ellipsis;
