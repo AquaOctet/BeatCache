@@ -30,6 +30,7 @@ import Waveform from "./components/Waveform";
 import SimilarPanel from "./components/SimilarPanel";
 import ProgressBar from "./components/ProgressBar";
 import ThemeMenu from "./components/ThemeMenu";
+import UpdateMenu from "./components/UpdateMenu";
 
 /** Rows per page; pages load on demand as the list scrolls to them. */
 const PAGE = 200;
@@ -739,14 +740,19 @@ export default function App() {
         onDrag={onDrag}
         onAnalyzeNow={onAnalyzeNow}
       />
-      <ProgressBar
-        progress={progress}
-        roots={rootsMap}
-        messages={messages}
-        onNextMessage={() => setLastError({ drop: "shown" })}
-        onDismissMessages={() => setLastError({ drop: "all" })}
-      />
-      <ThemeMenu />
+      <div className="bottom-bar">
+        <ProgressBar
+          progress={progress}
+          roots={rootsMap}
+          messages={messages}
+          onNextMessage={() => setLastError({ drop: "shown" })}
+          onDismissMessages={() => setLastError({ drop: "all" })}
+        />
+        <div className="bottom-end">
+          <UpdateMenu />
+          <ThemeMenu />
+        </div>
+      </div>
     </div>
   );
 }

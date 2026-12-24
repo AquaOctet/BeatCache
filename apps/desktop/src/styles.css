@@ -657,8 +657,17 @@ select {
 }
 
 /* ---- progress ---- */
-.progress-bar {
+/* What stands at the right end takes its room from the first line only; the
+   list of failed samples below has the whole width. */
+.bottom-bar {
   grid-area: progress;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.progress-bar {
+  grid-area: 1 / 1 / 2 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
   border-top: 1px solid var(--border);
   background: var(--panel);
   padding: 4px 8px;
@@ -669,8 +678,6 @@ select {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  /* Room for the theme menu. */
-  padding-right: 162px;
 }
 .meter {
   width: 160px;
@@ -695,6 +702,7 @@ select {
   overflow-wrap: anywhere;
 }
 .failed-list {
+  grid-column: 1 / -1;
   list-style: none;
   margin: 4px 0 0;
   padding: 4px 0 0;
@@ -706,17 +714,61 @@ select {
   color: var(--danger);
 }
 
-/* ---- theme menu ---- */
-/* Stands in the free right end of the progress bar. */
-.theme-menu {
-  grid-area: progress;
-  justify-self: end;
+/* ---- updates and theme, at the right end of the bottom bar ---- */
+.bottom-end {
+  grid-area: 1 / 2;
   align-self: start;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 8px 4px 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.update-menu {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.update-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 2;
+  display: grid;
+  gap: 8px;
+  width: 340px;
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  white-space: normal;
+}
+.update-popover label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.update-popover p {
+  margin: 0;
+}
+.update-result {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.update-result button {
+  flex: none;
+}
+.update-address {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.theme-menu {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 8px;
-  font-size: 12px;
   color: var(--muted);
 }
 .theme-menu select {

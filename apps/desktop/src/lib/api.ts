@@ -247,6 +247,8 @@ const toKeys = (paths: [number, string][]) => paths.map(([rootId, relPath]) => r
 
 export const api = {
   engineVersion: () => invoke<string>("engine_version"),
+  /** The version in tauri.conf.json, which the installers carry. */
+  appVersion: () => invoke<string>("plugin:app|version"),
 
   addRoot: (path: string) => invoke<Root>("add_root", { path }),
   removeRoot: (root: number) => invoke<void>("remove_root", { root }),

@@ -6,6 +6,13 @@ dragging audio samples into a DAW. Built as a reusable Rust engine
 client. Targets macOS and Linux. Windows is parked: the code still builds there,
 but nobody is testing it.
 
+Installers and release notes are in the public project
+[sample-organizer-downloads](https://gitlab.com/void-realm-solutions/sample-organizer-downloads/-/releases).
+The app asks GitLab for a newer version when it starts, at most once a day, and
+shows a note with a link when there is one. It sends nothing about you or your
+samples and installs nothing by itself. To turn this off, click the version
+number in the bottom bar.
+
 ## Layout
 
 ```
