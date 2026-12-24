@@ -25,11 +25,12 @@ use std::{
 
 use engine::db::{Library, SampleId};
 use engine::path::RelPath;
-use engine::player::{files, PlayerError, Renders, Repitch};
+use engine::player::{files, PlayerError, Renders, TempoChange};
 use engine::tempo;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime, State, Window};
 
+use crate::commands::ModeDto;
 use crate::state::AppState;
 
 /// Preview image shown under the cursor while dragging (the app icon).
@@ -72,6 +73,7 @@ pub struct DragStarted {
 #[derive(Deserialize, Clone, Debug)]
 pub struct ProjectDto {
     bpm: f64,
+    mode: ModeDto,
     /// Tempos chosen for samples in this session, saved or not; `None` is the
     /// automatic one.
     choices: HashMap<i64, Option<f64>>,
@@ -107,7 +109,7 @@ fn tempo_changes(
     lib: &Library,
     paths: &[PathBuf],
     project: &ProjectDto,
-) -> Result<Vec<Option<Repitch>>, String> {
+) -> Result<Vec<Option<TempoChange>>, String> {
     let roots = lib.list_roots().map_err(|e| e.to_string())?;
     let change = |path: &PathBuf| {
         let found = roots
@@ -127,14 +129,15 @@ fn tempo_changes(
         };
         let SampleId(id) = id;
         let chosen = project.choices.get(&id).copied();
-        tempo::resolve(
-            rel.as_str(),
-            sample.duration,
-            sample.descriptors.is_loop == Some(true),
-            chosen.unwrap_or(sample.corrected_bpm),
-        )
-        .map(|t| Repitch::new(t.bpm, project.bpm).map_err(|e| e.to_string()))
-        .transpose()
+        let is_loop = sample.descriptors.is_loop == Some(true);
+        let corrected = chosen.unwrap_or(sample.corrected_bpm);
+        tempo::resolve(rel.as_str(), sample.duration, is_loop, corrected)
+            .map(|t| {
+                TempoChange::new(project.mode.to_mode(), t.bpm, project.bpm)
+                    .map(|c| c.of_one_shot(!is_loop && t.auto.is_none()))
+                    .map_err(|e| e.to_string())
+            })
+            .transpose()
     };
     paths.iter().map(change).collect()
 }
@@ -153,7 +156,7 @@ fn render_loops(
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<ReadyFiles>, String> {
     let changes = tempo_changes(lib, &paths, project)?;
-    let loops: Vec<(PathBuf, Repitch)> = paths
+    let loops: Vec<(PathBuf, TempoChange)> = paths
         .iter()
         .zip(&changes)
         .filter_map(|(path, change)| Some((path.clone(), (*change)?)))
@@ -567,6 +570,7 @@ mod tests {
 
     fn project(bpm: f64) -> ProjectDto {
         ProjectDto {
+            mode: ModeDto::Repitch,
             bpm,
             choices: HashMap::new(),
         }
@@ -612,10 +616,14 @@ mod tests {
         let id = SampleId(1);
         let changes = |choice: Option<Option<f64>>| {
             let choices = choice.map(|c| (id.0, c)).into_iter().collect();
-            let project = ProjectDto { bpm: 90.0, choices };
+            let project = ProjectDto {
+                mode: ModeDto::Stretch,
+                bpm: 90.0,
+                choices,
+            };
             tempo_changes(&f.lib, &paths, &project).unwrap()[0]
         };
-        let at = |bpm| Some(Repitch::new(bpm, 90.0).unwrap());
+        let at = |bpm| Some(TempoChange::stretch(bpm, 90.0).unwrap());
         assert_eq!(changes(None), at(120.0));
         assert_eq!(changes(Some(Some(60.0))), at(60.0));
         f.lib.correct_bpm(id, Some(240.0)).unwrap();
@@ -624,6 +632,16 @@ mod tests {
         assert_eq!(changes(Some(None)), at(120.0));
         // What no owner's choice can be is not used.
         assert_eq!(changes(Some(Some(9e9))), at(120.0));
+
+        // A one-shot is stretched as one, as it is when it is played.
+        let kick = [f.sample("kick.wav")];
+        f.lib.correct_bpm(SampleId(2), Some(70.0)).unwrap();
+        let project_90 = ProjectDto {
+            mode: ModeDto::Stretch,
+            ..project(90.0)
+        };
+        let change = tempo_changes(&f.lib, &kick, &project_90).unwrap()[0];
+        assert_eq!(change, Some(at(70.0).unwrap().of_one_shot(true)));
 
         let odd = tempo_changes(&f.lib, &paths, &project(f64::NAN));
         assert!(odd.unwrap_err().contains("40 to 250"));

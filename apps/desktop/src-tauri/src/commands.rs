@@ -11,7 +11,7 @@ use std::sync::Arc;
 use engine::analyze::category::{self, CONFIDENCE_FLOOR};
 use engine::analyze::taxonomy::Category;
 use engine::db::{AnalysisState, Library, PathEntry, RootId, RootState, Sample, SampleId};
-use engine::player::{Heard, Repitch, Started};
+use engine::player::{Heard, Mode, Started, TempoChange};
 use engine::search::{self, Filter, Scope, Sort, SortKey};
 use engine::tempo::{self, Tempo, TempoSource};
 use serde::{Deserialize, Serialize};
@@ -811,18 +811,40 @@ pub struct LoopTempoDto {
     /// The loop's tempo as the app shows it, saved or not.
     pub bpm: f64,
     pub project_bpm: f64,
+    pub mode: ModeDto,
+    /// Neither taken for a loop nor whole bars long by its name.
+    pub one_shot: bool,
+}
+
+/// Mirrors [`engine::player::Mode`].
+#[derive(Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum ModeDto {
+    Repitch,
+    Stretch,
+}
+
+impl ModeDto {
+    pub fn to_mode(self) -> Mode {
+        match self {
+            Self::Repitch => Mode::Repitch,
+            Self::Stretch => Mode::Stretch,
+        }
+    }
 }
 
 impl LoopTempoDto {
-    fn to_repitch(self) -> Result<Repitch, String> {
-        Repitch::new(self.bpm, self.project_bpm).map_err(err)
+    fn to_change(self) -> Result<TempoChange, String> {
+        TempoChange::new(self.mode.to_mode(), self.bpm, self.project_bpm)
+            .map(|c| c.of_one_shot(self.one_shot))
+            .map_err(err)
     }
 }
 
 impl HeardDto {
     fn to_heard(self) -> Result<Heard, String> {
         Ok(Heard {
-            repitch: self.tempo.map(LoopTempoDto::to_repitch).transpose()?,
+            change: self.tempo.map(LoopTempoDto::to_change).transpose()?,
             repeat: self.repeat,
         })
     }
@@ -889,9 +911,9 @@ pub async fn prepare_loop(
     tempo: LoopTempoDto,
 ) -> Result<(), String> {
     blocking(&state, move |s| {
-        let repitch = tempo.to_repitch()?;
+        let change = tempo.to_change()?;
         let path = sample_path(&s.library, SampleId(sample))?;
-        s.player.prepare(&path, &repitch).map_err(err)
+        s.player.prepare(&path, &change).map_err(err)
     })
     .await
 }

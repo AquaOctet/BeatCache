@@ -28,6 +28,17 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Signalsmith Stretch
+
+Stretch keeps the pitch of a loop with Signalsmith Stretch and Signalsmith
+Linear (https://github.com/Signalsmith-Audio/signalsmith-stretch), copied
+unchanged to `crates/signalsmith/vendor`. MIT licence:
+
+Copyright (c) 2022 Geraint Luff / Signalsmith Audio Ltd.
+Copyright (c) 2025 Signalsmith Audio
+
+The permission notice is the one above, under EfficientAT.
+
 ## Radical
 
 The colours of the theme "Radical" (`apps/desktop/src/themes.css`) are based on

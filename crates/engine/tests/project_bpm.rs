@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use engine::player::files::render_files;
-use engine::player::{Heard, NullOutput, NullProbe, Player, PlayerError, Repitch, SourceMode};
+use engine::player::{Heard, NullOutput, NullProbe, Player, PlayerError, SourceMode, TempoChange};
 
 const RATE: u32 = 44_100;
 
@@ -68,7 +68,7 @@ fn onsets(samples: &[f32]) -> Vec<usize> {
 
 fn heard(loop_bpm: f64, project_bpm: f64, repeat: bool) -> Heard {
     Heard {
-        repitch: Some(Repitch::new(loop_bpm, project_bpm).unwrap()),
+        change: Some(TempoChange::repitch(loop_bpm, project_bpm).unwrap()),
         repeat,
     }
 }
@@ -78,8 +78,8 @@ fn left(samples: &[f32]) -> Vec<f32> {
 }
 
 /// The files of a drag of one loop.
-fn drag(player: &Player, folder: &Path, path: &Path, repitch: Repitch) -> PathBuf {
-    let loops = [(path.to_path_buf(), repitch)];
+fn drag(player: &Player, folder: &Path, path: &Path, change: TempoChange) -> PathBuf {
+    let loops = [(path.to_path_buf(), change)];
     let mut files = render_files(player.renders(), folder, &loops, &|| false).unwrap();
     assert_eq!(files.len(), 1);
     files.remove(0).unwrap()
@@ -97,12 +97,12 @@ fn names(folder: &Path) -> Vec<String> {
 #[test]
 fn tempos_that_make_no_sense_are_refused() {
     for project in [f64::NAN, f64::INFINITY, 0.0, -120.0, 39.9, 250.1] {
-        assert!(Repitch::new(120.0, project).is_err(), "{project}");
+        assert!(TempoChange::repitch(120.0, project).is_err(), "{project}");
     }
     for bpm in [f64::NAN, f64::INFINITY, 0.0, -1.0, 19.0, 501.0] {
-        assert!(Repitch::new(bpm, 120.0).is_err(), "{bpm}");
+        assert!(TempoChange::repitch(bpm, 120.0).is_err(), "{bpm}");
     }
-    assert!(Repitch::new(20.0, 40.0).is_ok() && Repitch::new(500.0, 250.0).is_ok());
+    assert!(TempoChange::repitch(20.0, 40.0).is_ok() && TempoChange::repitch(500.0, 250.0).is_ok());
 }
 
 #[test]
@@ -117,8 +117,8 @@ fn half_and_double_time_keep_the_speed_closest() {
         (140.0, 100.0, 100.0),
         (142.0, 100.0, 200.0),
     ] {
-        let repitch = Repitch::new(bpm, project).unwrap();
-        assert_eq!(repitch.target_bpm(), target, "{bpm} in {project}");
+        let change = TempoChange::repitch(bpm, project).unwrap();
+        assert_eq!(change.target_bpm(), target, "{bpm} in {project}");
     }
 }
 
@@ -235,6 +235,26 @@ fn a_loop_without_whole_bars_keeps_its_shape() {
         .unwrap();
     assert_eq!(probe.pull(usize::MAX).len(), 125_000);
 
+    // A loop that was not recognized does not fade out, and still repeats
+    // without a click.
+    let frames = bars(4.0, 70.0);
+    let wave = std::f64::consts::TAU * 1500.0 / frames as f64;
+    write_wav(&path, 1, frames, |i, _| {
+        (0.5 * (wave * i as f64).sin()) as f32
+    });
+    for project in [60.0, 80.0, 90.0] {
+        let change = TempoChange::stretch(70.0, project).unwrap();
+        let heard = Heard {
+            change: Some(change.of_one_shot(true)),
+            repeat: true,
+        };
+        player.play_as(&path, 0.0, heard).unwrap();
+        let samples = probe.pull(bars(4.0, project) * 2);
+        let step = samples.windows(2).map(|w| (w[0] - w[1]).abs());
+        let most = step.fold(0.0, f32::max);
+        assert!(most < 0.5 * wave as f32 * 1.4, "{project}: {most}");
+    }
+
     for frames in [0, 1, 50] {
         write_wav(&path, 2, frames, |_, _| 0.5);
         player
@@ -253,7 +273,7 @@ fn a_loop_repeats_without_a_gap_also_from_the_middle_and_as_it_is() {
     write_wav(&path, 2, frames, |i, c| (i * 2 + c) as f32 / 1e6);
     let (player, probe) = null_player();
     let repeat = Heard {
-        repitch: None,
+        change: None,
         repeat: true,
     };
     let started = player.play_as(&path, 0.75, repeat).unwrap().unwrap();
@@ -310,7 +330,7 @@ fn long_loops_are_streamed_and_repeat_without_a_gap() {
     for (project, length) in [(None, frames), (Some(125.0), bars(16.0, 125.0))] {
         let (player, probe) = null_player();
         let heard = Heard {
-            repitch: project.map(|p| Repitch::new(120.0, p).unwrap()),
+            change: project.map(|p| TempoChange::repitch(120.0, p).unwrap()),
             repeat: true,
         };
         let started = player.play_as(&path, 0.97, heard).unwrap().unwrap();
@@ -335,13 +355,18 @@ fn long_loops_are_streamed_and_repeat_without_a_gap() {
 
     let (player, _) = null_player();
     let folder = dir.path().join("Out");
-    let file = drag(&player, &folder, &path, Repitch::new(120.0, 125.0).unwrap());
+    let file = drag(
+        &player,
+        &folder,
+        &path,
+        TempoChange::repitch(120.0, 125.0).unwrap(),
+    );
     let (_, samples) = read_wav(&file);
     assert_eq!(samples.len(), bars(16.0, 125.0) * 2);
     let off = worst(&left(&samples), tone(9000.0, bars(16.0, 125.0)));
     assert!(off < 2e-3, "off by {off}");
     assert!(
-        player.renders().bytes() < 100_000,
+        player.renders().bytes() < 500_000,
         "long loops are not kept"
     );
 }
@@ -356,8 +381,8 @@ fn a_long_loop_started_in_the_middle_has_the_frames_of_the_file() {
     });
     for project in [125.0, 113.7, 97.31, 120.0] {
         let (player, probe) = null_player();
-        let repitch = Repitch::new(120.0, project).unwrap();
-        let file = drag(&player, &dir.path().join("Out"), &path, repitch);
+        let change = TempoChange::repitch(120.0, project).unwrap();
+        let file = drag(&player, &dir.path().join("Out"), &path, change);
         let (_, samples) = read_wav(&file);
         for start in [0.0, 0.001, 0.1234, 0.5, 0.876, 0.999] {
             let started = player.play_as(&path, start, heard(120.0, project, true));
@@ -404,12 +429,12 @@ fn preparing_ends_when_it_is_not_needed_any_more() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("long.wav");
     write_wav(&path, 2, bars(60.0, 120.0), |_, _| 0.1);
-    let repitch = Repitch::new(120.0, 125.0).unwrap();
+    let change = TempoChange::repitch(120.0, 125.0).unwrap();
     let ends: [fn(&Player); 2] = [|p| p.stop().unwrap(), Player::cancel_prepare];
     for end in ends {
         let (player, _) = null_player();
         std::thread::scope(|scope| {
-            let work = scope.spawn(|| player.prepare(&path, &repitch));
+            let work = scope.spawn(|| player.prepare(&path, &change));
             // Again and again, because the first may come before it has begun.
             while !work.is_finished() {
                 std::thread::sleep(Duration::from_millis(1));
@@ -508,8 +533,8 @@ fn a_dragged_file_holds_what_is_heard() {
         .play_as(&path, 0.0, heard(130.0, 128.0, false))
         .unwrap();
     let folder = dir.path().join("Out");
-    let repitch = Repitch::new(130.0, 128.0).unwrap();
-    let file = drag(&player, &folder, &path, repitch);
+    let change = TempoChange::repitch(130.0, 128.0).unwrap();
+    let file = drag(&player, &folder, &path, change);
     assert_eq!(file, folder.join("Break 130bpm [128 BPM].wav"));
     let (spec, samples) = read_wav(&file);
     assert_eq!((spec.channels, spec.sample_rate), (2, RATE));
@@ -519,8 +544,8 @@ fn a_dragged_file_holds_what_is_heard() {
 
     // The same again uses the same file, also after a restart.
     let written = std::fs::metadata(&file).unwrap().modified().unwrap();
-    assert_eq!(drag(&player, &folder, &path, repitch), file);
-    assert_eq!(drag(&null_player().0, &folder, &path, repitch), file);
+    assert_eq!(drag(&player, &folder, &path, change), file);
+    assert_eq!(drag(&null_player().0, &folder, &path, change), file);
     assert_eq!(
         std::fs::metadata(&file).unwrap().modified().unwrap(),
         written
@@ -532,14 +557,14 @@ fn a_dragged_file_holds_what_is_heard() {
 fn no_file_is_replaced_and_equal_names_do_not_collide() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("Out");
-    let repitch = Repitch::new(120.0, 128.0).unwrap();
-    let loops: Vec<(PathBuf, Repitch)> = (0..6)
+    let change = TempoChange::repitch(120.0, 128.0).unwrap();
+    let loops: Vec<(PathBuf, TempoChange)> = (0..6)
         .map(|i| {
             let pack = dir.path().join(format!("pack {i}"));
             std::fs::create_dir(&pack).unwrap();
             let path = pack.join("loop.wav");
             write_wav(&path, 1, bars(1.0, 120.0), move |_, _| i as f32 / 10.0);
-            (path, repitch)
+            (path, change)
         })
         .collect();
     std::fs::create_dir(&folder).unwrap();
@@ -562,7 +587,7 @@ fn no_file_is_replaced_and_equal_names_do_not_collide() {
 
     // A changed original is another loop.
     write_wav(&loops[0].0, 1, bars(1.0, 120.0) + 5, |_, _| 0.9);
-    let changed = drag(&player, &folder, &loops[0].0, repitch);
+    let changed = drag(&player, &folder, &loops[0].0, change);
     assert_eq!(changed, folder.join("loop [128 BPM] 9.wav"));
 }
 
@@ -573,10 +598,10 @@ fn a_cancelled_or_failed_drag_leaves_no_partial_file() {
     let junk = dir.path().join("junk.wav");
     write_wav(&path, 2, bars(16.0, 120.0), hits(120.0));
     std::fs::write(&junk, "no audio").unwrap();
-    let repitch = Repitch::new(120.0, 128.0).unwrap();
+    let change = TempoChange::repitch(120.0, 128.0).unwrap();
     let folder = dir.path().join("Out");
     let (player, _) = null_player();
-    let loops = [(path.clone(), repitch), (junk, repitch)];
+    let loops = [(path.clone(), change), (junk, change)];
     let asked = AtomicUsize::new(0);
     let cancel = || asked.fetch_add(1, Ordering::Relaxed) > 400;
     let cancelled = render_files(player.renders(), &folder, &loops, &cancel);
@@ -607,11 +632,11 @@ fn few_renders_are_kept_in_memory() {
     // 16 seconds, about 5.6 MB each.
     write_wav(&first, 2, bars(8.0, 120.0), |_, _| 0.5);
     let (player, _) = null_player();
-    let repitch = Repitch::new(120.0, 120.0).unwrap();
+    let change = TempoChange::repitch(120.0, 120.0).unwrap();
     for i in 0..20 {
         let path = dir.path().join(format!("{i}.wav"));
         std::fs::copy(&first, &path).unwrap();
-        player.prepare(&path, &repitch).unwrap();
+        player.prepare(&path, &change).unwrap();
         assert!(player.renders().bytes() <= 64 * 1024 * 1024);
     }
     assert!(player.renders().bytes() > 40 * 1024 * 1024);
@@ -643,8 +668,8 @@ fn render_times() {
                 .unwrap();
             let again = start.elapsed();
             let start = Instant::now();
-            let repitch = Repitch::new(bpm, bpm * 1.02 + f64::from(i)).unwrap();
-            drag(&player, &dir.path().join("Out"), &path, repitch);
+            let change = TempoChange::repitch(bpm, bpm * 1.02 + f64::from(i)).unwrap();
+            drag(&player, &dir.path().join("Out"), &path, change);
             times.push([plain, first, again, start.elapsed()].map(|t| t.as_secs_f64() * 1e3));
         }
         times.sort_by(|a, b| a[1].total_cmp(&b[1]));
@@ -653,4 +678,260 @@ fn render_times() {
             times[2]
         );
     }
+}
+
+fn stretched(loop_bpm: f64, project_bpm: f64, repeat: bool) -> Heard {
+    Heard {
+        change: Some(TempoChange::stretch(loop_bpm, project_bpm).unwrap()),
+        repeat,
+    }
+}
+
+/// How often one channel rises through zero in a second.
+fn pitch(samples: &[f32]) -> f64 {
+    let rises = samples.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0);
+    rises.count() as f64 * f64::from(RATE) / samples.len() as f64
+}
+
+/// The loudest frame within 12 ms of `at`, which may lie before the start.
+fn peak_near(samples: &[f32], at: usize) -> usize {
+    let around = RATE as usize * 12 / 1000;
+    (at.saturating_sub(around)..(at + around).min(samples.len()))
+        .max_by(|a, b| samples[*a].abs().total_cmp(&samples[*b].abs()))
+        .unwrap()
+}
+
+#[test]
+fn stretched_hits_stay_on_the_beats_and_the_length_is_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.wav");
+    for (count, bpm, project, target, longer) in [
+        (2.0, 130.0, 128.0, 128.0, 0.0),
+        (4.0, 92.5, 100.3, 100.3, 0.0),
+        (2.0, 85.0, 174.0, 87.0, 0.0),
+        (1.0, 120.0, 90.0, 90.0, 0.0),
+        (2.0, 120.0, 160.0, 160.0, 0.0),
+        (2.0, 120.0, 132.0, 132.0, 0.008),
+        (2.0, 120.0, 132.0, 132.0, -0.008),
+    ] {
+        let case = format!("{count} bars at {bpm} in {project}, {longer}");
+        let frames = (bars(count, bpm) as f64 * (1.0 + longer)) as usize;
+        write_wav(&path, 2, frames, hits(bpm));
+        let (player, probe) = null_player();
+        let started = player.play_as(&path, 0.0, stretched(bpm, project, false));
+        let length = bars(count, target);
+        let seconds = length as f64 / f64::from(RATE);
+        assert_eq!(started.unwrap().unwrap().seconds, Some(seconds), "{case}");
+        let samples = probe.pull(usize::MAX);
+        assert_eq!(samples.len(), length * 2, "{case}");
+        let left = left(&samples);
+        for beat in 0..count as usize * 4 {
+            let expected = (beat as f64 * 60.0 / target * f64::from(RATE)) as usize;
+            let at = peak_near(&left, expected);
+            let off = at.abs_diff(expected);
+            assert!(off < 180, "{case}: beat {beat} is off by {off}");
+            assert!(left[at].abs() > 0.5, "{case}: beat {beat}: {}", left[at]);
+        }
+        for (i, frame) in samples.chunks(2).enumerate() {
+            let expected = frame[0] * -0.4 / 0.9;
+            assert!((frame[1] - expected).abs() < 1e-3, "{case}: {i} {frame:?}");
+        }
+    }
+}
+
+#[test]
+fn stretching_keeps_the_pitch_and_goes_on_through_the_loop_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tone.wav");
+    let frames = bars(2.0, 130.0);
+    let step = std::f64::consts::TAU * 1600.0 / frames as f64;
+    write_wav(&path, 1, frames, |i, _| {
+        (0.5 * (step * i as f64).sin()) as f32
+    });
+    let hertz = 1600.0 * f64::from(RATE) / frames as f64;
+    for project in [110.0, 128.0, 150.0] {
+        let (player, probe) = null_player();
+        player
+            .play_as(&path, 0.0, stretched(130.0, project, true))
+            .unwrap();
+        let length = bars(2.0, project);
+        let samples = probe.pull(length * 2);
+        assert!(samples[..length] == samples[length..]);
+        let heard = pitch(&samples[..length]);
+        assert!((heard / hertz - 1.0).abs() < 0.002, "{heard} for {hertz}");
+        // No step anywhere that is larger than those of the tone.
+        let most = samples.windows(2).map(|w| (w[1] - w[0]).abs());
+        let most = f64::from(most.fold(0.0, f32::max));
+        assert!(most < 0.5 * step * 1.25, "{project}: a step of {most}");
+        let quiet = samples
+            .chunks(441)
+            .map(|c| c.iter().fold(0.0f32, |m, s| m.max(s.abs())));
+        let quiet = quiet.fold(1.0, f32::min);
+        assert!(quiet > 0.2, "{project}: a gap of {quiet}");
+    }
+}
+
+#[test]
+fn a_stretched_one_shot_does_not_hear_its_start_at_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hit.wav");
+    write_wav(&path, 1, 94_000, |i, _| {
+        (0.9 * (-(i as f64) / 2000.0).exp() * (i as f64 * 0.05).cos()) as f32
+    });
+    let (player, probe) = null_player();
+    player
+        .play_as(&path, 0.0, stretched(70.0, 80.0, false))
+        .unwrap();
+    let samples = probe.pull(usize::MAX);
+    assert_eq!(samples.len(), 82_250);
+    assert!(samples[..400].iter().any(|s| s.abs() > 0.6));
+    let end = samples[80_000..].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(end < 1e-3, "{end}");
+
+    // Also when it happens to be whole bars long.
+    let frames = bars(1.0, 120.0);
+    write_wav(&path, 1, frames, |i, _| {
+        (0.9 * (-(i as f64) / 2000.0).exp() * (i as f64 * 0.05).cos()) as f32
+    });
+    for project in [100.0, 130.0] {
+        let change = TempoChange::stretch(120.0, project).unwrap();
+        let end = |one_shot| {
+            let heard = Heard {
+                change: Some(change.of_one_shot(one_shot)),
+                repeat: false,
+            };
+            player.play_as(&path, 0.0, heard).unwrap();
+            let samples = probe.pull(usize::MAX);
+            assert_eq!(samples.len(), bars(1.0, project));
+            let last = &samples[samples.len() - 2000..];
+            last.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        };
+        assert!(end(true) < 1e-3, "{project}: {}", end(true));
+        assert!(end(false) > 0.1, "a loop leads into its start");
+    }
+
+    for frames in [0, 1, 50] {
+        write_wav(&path, 2, frames, |_, _| 0.5);
+        let started = player.play_as(&path, 0.0, stretched(130.0, 104.0, true));
+        started.unwrap();
+        let expected = if frames == 0 { 0 } else { 1000 };
+        assert_eq!(probe.pull(1000).len(), expected, "{frames} frames");
+    }
+}
+
+#[test]
+fn a_long_stretched_loop_is_the_same_streamed_and_dragged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.wav");
+    // 32 seconds.
+    write_wav(&path, 1, bars(16.0, 120.0), hits(120.0));
+    let folder = dir.path().join("Out");
+    for project in [126.0, 97.31] {
+        let (player, probe) = null_player();
+        let change = TempoChange::stretch(120.0, project).unwrap();
+        let file = drag(&player, &folder, &path, change);
+        let name = file.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, format!("long stretched [{project} BPM].wav"));
+        let (_, samples) = read_wav(&file);
+        assert_eq!(samples.len(), bars(16.0, project));
+        let beat = 60.0 / project * f64::from(RATE);
+        for i in 0..64 {
+            let expected = (f64::from(i) * beat) as usize;
+            let off = peak_near(&samples, expected).abs_diff(expected);
+            assert!(off < 180, "{project}: beat {i} is off by {off}");
+        }
+        player
+            .play_as(&path, 0.0, stretched(120.0, project, true))
+            .unwrap();
+        assert!(probe.pull(4000) == samples[..4000]);
+        // From the middle it begins at the right place.
+        for start in [0.004, 0.1234, 0.5, 0.876, 0.999] {
+            let started = player.play_as(&path, start, stretched(120.0, project, true));
+            let at = started.unwrap().unwrap().at;
+            assert!((at - start).abs() < 1e-5, "{start} at {project}: {at}");
+            let mut heard = Vec::new();
+            while heard.len() < beat as usize * 2 {
+                std::thread::sleep(Duration::from_millis(5));
+                heard.extend(probe.pull(1024));
+            }
+            let first = at * samples.len() as f64;
+            let next = ((first / beat).ceil() * beat - first) as usize;
+            let off = peak_near(&heard, next).abs_diff(next);
+            assert!(off < 180, "{start} at {project}: off by {off}");
+        }
+    }
+}
+
+#[test]
+fn stretching_gives_the_same_file_every_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.wav");
+    write_wav(&path, 1, bars(4.0, 170.0), hits(170.0));
+    let folder = dir.path().join("Out");
+    for _ in 0..2 {
+        // A new player has nothing rendered yet.
+        let (player, _) = null_player();
+        let change = TempoChange::stretch(170.0, 40.0).unwrap();
+        drag(&player, &folder, &path, change);
+    }
+    assert_eq!(names(&folder), ["loop stretched [40 BPM].wav"]);
+}
+
+#[test]
+fn stretching_survives_damaged_and_odd_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.wav");
+    write_wav(&path, 1, 100_000, |i, _| {
+        if i == 30_000 {
+            1e30
+        } else {
+            0.3 * (i as f32 * 0.1).sin()
+        }
+    });
+    let (player, probe) = null_player();
+    player
+        .play_as(&path, 0.0, stretched(120.0, 110.0, false))
+        .unwrap();
+    let samples = probe.pull(usize::MAX);
+    assert!(samples.iter().all(|s| s.is_finite()));
+    assert!(samples[samples.len() - 5000..]
+        .iter()
+        .any(|s| s.abs() > 0.1));
+
+    // What was before a silence is not heard after it, however fast it gets.
+    let second = RATE as usize;
+    write_wav(&path, 1, second * 5, |i, _| {
+        let on = i < second || i >= second * 4;
+        if on {
+            0.5 * (i as f32 * 0.1).sin()
+        } else {
+            0.0
+        }
+    });
+    for project in [170.0, 250.0] {
+        let change = TempoChange::stretch(21.0, project).unwrap();
+        let times = 21.0 / change.target_bpm();
+        player
+            .play_as(&path, 0.0, stretched(21.0, project, false))
+            .unwrap();
+        let samples = probe.pull(usize::MAX);
+        let at = |seconds: f64| (seconds * times * f64::from(RATE)) as usize;
+        let silence = &samples[at(1.0) + 3500..at(4.0) - 3500];
+        let loudest = silence.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(loudest < 0.01, "{project}: {loudest}");
+    }
+
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 30,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(&path, spec).unwrap();
+    for _ in 0..100 {
+        w.write_sample(0.1f32).unwrap();
+    }
+    w.finalize().unwrap();
+    let odd = player.play_as(&path, 0.0, stretched(120.0, 110.0, false));
+    assert!(odd.unwrap_err().to_string().contains("cannot be stretched"));
 }

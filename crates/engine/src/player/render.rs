@@ -1,4 +1,5 @@
-//! Loops at the project's tempo, re-pitched like a record at another speed.
+//! Loops at the project's tempo: re-pitched like a record at another speed, or
+//! stretched, which keeps their pitch.
 //!
 //! What is rendered here is both what the player plays and what a dragged
 //! file holds. Loops shorter than [`STREAM_THRESHOLD_SECS`] are rendered in
@@ -16,6 +17,7 @@ use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 
+use super::stretch::Stretching;
 use super::{PlayerError, Result, STREAM_THRESHOLD_SECS};
 use crate::analyze::{AnalyzeError, PlaybackDecoder};
 use crate::tempo::CORRECTED_RANGE;
@@ -37,10 +39,11 @@ const FADE_SECS: f64 = 0.005;
 const TAPS: usize = 128;
 const STEPS: usize = 256;
 /// Frames the resampler takes at a time.
-const CHUNK: usize = 4096;
-/// Most frames of the other end of a loop that the resampler sees before the
-/// first one.
+pub(super) const CHUNK: usize = 4096;
+/// Most frames that the resampler sees before the first one.
 const MAX_LEAD: usize = 1024;
+/// How much of one end of a loop is heard into the other.
+const CONTEXT_SECS: f64 = 0.5;
 /// Frames among which a start in the middle looks for one to feed from.
 const START_CHOICE: u64 = 4096;
 /// Frame n of the resampler's output lies at (n + 1) / ratio - EARLY in its
@@ -53,16 +56,36 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Whether the work is no longer wanted.
 pub type Cancel<'a> = &'a (dyn Fn() -> bool + Sync);
 
-/// A loop's tempo and the project's.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Repitch {
-    loop_bpm: f64,
-    project_bpm: f64,
+/// Frames of one end of a loop that are fed at the other.
+pub(super) fn context(rate: u32) -> usize {
+    MAX_LEAD.max((f64::from(rate) * CONTEXT_SECS) as usize)
 }
 
-impl Repitch {
+/// The end of a one-shot, and how quiet it is when it has faded out (-50 dB).
+const END_SECS: f64 = 0.02;
+const QUIET: f32 = 0.003;
+
+/// How a loop gets to another tempo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Pitch and length change together.
+    Repitch,
+    /// Only the length changes.
+    Stretch,
+}
+
+/// A loop's tempo and the project's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TempoChange {
+    loop_bpm: f64,
+    project_bpm: f64,
+    mode: Mode,
+    one_shot: bool,
+}
+
+impl TempoChange {
     /// Fails for tempos that make no sense.
-    pub fn new(loop_bpm: f64, project_bpm: f64) -> Result<Self> {
+    pub fn new(mode: Mode, loop_bpm: f64, project_bpm: f64) -> Result<Self> {
         if !PROJECT_RANGE.contains(&project_bpm) {
             return Err(PlayerError::Tempo("the project BPM must be 40 to 250"));
         }
@@ -72,7 +95,28 @@ impl Repitch {
         Ok(Self {
             loop_bpm,
             project_bpm,
+            mode,
+            one_shot: false,
         })
+    }
+
+    /// For a sample that is not known to be a loop. Stretching spreads a hit
+    /// over some time, and that of its start must not be heard at its end when
+    /// it has faded out by then.
+    pub fn of_one_shot(self, one_shot: bool) -> Self {
+        Self { one_shot, ..self }
+    }
+
+    pub fn repitch(loop_bpm: f64, project_bpm: f64) -> Result<Self> {
+        Self::new(Mode::Repitch, loop_bpm, project_bpm)
+    }
+
+    pub fn stretch(loop_bpm: f64, project_bpm: f64) -> Result<Self> {
+        Self::new(Mode::Stretch, loop_bpm, project_bpm)
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
     pub fn project_bpm(&self) -> f64 {
@@ -90,12 +134,20 @@ impl Repitch {
             .unwrap_or(self.project_bpm)
     }
 
-    fn plan(&self, frames: u64, rate: u32) -> Plan {
+    /// `end` is at least the last [`END_SECS`] of the sample, if it has that
+    /// much, as interleaved samples of `width` channels.
+    fn plan(&self, frames: u64, rate: u32, end: &[f32], width: usize) -> Plan {
+        let last = (f64::from(rate) * END_SECS) as usize * width;
+        let end = &end[end.len().saturating_sub(last)..];
+        // One that is still heard at its end may be a loop that was not
+        // recognized, and would click where it repeats.
+        let fades_out = self.one_shot && end.iter().all(|s| s.abs() < QUIET);
         let (frames_in, rate) = (frames as f64, f64::from(rate));
         let target = self.target_bpm();
         let bar = BAR / self.loop_bpm * rate;
         let bars = (frames_in / bar).round();
         let off = frames_in - bars * bar;
+        let stretched = self.mode == Mode::Stretch;
         // The rule by which the player shows whole bars.
         if bars >= 1.0 && off.abs() <= bars * bar * 0.01 {
             let out = (bars * BAR / target * rate).round();
@@ -105,31 +157,48 @@ impl Repitch {
             } else {
                 out / frames_in
             };
-            return Plan::new(out, ratio, cut);
+            let ends = cut || (stretched && fades_out);
+            return Plan::new(out, ratio, cut, !ends);
         }
         let out = (frames_in * self.loop_bpm / target).round();
-        Plan::new(out, if frames > 0 { out / frames_in } else { 1.0 }, false)
+        let ratio = if frames > 0 { out / frames_in } else { 1.0 };
+        // Without whole bars it does not go round either.
+        Plan::new(out, ratio, false, !stretched)
     }
 }
 
 /// How to get from the frames of a file to those that are heard.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Plan {
+pub(super) struct Plan {
     /// Length of the result.
-    frames: u64,
+    pub frames: u64,
     /// Frames out per frame in.
-    ratio: f64,
+    pub ratio: f64,
     /// The end is cut off or silence is added.
     cut: bool,
+    /// The end leads into the start.
+    pub joined: bool,
 }
 
 impl Plan {
-    fn new(frames: f64, ratio: f64, cut: bool) -> Self {
+    fn new(frames: f64, ratio: f64, cut: bool, joined: bool) -> Self {
         Self {
             frames: frames as u64,
             ratio,
             cut,
+            joined,
         }
+    }
+
+    /// Where the sound ends, and how many frames before it fade out.
+    pub fn fade(&self, frames_in: u64, rate: u32) -> (u64, u64) {
+        let sound = self.frames.min((frames_in as f64 * self.ratio) as u64);
+        let fade = if self.cut {
+            ((f64::from(rate) * FADE_SECS) as u64).min(sound)
+        } else {
+            0
+        };
+        (sound, fade)
     }
 
     fn pass(&self, frames_in: u64) -> Pass {
@@ -176,7 +245,7 @@ pub(super) struct Long {
     pub sample_rate: u32,
     pub channels: u16,
     frames: u64,
-    /// The first and the last [`MAX_LEAD`] frames.
+    /// The first and the last [`context`] frames.
     head: Vec<f32>,
     tail: Vec<f32>,
 }
@@ -221,12 +290,6 @@ struct Resampling {
 
 impl Resampling {
     fn new(plan: &Plan, frames_in: u64, rate: u32, channels: usize) -> Result<Self> {
-        let sound = plan.frames.min((frames_in as f64 * plan.ratio) as u64);
-        let fade = if plan.cut {
-            ((f64::from(rate) * FADE_SECS) as u64).min(sound)
-        } else {
-            0
-        };
         let mut new = Self {
             inner: None,
             ratio: plan.ratio,
@@ -238,7 +301,7 @@ impl Resampling {
             skip: 0,
             at: 0,
             frames: plan.frames,
-            fade: (sound, fade),
+            fade: plan.fade(frames_in, rate),
         };
         if plan.ratio == 1.0 {
             return Ok(new);
@@ -374,37 +437,116 @@ fn from_whole(x: f64) -> f64 {
     (x - x.round()).abs()
 }
 
-/// Renders one channel of a loop held in memory. Its end leads into its start,
-/// so that nothing is heard where it repeats.
-fn render_plane(
-    plane: &[f32],
+/// What makes the result out of the frames of a file.
+enum Stage {
+    Resampling(Box<Resampling>),
+    Stretching(Box<Stretching>),
+}
+
+impl Stage {
+    fn new(mode: Mode, plan: &Plan, frames_in: u64, rate: u32, channels: usize) -> Result<Self> {
+        // At its own speed nothing has to be stretched.
+        Ok(if mode == Mode::Stretch && plan.ratio != 1.0 {
+            Self::Stretching(Box::new(Stretching::new(plan, frames_in, rate, channels)?))
+        } else {
+            Self::Resampling(Box::new(Resampling::new(plan, frames_in, rate, channels)?))
+        })
+    }
+
+    /// Frames of context to feed before the first one.
+    fn lead(&self) -> usize {
+        match self {
+            Self::Resampling(r) => r.lead,
+            Self::Stretching(s) => s.lead(),
+        }
+    }
+
+    /// Leaves out the frames of the result before this one.
+    fn skip_to(&mut self, at: u64) {
+        match self {
+            Self::Resampling(r) => {
+                r.skip += at;
+                r.at = at;
+            }
+            Self::Stretching(s) => s.skip_to(at),
+        }
+    }
+
+    /// See [`Resampling::start_at`].
+    fn start_at(&mut self, first: u64, read: u64) -> u64 {
+        match self {
+            Self::Resampling(r) => r.start_at(first, read),
+            Self::Stretching(s) => s.start_at(first, read),
+        }
+    }
+
+    /// The next frame of the result.
+    fn at(&self) -> u64 {
+        match self {
+            Self::Resampling(r) => r.at,
+            Self::Stretching(s) => s.at(),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        match self {
+            Self::Resampling(r) => r.is_done(),
+            Self::Stretching(s) => s.is_done(),
+        }
+    }
+
+    /// Takes interleaved frames and appends what they result in to `out`.
+    fn feed(&mut self, samples: &[f32], out: &mut Vec<f32>) -> Result<()> {
+        match self {
+            Self::Resampling(r) => r.feed(samples, out),
+            Self::Stretching(s) => s.feed(samples, out),
+        }
+    }
+
+    /// Fills up with silence.
+    fn finish(&mut self, out: &mut Vec<f32>) -> Result<()> {
+        match self {
+            Self::Resampling(r) => r.finish(out),
+            Self::Stretching(s) => s.finish(out),
+        }
+    }
+}
+
+/// Renders interleaved frames held in memory. The end of a loop leads into its
+/// start, so that nothing is heard where it repeats.
+fn render_frames(
+    samples: &[f32],
+    width: usize,
+    mode: Mode,
     plan: &Plan,
     rate: u32,
     is_cancelled: Cancel<'_>,
 ) -> Result<Vec<f32>> {
-    let mut resampling = Resampling::new(plan, plane.len() as u64, rate, 1)?;
-    let mut out = Vec::with_capacity(plan.frames as usize);
-    if !plan.cut && !plane.is_empty() {
-        let lead = resampling.lead;
-        let first = (plane.len() - lead % plane.len()) % plane.len();
-        let end: Vec<f32> = (0..lead)
-            .map(|i| plane[(first + i) % plane.len()])
-            .collect();
-        resampling.feed(&end, &mut out)?;
+    let frames = samples.len() / width;
+    let mut stage = Stage::new(mode, plan, frames as u64, rate, width)?;
+    let mut out = Vec::with_capacity(plan.frames as usize * width);
+    let lead = stage.lead();
+    let joined = plan.joined && frames > 0;
+    if joined {
+        let first = (frames - lead % frames) % frames;
+        let end = samples.iter().copied().cycle();
+        let end: Vec<f32> = end.skip(first * width).take(lead * width).collect();
+        stage.feed(&end, &mut out)?;
     } else {
-        resampling.feed(&vec![0.0; resampling.lead], &mut out)?;
+        stage.feed(&vec![0.0; lead * width], &mut out)?;
     }
-    for chunk in plane.chunks(CHUNK) {
+    for chunk in samples.chunks(CHUNK * width) {
         if is_cancelled() {
             return Err(PlayerError::Cancelled);
         }
-        resampling.feed(chunk, &mut out)?;
+        stage.feed(chunk, &mut out)?;
     }
-    if !plan.cut && !plane.is_empty() {
-        let start: Vec<f32> = plane.iter().copied().cycle().take(MAX_LEAD).collect();
-        resampling.feed(&start, &mut out)?;
+    if joined {
+        let start = samples.iter().copied().cycle();
+        let start: Vec<f32> = start.take(context(rate) * width).collect();
+        stage.feed(&start, &mut out)?;
     }
-    resampling.finish(&mut out)?;
+    stage.finish(&mut out)?;
     Ok(out)
 }
 
@@ -412,31 +554,39 @@ fn render_whole(
     samples: Vec<f32>,
     channels: u16,
     rate: u32,
-    repitch: &Repitch,
+    change: &TempoChange,
     is_cancelled: Cancel<'_>,
 ) -> Result<Rendered> {
     let width = usize::from(channels);
     let frames = (samples.len() / width) as u64;
-    let plan = repitch.plan(frames, rate);
-    let planes: Vec<Vec<f32>> = (0..width)
-        .map(|c| samples.iter().skip(c).step_by(width).copied().collect())
-        .collect();
-    let rendered: Vec<Vec<f32>> = thread::scope(|scope| {
-        let work: Vec<_> = planes
-            .iter()
-            .map(|plane| scope.spawn(|| render_plane(plane, &plan, rate, is_cancelled)))
+    let plan = change.plan(frames, rate, &samples, width);
+    let render = |samples: &[f32], width| {
+        render_frames(samples, width, change.mode, &plan, rate, is_cancelled)
+    };
+    let samples = if change.mode == Mode::Stretch || width == 1 {
+        // The channels belong together, or what is in the middle would move.
+        render(&samples, width)?
+    } else {
+        let planes: Vec<Vec<f32>> = (0..width)
+            .map(|c| samples.iter().skip(c).step_by(width).copied().collect())
             .collect();
-        work.into_iter()
-            .map(|w| {
-                w.join().unwrap_or_else(|_| {
-                    Err(AnalyzeError::Decode("the render failed".into()).into())
+        let rendered: Vec<Vec<f32>> = thread::scope(|scope| {
+            let work: Vec<_> = planes
+                .iter()
+                .map(|plane| scope.spawn(|| render(plane, 1)))
+                .collect();
+            work.into_iter()
+                .map(|w| {
+                    w.join().unwrap_or_else(|_| {
+                        Err(AnalyzeError::Decode("the render failed".into()).into())
+                    })
                 })
-            })
-            .collect::<Result<_>>()
-    })?;
-    let samples = (0..plan.frames as usize)
-        .flat_map(|i| rendered.iter().map(move |plane| plane[i]))
-        .collect();
+                .collect::<Result<_>>()
+        })?;
+        (0..plan.frames as usize)
+            .flat_map(|i| rendered.iter().map(move |plane| plane[i]))
+            .collect()
+    };
     Ok(Rendered {
         sample_rate: rate,
         channels,
@@ -461,7 +611,7 @@ fn read(path: &Path, is_cancelled: Cancel<'_>) -> Result<Read> {
     let (channels, rate) = (dec.channels(), dec.sample_rate());
     let width = usize::from(channels);
     let most = (STREAM_THRESHOLD_SECS * f64::from(rate)) as usize * width;
-    let lead = MAX_LEAD * width;
+    let lead = context(rate) * width;
     let mut head = None;
     let mut frames = 0;
     let mut samples = Vec::new();
@@ -502,7 +652,7 @@ pub(super) struct LongRender {
     dec: PlaybackDecoder,
     /// The file has been read, and its start fed again.
     ended: bool,
-    resampling: Resampling,
+    stage: Stage,
     chunk: Vec<f32>,
 }
 
@@ -511,45 +661,53 @@ impl LongRender {
     /// again while the file is read up to there, for a position that moves.
     pub fn open(
         long: &Arc<Long>,
-        repitch: &Repitch,
+        change: &TempoChange,
         start: &dyn Fn() -> f64,
         is_cancelled: Cancel<'_>,
     ) -> Result<Self> {
-        let plan = repitch.plan(long.frames, long.sample_rate);
         let width = usize::from(long.channels);
-        let mut resampling = Resampling::new(&plan, long.frames, long.sample_rate, width)?;
+        let plan = change.plan(long.frames, long.sample_rate, &long.tail, width);
+        let mut stage = Stage::new(change.mode, &plan, long.frames, long.sample_rate, width)?;
+        let lead = stage.lead();
         let mut dec = PlaybackDecoder::open(&long.path)?;
         let mut chunk = Vec::new();
-        let before = resampling.lead as u64 + START_CHOICE;
+        let before = lead as u64 + START_CHOICE;
         let first = || (start() * long.frames as f64) as u64;
         if first() <= before {
-            if plan.cut {
-                resampling.feed(&vec![0.0; resampling.lead * width], &mut chunk)?;
+            if plan.joined {
+                let from = long.tail.len() - lead * width;
+                stage.feed(&long.tail[from..], &mut chunk)?;
             } else {
-                let from = long.tail.len() - resampling.lead * width;
-                resampling.feed(&long.tail[from..], &mut chunk)?;
+                stage.feed(&vec![0.0; lead * width], &mut chunk)?;
             }
             let at = (first() as f64 * plan.ratio) as u64;
-            resampling.skip += at;
-            resampling.at = at;
+            stage.skip_to(at);
         } else {
             let mut read = 0;
             let mut from = None;
-            resampling.at = plan.frames;
             while let Some(frames) = dec.next_chunk()? {
                 if is_cancelled() {
                     return Err(PlayerError::Cancelled);
                 }
                 let end = read + (frames.len() / width) as u64;
                 if from.is_none() && end > first().saturating_sub(before) {
-                    from = Some(resampling.start_at(first(), read));
+                    from = Some(stage.start_at(first(), read));
                 }
                 if let Some(from) = from.filter(|from| *from < end) {
                     let rest = &frames[(from - read) as usize * width..];
-                    resampling.feed(rest, &mut chunk)?;
+                    stage.feed(rest, &mut chunk)?;
                     break;
                 }
                 read = end;
+            }
+            if from.is_none() {
+                stage.skip_to(plan.frames);
+            }
+        }
+        if let Stage::Stretching(stretching) = &mut stage {
+            // From the start it finds out by itself.
+            if plan.joined && stretching.at() > 0 {
+                stretching.join(&long.tail, &long.head)?;
             }
         }
         Ok(Self {
@@ -557,7 +715,7 @@ impl LongRender {
             plan,
             dec,
             ended: false,
-            resampling,
+            stage,
             chunk,
         })
     }
@@ -572,20 +730,20 @@ impl LongRender {
 
     /// The next frame it will give.
     pub fn at(&self) -> u64 {
-        self.resampling.at - (self.chunk.len() / usize::from(self.long.channels)) as u64
+        self.stage.at() - (self.chunk.len() / usize::from(self.long.channels)) as u64
     }
 
     /// The next interleaved frames; `None` at the end of the loop.
     pub fn next_chunk(&mut self) -> Result<Option<Vec<f32>>> {
-        while self.chunk.is_empty() && !self.resampling.is_done() {
+        while self.chunk.is_empty() && !self.stage.is_done() {
             if self.ended {
-                self.resampling.finish(&mut self.chunk)?;
+                self.stage.finish(&mut self.chunk)?;
             } else if let Some(frames) = self.dec.next_chunk()? {
-                self.resampling.feed(frames, &mut self.chunk)?;
+                self.stage.feed(frames, &mut self.chunk)?;
             } else {
                 self.ended = true;
-                if !self.plan.cut {
-                    self.resampling.feed(&self.long.head, &mut self.chunk)?;
+                if self.plan.joined {
+                    self.stage.feed(&self.long.head, &mut self.chunk)?;
                 }
             }
         }
@@ -601,7 +759,7 @@ struct Key {
     size: u64,
     mtime: Option<SystemTime>,
     /// `None` for a [`Long`], which serves every tempo.
-    repitch: Option<Repitch>,
+    change: Option<TempoChange>,
 }
 
 /// Renders loops and keeps the latest ones, shared between clones.
@@ -611,8 +769,13 @@ pub struct Renders(Arc<Mutex<VecDeque<(Key, Render)>>>);
 impl Renders {
     /// Renders a loop and keeps it, so that playing or dragging it next takes
     /// no time.
-    pub fn prepare(&self, path: &Path, repitch: &Repitch, is_cancelled: Cancel<'_>) -> Result<()> {
-        self.get(path, repitch, true, is_cancelled).map(|_| ())
+    pub fn prepare(
+        &self,
+        path: &Path,
+        change: &TempoChange,
+        is_cancelled: Cancel<'_>,
+    ) -> Result<()> {
+        self.get(path, change, true, is_cancelled).map(|_| ())
     }
 
     /// Bytes held at the moment.
@@ -623,7 +786,7 @@ impl Renders {
     pub(super) fn get(
         &self,
         path: &Path,
-        repitch: &Repitch,
+        change: &TempoChange,
         keep: bool,
         is_cancelled: Cancel<'_>,
     ) -> Result<Render> {
@@ -635,13 +798,13 @@ impl Renders {
             path: path.to_path_buf(),
             size: meta.len(),
             mtime: meta.modified().ok(),
-            repitch: None,
+            change: None,
         };
         if let Some(found) = self.find(&key) {
             return Ok(found);
         }
         let any = key.clone();
-        key.repitch = Some(*repitch);
+        key.change = Some(*change);
         if let Some(found) = self.find(&key) {
             return Ok(found);
         }
@@ -652,7 +815,7 @@ impl Renders {
                 channels,
                 rate,
             } => {
-                let whole = render_whole(samples, channels, rate, repitch, is_cancelled)?;
+                let whole = render_whole(samples, channels, rate, change, is_cancelled)?;
                 (key, Render::Whole(Arc::new(whole)))
             }
         };
@@ -689,5 +852,75 @@ impl Renders {
             })
             .count();
         kept.truncate(fitting.max(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rest of a loop from `start`.
+    fn pass(long: &Arc<Long>, change: &TempoChange, start: f64) -> Vec<f32> {
+        let mut render = LongRender::open(long, change, &|| start, &|| false).unwrap();
+        let mut samples = Vec::new();
+        while let Some(chunk) = render.next_chunk().unwrap() {
+            samples.extend(chunk);
+        }
+        samples
+    }
+
+    #[test]
+    fn a_long_loop_repeats_without_a_click_wherever_it_was_started() {
+        // Low, because the loops have to be long.
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.wav");
+        // The loop's tempo, its bars and the project's tempo. Above twice the
+        // length the library uses random phases.
+        for (bpm, bars, project) in [(120.0, 16.0, 133.0), (200.0, 28.0, 40.0)] {
+            let frames = (bars * BAR / bpm * f64::from(RATE)).round() as usize;
+            let waves = (frames / 100) as f64;
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: RATE,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut wav = hound::WavWriter::create(&path, spec).unwrap();
+            for i in 0..frames {
+                let at = i as f64 / frames as f64 * waves;
+                let value = 0.5 * (std::f64::consts::TAU * at).sin();
+                wav.write_sample(value as f32).unwrap();
+            }
+            wav.finalize().unwrap();
+            let Read::Long(long) = read(&path, &|| false).unwrap() else {
+                panic!("it is long");
+            };
+            let long = Arc::new(long);
+            for change in [
+                TempoChange::stretch(bpm, project).unwrap(),
+                // Not recognized as a loop, but it does not fade out.
+                TempoChange::stretch(bpm, project)
+                    .unwrap()
+                    .of_one_shot(true),
+                TempoChange::repitch(bpm, project).unwrap(),
+            ] {
+                let whole = pass(&long, &change, 0.0);
+                assert!(whole == pass(&long, &change, 0.0), "the same every time");
+                let step = |a: f32, b: f32| (a - b).abs();
+                let usual = whole.windows(2).map(|w| step(w[0], w[1]));
+                let usual = usual.fold(0.0, f32::max);
+                for start in [0.0, 0.0001, 0.004, 0.018, 0.03, 0.5, 0.99] {
+                    let first = pass(&long, &change, start);
+                    // The end, where it is faded into the start, and beyond.
+                    let end = &first[first.len() - 1000..];
+                    let around: Vec<f32> = end.iter().chain(&whole[..1000]).copied().collect();
+                    let most = around.windows(2).map(|w| step(w[0], w[1]));
+                    let most = most.fold(0.0, f32::max);
+                    let case = format!("{start} of {bpm} at {project}");
+                    assert!(most < usual * 1.4, "{case}: {most}, usually {usual}");
+                }
+            }
+        }
     }
 }

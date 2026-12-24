@@ -23,6 +23,7 @@ pub mod files;
 pub mod output;
 pub mod peaks;
 pub mod render;
+mod stretch;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +39,7 @@ pub use output::{
 };
 pub use peaks::{bucket, compute_peaks, Peaks, PeaksCache};
 use render::{Cancel, LongRender, Pass, Render};
-pub use render::{Renders, Repitch};
+pub use render::{Mode, Renders, TempoChange};
 
 /// Files at least this long are streamed instead of decoded into memory.
 pub const STREAM_THRESHOLD_SECS: f64 = 30.0;
@@ -105,7 +106,7 @@ pub struct PlayerState {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Heard {
     /// Plays a loop at the project's tempo; `None` leaves it as it is.
-    pub repitch: Option<Repitch>,
+    pub change: Option<TempoChange>,
     /// Starts over at the end, until it is stopped.
     pub repeat: bool,
 }
@@ -254,10 +255,10 @@ impl Player {
     }
 
     /// Renders a loop ahead of time. A later call ends this one.
-    pub fn prepare(&self, path: &Path, repitch: &Repitch) -> Result<()> {
+    pub fn prepare(&self, path: &Path, change: &TempoChange) -> Result<()> {
         let call = self.prepared.fetch_add(1, Ordering::SeqCst) + 1;
         let is_cancelled = || self.prepared.load(Ordering::SeqCst) != call;
-        match self.renders.prepare(path, repitch, &is_cancelled) {
+        match self.renders.prepare(path, change, &is_cancelled) {
             Err(PlayerError::Cancelled) => Ok(()),
             result => result,
         }
@@ -583,10 +584,10 @@ fn spawn_loader(loader: Loader, tx: Sender<Command>, reply: PlayReply) {
 fn load(loader: &Loader, is_cancelled: Cancel<'_>) -> Result<(Loaded, Option<StreamPump>)> {
     let Loader { path, start, .. } = loader;
     let repeat = loader.heard.repeat;
-    let Some(repitch) = loader.heard.repitch else {
+    let Some(change) = loader.heard.change else {
         return load_original(path, start, repeat);
     };
-    match loader.renders.get(path, &repitch, true, is_cancelled)? {
+    match loader.renders.get(path, &change, true, is_cancelled)? {
         Render::Whole(rendered) => Ok((
             Loaded {
                 path: path.clone(),
@@ -599,10 +600,10 @@ fn load(loader: &Loader, is_cancelled: Cancel<'_>) -> Result<(Loaded, Option<Str
             None,
         )),
         Render::Long(long) => {
-            let render = LongRender::open(&long, &repitch, &|| start.fraction(), is_cancelled)?;
+            let render = LongRender::open(&long, &change, &|| start.fraction(), is_cancelled)?;
             let (pass, first) = (render.pass(), render.at());
             let from_start = move || {
-                LongRender::open(&long, &repitch, &|| 0.0, &|| false)
+                LongRender::open(&long, &change, &|| 0.0, &|| false)
                     .map(|r| Source::Rendered(Box::new(r)))
             };
             let (sample_rate, channels) = {

@@ -1370,7 +1370,10 @@ describe("loops at the project's tempo", () => {
     isLoop: true,
     tempo: { bpm, source: "name", auto: bpm, autoSource: "name" },
   });
-  const heard = (bpm: number, repeat = false, projectBpm = 100) => ({ tempo: { bpm, projectBpm }, repeat });
+  const heard = (bpm: number, repeat = false, projectBpm = 100, mode = "repitch", oneShot = false) => ({
+    tempo: { bpm, projectBpm, mode, oneShot },
+    repeat,
+  });
   const check = (name: string) => fireEvent.click(screen.getByRole("checkbox", { name }));
   const setBpm = (value: string) => {
     const field = screen.getByRole("spinbutton", { name: "Project BPM" });
@@ -1430,7 +1433,7 @@ describe("loops at the project's tempo", () => {
     fireEvent.keyDown(field, { key: "Enter" });
     await settle();
     expect(callsOf("correct_bpm")).toEqual([{ sample: 2, bpm: 70 }]);
-    expect(callsOf("change_heard")).toEqual([{ sample: 2, heard: heard(70) }]);
+    expect(callsOf("change_heard")).toEqual([{ sample: 2, heard: heard(70, false, 100, "repitch", true) }]);
     dragOut(await row("kick.wav"));
     await waitFor(() => expect(drags()).toHaveLength(1));
     expect(callsOf("start_drag")[0]).toMatchObject({ project: { bpm: 100, choices: { 2: 70 } } });
@@ -1441,6 +1444,21 @@ describe("loops at the project's tempo", () => {
     fireEvent.blur(field);
     await settle();
     expect(callsOf("correct_bpm").at(-1)).toEqual({ sample: 2, bpm: null });
+  });
+
+  it("stretches what is playing, rendered ahead and dragged", async () => {
+    kept.set("project.on", "true");
+    render(<App />);
+    click(await row("a.wav"));
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Stretch" }));
+    await settle();
+    expect(callsOf("change_heard")).toEqual([{ sample: 1, heard: heard(120, false, 100, "stretch") }]);
+    await waitFor(() => expect(callsOf("prepare_loop").at(-1)?.tempo.mode).toBe("stretch"));
+    dragOut(await row("a.wav"));
+    await waitFor(() => expect(drags()).toHaveLength(1));
+    expect(callsOf("start_drag")[0]).toMatchObject({ project: { bpm: 100, mode: "stretch" } });
+    expect(kept.get("project.mode")).toBe("stretch");
   });
 
   it("applies every change to what is playing, from where it is", async () => {
@@ -1515,7 +1533,7 @@ describe("loops at the project's tempo", () => {
     click(await row("a.wav"));
     click(await row("c.wav"));
     await waitFor(() => expect(callsOf("prepare_loop")).toHaveLength(1));
-    expect(callsOf("prepare_loop")).toEqual([{ sample: 3, tempo: { bpm: 90, projectBpm: 100 } }]);
+    expect(callsOf("prepare_loop")).toEqual([{ sample: 3, tempo: { bpm: 90, projectBpm: 100, mode: "repitch", oneShot: false } }]);
   });
 
   it.each([
@@ -1552,7 +1570,7 @@ describe("loops at the project's tempo", () => {
     fireEvent.click(screen.getByRole("button", { name: "Halve tempo" }));
     dragOut(await row("a.wav"));
     await waitFor(() => expect(drags()).toHaveLength(1));
-    expect(callsOf("start_drag")[0]).toMatchObject({ paths: ["/lib/a.wav"], project: { bpm: 100, choices: { 1: 60 } } });
+    expect(callsOf("start_drag")[0]).toMatchObject({ paths: ["/lib/a.wav"], project: { bpm: 100, mode: "repitch", choices: { 1: 60 } } });
   });
 
   it("marks no text on the way out while the loops are rendered", async () => {

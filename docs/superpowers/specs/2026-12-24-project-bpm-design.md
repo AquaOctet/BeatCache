@@ -22,6 +22,8 @@ Controls in the player: `Project BPM [128] [on]`, `Original | Re-pitch`, `Loop`.
 - Originals are only read.
 
 ## Later parts
-2. Stretch: same length change, pitch kept. Needs a library whose licence `deny.toml` allows.
+2. Stretch, built on 2026-12-24: same length change, pitch kept.
+   - Signalsmith Stretch (MIT) for every kind of sound. Compared on nine loops at 80 to 130% speed: hits within 4 ms of their place and 1 dB of their level, exact lengths, over 100 times faster than playing. Bungee sounded the same by the numbers and is harder to build; `timestretch` rounds the tempo, up to 20 ms off per loop; Rubber Band is GPL. Shorter blocks were a little sharper on drums and clearly worse on melodies, and putting the original attacks back changed nothing worth having.
+   - Files are named `Break 130bpm stretched [128 BPM].wav`.
 3. Quantize: finds the hits and moves them onto the grid.
 4. Starting a new loop on the next bar of the one that is playing.

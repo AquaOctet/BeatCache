@@ -12,7 +12,7 @@ use std::thread;
 
 use unicode_normalization::UnicodeNormalization;
 
-use super::render::{Cancel, LongRender, Render, Renders, Repitch};
+use super::render::{Cancel, LongRender, Mode, Render, Renders, TempoChange};
 use super::{PlayerError, Result};
 
 const FOLDER: &str = "BeatCache Loops";
@@ -41,7 +41,7 @@ pub fn default_folder() -> Option<PathBuf> {
 pub fn render_files(
     renders: &Renders,
     folder: &Path,
-    loops: &[(PathBuf, Repitch)],
+    loops: &[(PathBuf, TempoChange)],
     is_cancelled: Cancel<'_>,
 ) -> Result<Vec<Result<PathBuf>>> {
     if loops.is_empty() {
@@ -58,12 +58,12 @@ pub fn render_files(
     let work = || {
         while !stop() {
             let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some((path, repitch)) = loops.get(i) else {
+            let Some((path, change)) = loops.get(i) else {
                 break;
             };
             let result = renders
-                .get(path, repitch, keep, &stop)
-                .and_then(|render| save(&render, path, repitch, folder, &stop));
+                .get(path, change, keep, &stop)
+                .and_then(|render| save(&render, path, change, folder, &stop));
             if matches!(result, Err(PlayerError::Files(_))) {
                 failed.store(true, Ordering::Relaxed);
             }
@@ -153,20 +153,20 @@ impl Drop for Unfinished {
 fn save(
     render: &Render,
     source: &Path,
-    repitch: &Repitch,
+    change: &TempoChange,
     folder: &Path,
     is_cancelled: Cancel<'_>,
 ) -> Result<PathBuf> {
     let failed = |e: io::Error| cannot_write(folder, &e);
     let (unfinished, file) = Unfinished::create(folder).map_err(failed)?;
-    write_wav(file, render, repitch, folder, is_cancelled)?;
-    place(&unfinished, folder, &file_name(source, repitch)).map_err(failed)
+    write_wav(file, render, change, folder, is_cancelled)?;
+    place(&unfinished, folder, &file_name(source, change)).map_err(failed)
 }
 
 fn write_wav(
     file: File,
     render: &Render,
-    repitch: &Repitch,
+    change: &TempoChange,
     folder: &Path,
     is_cancelled: Cancel<'_>,
 ) -> Result<()> {
@@ -190,7 +190,7 @@ fn write_wav(
     match render {
         Render::Whole(rendered) => write(&rendered.samples).map_err(failed)?,
         Render::Long(long) => {
-            let mut render = LongRender::open(long, repitch, &|| 0.0, is_cancelled)?;
+            let mut render = LongRender::open(long, change, &|| 0.0, is_cancelled)?;
             let frames = render.pass().frames.unwrap_or(0);
             if frames * u64::from(channels) * 4 > MAX_WAV_BYTES {
                 return Err(PlayerError::TooLong);
@@ -257,9 +257,9 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     compare().unwrap_or(false)
 }
 
-/// `Break 130bpm [128 BPM]`, without anything that macOS, Linux or Windows
+/// `Break 130bpm [128 BPM]`, or `Break 130bpm stretched [128 BPM]`, without anything that macOS, Linux or Windows
 /// does not take in a file name.
-fn file_name(source: &Path, repitch: &Repitch) -> String {
+fn file_name(source: &Path, change: &TempoChange) -> String {
     /// Bytes; a name may have 255, and more is added.
     const MOST: usize = 200;
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
@@ -278,8 +278,12 @@ fn file_name(source: &Path, repitch: &Repitch) -> String {
     if name.starts_with('.') {
         name.replace_range(..1, "_");
     }
-    let bpm = (repitch.project_bpm() * 100.0).round() / 100.0;
-    format!("{} [{bpm} BPM]", name.trim_end())
+    let bpm = (change.project_bpm() * 100.0).round() / 100.0;
+    let how = match change.mode() {
+        Mode::Repitch => "",
+        Mode::Stretch => " stretched",
+    };
+    format!("{}{how} [{bpm} BPM]", name.trim_end())
         .trim_start()
         .to_string()
 }
@@ -290,12 +294,21 @@ mod tests {
 
     #[test]
     fn file_names_are_safe_everywhere() {
-        let name =
-            |source: &str, bpm| file_name(Path::new(source), &Repitch::new(130.0, bpm).unwrap());
+        let name = |source: &str, bpm| {
+            file_name(
+                Path::new(source),
+                &TempoChange::repitch(130.0, bpm).unwrap(),
+            )
+        };
         assert_eq!(name("a/Break 130bpm.wav", 128.0), "Break 130bpm [128 BPM]");
         assert_eq!(name("Break.v2.aif", 92.55), "Break.v2 [92.55 BPM]");
         assert_eq!(name("x.wav", 128.0 + 1e-9), "x [128 BPM]");
         assert_eq!(name("a:b\\c?\n<d>.wav", 90.0), "a_b_c___d_ [90 BPM]");
+        let stretched = TempoChange::stretch(130.0, 128.0).unwrap();
+        assert_eq!(
+            file_name(Path::new("Break.wav"), &stretched),
+            "Break stretched [128 BPM]"
+        );
         // Never hidden.
         assert_eq!(name(".x.wav", 90.0), "_x [90 BPM]");
         assert_eq!(name(" .x.wav", 90.0), "_x [90 BPM]");
