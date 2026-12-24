@@ -3,9 +3,12 @@
 # instead of on paid GitLab runners.
 #
 #   scripts/linux.sh check          format, clippy, licences, all tests, frontend
-#   scripts/linux.sh build          .deb and .AppImage into dist-linux/
+#   scripts/linux.sh build          .deb, .rpm and .AppImage into dist-linux/
 #   scripts/linux.sh smoke          installs that .deb on a bare Ubuntu, runs the
-#                                   app and drags samples into another program
+#                                   app, drags samples into another program and
+#                                   uninstalls it
+#   scripts/linux.sh smoke-rpm [IMAGE]  the same with the .rpm on a bare Fedora, or
+#                                   on IMAGE, for example opensuse/tumbleweed
 #   scripts/linux.sh load DIR       indexes DIR (read-only) in the packaged app,
 #                                   then plays, seeks, searches and drags
 #   ARCH=amd64 scripts/linux.sh ... for x86-64 PCs (emulated, slower on a Mac)
@@ -15,7 +18,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 mode=${1:-}
-case "$mode" in check | build | smoke | load) ;; *) sed -n '2,14p' "$0"; exit 2 ;; esac
+case "$mode" in check | build | smoke | smoke-rpm | load) ;; *) sed -n '2,16p' "$0"; exit 2 ;; esac
 
 arch=${ARCH:-$(docker version --format '{{.Server.Arch}}')}
 if [ "$mode" = smoke ]; then
@@ -23,6 +26,14 @@ if [ "$mode" = smoke ]; then
   exec docker run --rm --platform "linux/$arch" --shm-size 512m \
     -v "$PWD/dist-linux:/out" -v "$PWD/scripts/linux:/s:ro" \
     ubuntu:24.04 bash /s/smoke.sh "${deb#./}"
+fi
+
+if [ "$mode" = smoke-rpm ]; then
+  case $arch in arm64) cpu=aarch64 ;; amd64) cpu=x86_64 ;; *) cpu=$arch ;; esac
+  rpm=$(cd dist-linux && ls -t ./*."$cpu".rpm | head -1)
+  exec docker run --rm --platform "linux/$arch" --shm-size 512m \
+    -v "$PWD/dist-linux:/out" -v "$PWD/scripts/linux:/s:ro" \
+    "${2:-fedora:45}" bash /s/smoke.sh "${rpm#./}"
 fi
 
 if [ "$mode" = load ]; then

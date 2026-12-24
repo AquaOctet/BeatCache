@@ -30,6 +30,7 @@
       "app",
       "dmg",
       "deb",
+      "rpm",
       "appimage",
       "msi",
       "nsis"
@@ -56,6 +57,19 @@
           "pipewire-alsa | libasound2-plugins",
           "ca-certificates"
         ]
+      },
+      "rpm": {
+        "depends": [
+          "libasound.so.2()(64bit)",
+          "libc.so.6(GLIBC_2.39)(64bit)",
+          "libstdc++.so.6(CXXABI_1.3.15)(64bit)",
+          "libstdc++.so.6(GLIBCXX_3.4.31)(64bit)"
+        ],
+        "recommends": [
+          "(pipewire-alsa or alsa-plugins-pulseaudio or alsa-plugins-pulse)",
+          "ca-certificates"
+        ],
+        "postRemoveScript": "linux/rpm-postun.sh"
       }
     },
     "windows": {

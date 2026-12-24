@@ -5,7 +5,8 @@
 #
 #   scripts/release.sh build     runs the checks and builds all installers into
 #                                dist-release/; of these, only the Linux .deb
-#                                files are smoke-tested (installed and started)
+#                                and .rpm files are smoke-tested (installed on
+#                                Ubuntu and Fedora, and started)
 #   scripts/release.sh publish   uploads them and pushes the tag v<version>
 #   scripts/release.sh publish-downloads
 #                                afterwards, puts the same files and the release
@@ -70,12 +71,15 @@ macos() {
   cp "$CARGO_TARGET_DIR"/release/bundle/dmg/*.dmg "$out/${name}_macos_arm64.dmg"
 }
 
-linux() { # Docker's name, then the AppImage's name for the processor
+linux() { # Docker's name for the processor, then the AppImage's and the .rpm's
   # An earlier build of this version must not stand in for this one.
-  rm -f dist-linux/*_"$version"_"$1".deb dist-linux/*_"$version"_"$2".AppImage
+  rm -f dist-linux/*_"$version"_"$1".deb dist-linux/*_"$version"_"$2".AppImage \
+    dist-linux/*-"$version"-1."$3".rpm
   ARCH=$1 JOBS=3 scripts/linux.sh build
   ARCH=$1 scripts/linux.sh smoke
+  ARCH=$1 scripts/linux.sh smoke-rpm
   cp dist-linux/*_"$version"_"$1".deb "$out/${name}_linux_$1.deb"
+  cp dist-linux/*-"$version"-1."$3".rpm "$out/${name}_linux_$1.rpm"
   cp dist-linux/*_"$version"_"$2".AppImage "$out/${name}_linux_$1.AppImage"
 }
 
@@ -109,8 +113,8 @@ build() {
   : >"$out/started"
   step macos macos
   step linux-check env ARCH=arm64 scripts/linux.sh check
-  step linux-arm64 linux arm64 aarch64
-  step linux-amd64 linux amd64 amd64
+  step linux-arm64 linux arm64 aarch64 aarch64
+  step linux-amd64 linux amd64 amd64 x86_64
   (cd "$out" && shasum -a 256 "$name"_* >SHA256SUMS && cat SHA256SUMS)
   # Every step reads the checkout as it is then. publish only accepts a build
   # that has a recorded commit, so record it only if the checkout held still.
@@ -209,8 +213,9 @@ EOF
 
 publish_downloads() {
   local commit tagged code branches file
-  local files=("${name}_macos_arm64.dmg" "${name}_linux_amd64.deb" "${name}_linux_amd64.AppImage"
-    "${name}_linux_arm64.deb" "${name}_linux_arm64.AppImage")
+  local files=("${name}_macos_arm64.dmg"
+    "${name}_linux_amd64.deb" "${name}_linux_amd64.rpm" "${name}_linux_amd64.AppImage"
+    "${name}_linux_arm64.deb" "${name}_linux_arm64.rpm" "${name}_linux_arm64.AppImage")
 
   commit=$(cat "$out/commit" 2>/dev/null) || die "$out/ holds no finished build of $version"
   tagged=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}") ||

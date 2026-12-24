@@ -40,12 +40,12 @@ check)
   ;;
 build)
   # A failed build must not leave an older package for the smoke test to pass on.
-  rm -f /out/*_"$(dpkg --print-architecture)".deb /out/*_"$(uname -m)".AppImage \
-    /out/*_"$(dpkg --print-architecture)".AppImage
+  rm -f /out/*_"$(dpkg --print-architecture)".deb /out/*."$(uname -m)".rpm \
+    /out/*_"$(uname -m)".AppImage /out/*_"$(dpkg --print-architecture)".AppImage
   rm -rf "$CARGO_TARGET_DIR/release/bundle"
   bundles=$CARGO_TARGET_DIR/release/bundle
-  $app tauri build --bundles deb
-  cp -v "$bundles"/deb/*.deb /out/
+  $app tauri build --bundles deb,rpm
+  cp -v "$bundles"/deb/*.deb "$bundles"/rpm/*.rpm /out/
 
   # The AppImage tools are AppImages themselves; containers have no FUSE.
   export APPIMAGE_EXTRACT_AND_RUN=1

@@ -1,15 +1,67 @@
 #!/usr/bin/env bash
-# Installs the .deb on a bare Ubuntu, runs the app on a virtual display and
-# drags samples out of it into another program. Unit tests cannot see that
-# path: a drag can report success while the target receives nothing.
+# Installs the .deb or .rpm on a bare system, runs the app on a virtual display,
+# drags samples out of it into another program and uninstalls it. Unit tests
+# cannot see the drag: it can report success while the target receives nothing.
 set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive DISPLAY=:9 HOME=/root
 export LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends "/out/$1" >/dev/null 2>&1
-apt-get install -y -qq --no-install-recommends xvfb openbox xdotool sqlite3 \
-  imagemagick python3-gi gir1.2-gtk-3.0 >/dev/null 2>&1
+package=/out/$1
+
+quiet() { # command...: its output only matters when it fails
+  "$@" >/tmp/quiet.log 2>&1 && return
+  tail -30 /tmp/quiet.log
+  echo "SMOKE FAILED: $*"
+  exit 1
+}
+
+# Only what the package requires: recommended packages must not be what makes
+# the app start.
+case $package in
+*.deb)
+  install="apt-get install -y -qq --no-install-recommends"
+  remove="apt-get remove -y -qq"
+  tools="xvfb openbox xdotool sqlite3 imagemagick python3-gi gir1.2-gtk-3.0"
+  quiet apt-get update -qq
+  quiet $install "$package"
+  ;;
+*.rpm)
+  if command -v zypper >/dev/null; then
+    install="zypper --non-interactive install --no-recommends"
+    remove="zypper --non-interactive remove"
+    tools="xorg-x11-server-Xvfb openbox xdotool sqlite3 ImageMagick python3 python3-gobject typelib-1_0-Gtk-3_0 dejavu-fonts binutils findutils"
+    quiet $install --allow-unsigned-rpm "$package"
+  else
+    install="dnf install -y --setopt=install_weak_deps=False"
+    remove="dnf remove -y"
+    tools="xorg-x11-server-Xvfb openbox xdotool sqlite ImageMagick python3-gobject gobject-introspection binutils findutils"
+    quiet $install "$package"
+  fi
+  ;;
+esac
+# Before the tools below, which bring libraries of their own.
+if ldd /usr/bin/beatcache 2>&1 | grep "not found"; then
+  echo "SMOKE FAILED: the package does not require everything the app links to"
+  exit 1
+fi
+quiet $install $tools
+
+for file in applications/BeatCache.desktop icons/hicolor/{32x32,128x128,256x256@2}/apps/beatcache.png; do
+  [ -s "/usr/share/$file" ] || { echo "SMOKE FAILED: no /usr/share/$file"; exit 1; }
+done
+if [[ $package == *.rpm ]]; then
+  # tauri.conf.json names the newest symbol versions by hand, once for both
+  # processors. They keep the package off systems that are too old, so they
+  # must not be older than what the program needs.
+  objdump -T /usr/bin/beatcache >/tmp/symbols
+  rpm -q --requires beat-cache >/tmp/requires
+  for family in GLIBC GLIBCXX CXXABI; do
+    needed=$(grep -oE "\b${family}_[0-9.]+" /tmp/symbols | sort -V | tail -1)
+    stated=$(grep -oE "\b${family}_[0-9.]+" /tmp/requires | sort -V | tail -1) || true
+    [ -n "$needed" ] && [ "$(printf '%s\n' "$needed" "$stated" | sort -V | tail -1)" = "$stated" ] ||
+      { echo "SMOKE FAILED: the app needs $needed, the package says ${stated:-nothing}"; exit 1; }
+  done
+fi
 
 # One name with a space, one with '#', one with '%' and a decomposed umlaut.
 python3 - <<'PY'
@@ -67,4 +119,10 @@ kill -0 "$app" || fail "app died"
 [ "$(sort /tmp/drops | uniq -c | grep -cE '^ +2 ok ')" = 3 ] && [ "$(wc -l </tmp/drops)" -eq 6 ] ||
   fail "expected each of the 3 files dropped twice"
 cat /tmp/drops
+
+kill "$app"; wait "$app" || true
+quiet $remove beat-cache
+left=$(find /usr -iname '*beat*cache*')
+[ -z "$left" ] || fail "uninstalling left $left"
+[ -s "$db" ] || fail "uninstalling removed the library"
 echo "smoke test passed"
