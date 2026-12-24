@@ -55,6 +55,20 @@ select {
   padding: 2px 6px;
   accent-color: var(--accent);
 }
+/* Drawn here, arrow included: Linux would paint its own grey menus, whatever
+   the theme. */
+select {
+  appearance: none;
+  padding-right: 20px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position:
+    right 10px center,
+    right 5px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
 ::placeholder {
   color: var(--muted);
   opacity: 1;
@@ -376,7 +390,7 @@ select {
   flex: 0 1 auto;
   min-width: 0;
   max-width: 120px;
-  padding: 0 2px;
+  padding: 0 18px 0 4px;
   font-size: 12px;
 }
 /* One in every row: the text and the arrow say what it is, so the frame stays
@@ -515,7 +529,7 @@ select {
   gap: 2px;
 }
 .grid-select {
-  padding: 0 2px;
+  padding: 0 18px 0 4px;
   font-size: 12px;
 }
 .waveform-name {
