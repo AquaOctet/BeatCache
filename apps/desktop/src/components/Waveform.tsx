@@ -29,6 +29,7 @@ import {
 } from "../lib/grid";
 import { useActiveTheme } from "../lib/theme";
 import { useStored } from "../lib/useStored";
+import BpmField from "./BpmField";
 import Icon from "./Icon";
 
 /** What the playhead follows. */
@@ -253,10 +254,15 @@ export default function Waveform({
     onPlay(sample.sampleId, snapped ? snap(fraction, duration, tempo.bpm, choice, rect.width) : fraction);
   };
 
+  /** The automatic tempo is no choice, so that it can still follow the name. */
+  const correct = (next: number) => {
+    const auto = tempo?.auto ?? null;
+    if (sample) onCorrectBpm?.(sample.sampleId, auto !== null && isSameBpm(next, auto) ? null : next);
+  };
+
   const tempoButton = (text: string, label: string, factor: number, ref?: Ref<HTMLButtonElement>) => {
     const next = (bpm ?? NaN) * factor;
     const allowed = next >= MIN_BPM && next <= MAX_BPM;
-    const auto = tempo?.auto ?? null;
     return (
       <button
         ref={ref}
@@ -267,9 +273,7 @@ export default function Waveform({
         // Not `disabled` at the limits: that would take the keyboard focus away.
         disabled={bpm === null}
         aria-disabled={!allowed}
-        onClick={() => {
-          if (sample && allowed) onCorrectBpm?.(sample.sampleId, auto !== null && isSameBpm(next, auto) ? null : next);
-        }}
+        onClick={() => allowed && correct(next)}
       >
         {text}
       </button>
@@ -322,6 +326,17 @@ export default function Waveform({
             )}
             <span className="tempo-buttons">
               {tempoButton("÷2", "Halve tempo", 0.5, halveRef)}
+              <BpmField
+                key={sampleId}
+                label="Sample BPM"
+                title={`The BPM of this sample, ${MIN_BPM} to ${MAX_BPM}. Empty for the automatic one`}
+                min={MIN_BPM}
+                max={MAX_BPM}
+                bpm={bpm}
+                onChange={correct}
+                onClear={() => sample && onCorrectBpm?.(sample.sampleId, null)}
+                disabled={sample === null}
+              />
               {tempoButton("×2", "Double tempo", 2)}
             </span>
             <label className="grid-label">

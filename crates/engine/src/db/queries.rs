@@ -895,10 +895,9 @@ pub(crate) fn add_functions(conn: &Connection) -> rusqlite::Result<()> {
         4,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            if ctx.get::<Option<bool>>(2)? != Some(true) {
-                return Ok(None);
-            }
-            let tempo = tempo::resolve(ctx.get_raw(0).as_str()?, ctx.get(1)?, true, ctx.get(3)?);
+            let is_loop = ctx.get::<Option<bool>>(2)? == Some(true);
+            let path = ctx.get_raw(0).as_str()?;
+            let tempo = tempo::resolve(path, ctx.get(1)?, is_loop, ctx.get(3)?);
             Ok(tempo.map(|t| tempo::shown(t.bpm)))
         },
     )

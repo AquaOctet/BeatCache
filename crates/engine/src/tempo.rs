@@ -1,4 +1,4 @@
-//! The tempo of a loop: the owner's choice, else what its name, its folder,
+//! The tempo of a sample: the owner's choice, else what its name, its folder,
 //! or its length says. Assumes 4/4.
 
 use std::ops::RangeInclusive;
@@ -34,18 +34,21 @@ const BARS: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 /// Seconds in a bar at 1 BPM.
 const BAR: f64 = 4.0 * 60.0;
 
-/// `None` unless `is_loop`; `rel_path` has forward slashes.
+/// Anything can have the owner's choice. Without it, only loops have a tempo,
+/// and what its name gives a tempo that makes it whole bars long, whatever it
+/// was taken for. `rel_path` has forward slashes.
 pub fn resolve(
     rel_path: &str,
     duration: Option<f64>,
     is_loop: bool,
     corrected: Option<f64>,
 ) -> Option<Tempo> {
-    if !is_loop {
-        return None;
-    }
     let duration = duration.filter(|d| d.is_finite() && *d > 0.0);
-    let found = from_rules(rel_path, duration);
+    let found = if is_loop {
+        from_rules(rel_path, duration)
+    } else {
+        named_whole_bars(rel_path, duration)
+    };
     let chosen = corrected
         .filter(|bpm| CORRECTED_RANGE.contains(bpm))
         .map(|bpm| (bpm, TempoSource::You));
@@ -80,6 +83,14 @@ fn from_rules(rel_path: &str, duration: Option<f64>) -> Option<(f64, TempoSource
         return Some((bpm, TempoSource::Folder));
     }
     Some((from_length(duration?)?, TempoSource::Length))
+}
+
+/// The tempo next to "bpm" in the file name, if it gives whole bars.
+fn named_whole_bars(rel_path: &str, duration: Option<f64>) -> Option<(f64, TempoSource)> {
+    let duration = duration?;
+    let name = rel_path.rsplit('/').next()?;
+    let bpm = given(name).or_else(|| marked(name))?;
+    is_whole_bars(duration * bpm / BAR).then_some((bpm, TempoSource::Name))
 }
 
 /// A number written in a name, and where.
@@ -400,8 +411,27 @@ mod tests {
     }
 
     #[test]
-    fn only_loops_have_a_tempo() {
-        assert_eq!(resolve("x 130 bpm.wav", Some(4.0), false, None), None);
-        assert_eq!(resolve("x.wav", Some(4.0), false, Some(65.0)), None);
+    fn a_one_shot_has_a_chosen_tempo_or_one_in_its_name_that_gives_whole_bars() {
+        let tempo = |path, duration, chosen| {
+            resolve(path, duration, false, chosen).map(|t| (t.bpm, t.source, t.auto))
+        };
+        let two_bars = Some(2.0 * BAR / 130.0);
+        assert_eq!(
+            tempo("x.wav", Some(2.1), Some(70.0)),
+            Some((70.0, You, None))
+        );
+        assert_eq!(
+            tempo("x 130 bpm.wav", two_bars, None),
+            Some((130.0, Name, Some(130.0)))
+        );
+        for (path, duration) in [
+            ("x 130 bpm.wav", Some(4.0)),
+            ("x 130 bpm.wav", None),
+            ("x 130.wav", two_bars),
+            ("130 bpm/x.wav", two_bars),
+            ("x.wav", two_bars),
+        ] {
+            assert_eq!(tempo(path, duration, None), None, "{path} {duration:?}");
+        }
     }
 }

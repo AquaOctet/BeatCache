@@ -102,7 +102,7 @@ fn split_existing(paths: Vec<String>) -> Result<(Vec<PathBuf>, Vec<String>), Str
 }
 
 /// The tempo change for each file: `None` for those that are dragged as they
-/// are, which is all but loops with a BPM.
+/// are, which is all without a BPM.
 fn tempo_changes(
     lib: &Library,
     paths: &[PathBuf],
