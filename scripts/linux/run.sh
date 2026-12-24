@@ -18,6 +18,14 @@ rsync -rlp --checksum --delete --exclude /target --exclude /dist-linux --exclude
   --exclude /.claude --exclude node_modules --exclude dist /src/ /work/src/
 cd /work/src
 export CARGO_TARGET_DIR=/work/target
+# The build cache remembers where ONNX Runtime was downloaded to, so keep the
+# download beside it. In the container's own home it is gone by the next run,
+# and that run fails to link.
+export ORT_CACHE_DIR=/work/ort
+# Cargo does not repeat the download when only its folder is missing or moved.
+if [ ! -d "$ORT_CACHE_DIR" ]; then
+  rm -rf "$CARGO_TARGET_DIR"/*/build/ort-sys-* "$CARGO_TARGET_DIR"/*/.fingerprint/ort-sys-*
+fi
 app="pnpm --dir apps/desktop"
 $app install --frozen-lockfile
 
@@ -31,6 +39,9 @@ check)
   cargo test --workspace --locked
   ;;
 build)
+  # A failed build must not leave an older package for the smoke test to pass on.
+  rm -f /out/*_"$(dpkg --print-architecture)".deb /out/*_"$(uname -m)".AppImage \
+    /out/*_"$(dpkg --print-architecture)".AppImage
   rm -rf "$CARGO_TARGET_DIR/release/bundle"
   bundles=$CARGO_TARGET_DIR/release/bundle
   $app tauri build --bundles deb
