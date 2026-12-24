@@ -307,6 +307,29 @@ fn a_loop_repeats_without_a_gap_also_from_the_middle_and_as_it_is() {
     );
 }
 
+/// At least `frames` of a streamed sample that is nowhere exactly zero. The
+/// null output pulls faster than real time, and what is not read yet is
+/// silence, which is left out here; any other silence is not.
+fn pull_streamed(player: &Player, probe: &NullProbe, width: usize, frames: usize) -> Vec<f32> {
+    let taken = || player.state().unwrap().taken as usize;
+    let mut samples = Vec::new();
+    while samples.len() < frames * width {
+        std::thread::sleep(Duration::from_millis(5));
+        let before = taken();
+        let pulled = probe.pull(1024);
+        let late = pulled.len() - (taken() - before);
+        if late == 0 {
+            samples.extend(pulled);
+            continue;
+        }
+        let real = pulled.chunks(width).filter(|f| f.iter().any(|s| *s != 0.0));
+        let real: Vec<f32> = real.flatten().copied().collect();
+        assert_eq!(pulled.len() - real.len(), late, "silence in the sample");
+        samples.extend(real);
+    }
+    samples
+}
+
 #[test]
 fn long_loops_are_streamed_and_repeat_without_a_gap() {
     let dir = tempfile::tempdir().unwrap();
@@ -318,15 +341,6 @@ fn long_loops_are_streamed_and_repeat_without_a_gap() {
     };
     let original = tone(9000.0, frames);
     write_wav(&path, 2, frames, |i, c| original(i) as f32 * [1.0, -0.5][c]);
-    // The null output pulls faster than real time, and an underrun is silence.
-    let pull = |probe: &NullProbe, frames: usize| {
-        let mut samples = Vec::new();
-        while samples.len() < frames * 2 {
-            std::thread::sleep(Duration::from_millis(5));
-            samples.extend(probe.pull(1024));
-        }
-        samples
-    };
     for (project, length) in [(None, frames), (Some(125.0), bars(16.0, 125.0))] {
         let (player, probe) = null_player();
         let heard = Heard {
@@ -338,7 +352,7 @@ fn long_loops_are_streamed_and_repeat_without_a_gap() {
         assert_eq!(started.seconds, Some(length as f64 / f64::from(RATE)));
         assert_eq!(player.state().unwrap().mode, Some(SourceMode::Streaming));
         let first = (started.at * length as f64).round() as usize;
-        let samples = pull(&probe, length / 10);
+        let samples = pull_streamed(&player, &probe, 2, length / 10);
         let expected = tone(9000.0, length);
         // Skip what the filter settles in after a start in the middle.
         let heard = left(&samples)[200..].to_vec();
@@ -849,11 +863,7 @@ fn a_long_stretched_loop_is_the_same_streamed_and_dragged() {
             let started = player.play_as(&path, start, stretched(120.0, project, true));
             let at = started.unwrap().unwrap().at;
             assert!((at - start).abs() < 1e-5, "{start} at {project}: {at}");
-            let mut heard = Vec::new();
-            while heard.len() < beat as usize * 2 {
-                std::thread::sleep(Duration::from_millis(5));
-                heard.extend(probe.pull(1024));
-            }
+            let heard = pull_streamed(&player, &probe, 1, beat as usize * 2);
             let first = at * samples.len() as f64;
             let next = ((first / beat).ceil() * beat - first) as usize;
             let off = peak_near(&heard, next).abs_diff(next);

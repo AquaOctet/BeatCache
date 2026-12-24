@@ -352,6 +352,36 @@ fn moving_a_file_within_a_root_updates_one_path_row_without_reanalysis() {
     watcher.stop();
 }
 
+/// What the watcher does when the new place is reported on its own.
+#[test]
+fn a_move_reported_new_place_first_leaves_one_path_row() {
+    let f = fixture();
+    write_file(&f.root_dir, "Old/kick.wav", b"kick bytes");
+    write_file(&f.root_dir, "Copy/kick.wav", b"kick bytes");
+    let root = f.lib.add_root(&f.root_dir).unwrap();
+    reconcile_root(&f.lib, root).unwrap();
+    let sample = f.lib.list_samples(root, None).unwrap()[0].sample_id;
+    f.lib
+        .set_analysis_state(sample, AnalysisState::Categorized, None)
+        .unwrap();
+    fs::create_dir_all(f.root_dir.join("New")).unwrap();
+    fs::rename(
+        f.root_dir.join("Old/kick.wav"),
+        f.root_dir.join("New/kick.wav"),
+    )
+    .unwrap();
+
+    for rel in ["New/kick.wav", "Old/kick.wav"] {
+        reconcile_path(&f.lib, root, &RelPath::new(rel), &mut |_| {}).unwrap();
+        let mut paths = f.lib.paths_for_sample(sample).unwrap();
+        paths.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let paths: Vec<_> = paths.iter().map(|p| (&*p.rel_path, p.present)).collect();
+        assert_eq!(paths, [("Copy/kick.wav", true), ("New/kick.wav", true)]);
+        let state = f.lib.get_sample(sample).unwrap().unwrap().analysis_state;
+        assert_eq!(state, AnalysisState::Categorized);
+    }
+}
+
 #[test]
 fn simulated_overflow_triggers_full_root_reconcile() {
     let f = fixture();
@@ -920,7 +950,9 @@ fn a_failed_sample_without_a_file_becomes_missing_at_the_next_scan() {
     reconcile_root(&f.lib, root).unwrap();
     let [gone, bad] =
         ["gone.wav", "bad.wav"].map(|r| f.lib.sample_id_by_path(root, r).unwrap().unwrap());
-    fs::remove_file(f.root_dir.join("gone.wav")).unwrap();
+    let gone_path = f.root_dir.join("gone.wav");
+    let written = fs::metadata(&gone_path).unwrap().modified().unwrap();
+    fs::remove_file(gone_path).unwrap();
     reconcile_root(&f.lib, root).unwrap();
     let reason = "cannot read gone.wav: No such file or directory (os error 2)";
     for id in [gone, bad] {
@@ -934,7 +966,10 @@ fn a_failed_sample_without_a_file_becomes_missing_at_the_next_scan() {
     assert_eq!(state(gone), AnalysisState::Missing);
     assert_eq!(state(bad), AnalysisState::Failed, "its file is there");
 
-    write_file(&f.root_dir, "gone.wav", b"gone.wav");
+    // With its old date, or it would count as changed and be tried again.
+    let back = write_file(&f.root_dir, "gone.wav", b"gone.wav");
+    let back = fs::File::options().write(true).open(back).unwrap();
+    back.set_modified(written).unwrap();
     reconcile_root(&f.lib, root).unwrap();
     assert_eq!(state(gone), AnalysisState::Failed, "as before it was gone");
     assert_eq!(f.lib.retry_read_failures(root, Some(gone)).unwrap(), 1);

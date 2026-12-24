@@ -4,7 +4,7 @@
 # Ubuntu 24.04 on purpose: a bundle needs at least the glibc it was built with,
 # so the oldest workable release reaches the most distributions, and anything
 # older lacks the libstdc++ (GCC 14) the prebuilt ONNX Runtime links against.
-FROM rust:1.88-bookworm AS rust
+FROM rust:1.89-bookworm AS rust
 
 FROM ubuntu:24.04
 COPY --from=rust /usr/local/cargo /usr/local/cargo

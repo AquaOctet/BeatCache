@@ -32,7 +32,7 @@ variables:
 # Shared Linux setup: Rust image plus Node 22, pnpm, git-lfs, and the
 # Tauri 2 Linux prerequisites needed to compile the src-tauri crate.
 .rust-linux:
-  image: rust:1.88-trixie
+  image: rust:1.89-trixie
   stage: test
   rules: &not-on-tags
     - if: $CI_COMMIT_TAG == null
@@ -73,13 +73,13 @@ rust-clippy:
 
 # KTD9: licence policy. Only cargo-deny is needed here; no Tauri prerequisites.
 licence-check:
-  image: rust:1.88-trixie
+  image: rust:1.89-trixie
   stage: test
   rules: *not-on-tags
   before_script:
     - export PATH="$CARGO_HOME/bin:$PATH"
-    # Pinned: cargo-deny 0.21+ needs a newer rustc than this image's 1.88 (0.22.x needs 1.95),
-    # so an unpinned install fails whenever the cache is empty. 0.20.2 is the last for 1.88.
+    # Pinned: newer versions soon need a newer rustc than this image's (0.22.x needs 1.95),
+    # and an unpinned install would fail whenever the cache is empty.
     - command -v cargo-deny || cargo install cargo-deny --locked --version 0.20.2
   script:
     - export PATH="$CARGO_HOME/bin:$PATH"

@@ -100,6 +100,9 @@ pub struct PlayerState {
     pub mode: Option<SourceMode>,
     /// Active voices on the output (0 or 1: preview is single-voice).
     pub voices: usize,
+    /// How far the current voice has come, in samples of its own. The silence
+    /// that fills in when a file is read too slowly does not count.
+    pub taken: u64,
 }
 
 /// How a sample is to be heard.
@@ -537,6 +540,9 @@ fn audio_loop(
                     playing: path,
                     mode,
                     voices: usize::from(playing),
+                    taken: current
+                        .as_ref()
+                        .map_or(0, |p| p.position.next.load(Ordering::Relaxed)),
                 });
             }
         }
