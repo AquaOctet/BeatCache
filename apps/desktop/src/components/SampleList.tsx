@@ -137,12 +137,12 @@ export default function SampleList(props: SampleListProps) {
     onVisibleRange?.(firstVisible, lastVisible);
   }, [firstVisible, lastVisible, rows.length, onVisibleRange]);
 
-  // A new listing (scope, filter, or sort changed) starts from the top.
   /** Where the focused row was last seen in this listing: the arrow keys go on
    * from there when a refresh has moved it to a page that is not loaded. */
   const lastFocused = useRef(-1);
   if (rows.length === 0 || focusedKey === null) lastFocused.current = -1;
   else if (focusedIndex >= 0) lastFocused.current = focusedIndex;
+  // A new listing (scope, filter, or sort changed) starts from the top.
   const hadRows = useRef(false);
   useEffect(() => {
     if (rows.length > 0 && !hadRows.current && parentRef.current) parentRef.current.scrollTop = 0;

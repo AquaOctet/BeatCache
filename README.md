@@ -93,8 +93,9 @@ scripts/release.sh publish-downloads  # offer them to users
 
 `publish-downloads` copies the installers, `SHA256SUMS` and the release notes of
 a published version into the public downloads project, which is where the app
-looks for updates. It refuses release notes that mention this private project or
-an issue number. After a failure, run it again; the release appears only when
+looks for updates. It refuses release notes that mention this private project,
+an issue number, a folder or an email address, and it stops if GitLab would show
+your real address: choose "Use a private email" as commit email in your profile. After a failure, run it again; the release appears only when
 every file is up and can be downloaded without signing in.
 
 `build` smoke-tests only the Linux `.deb` files, by installing and starting them.

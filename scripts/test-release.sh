@@ -66,7 +66,9 @@ case "$*" in
 "--dir apps/desktop install --frozen-lockfile") fail_if pnpm-install ;;
 "--dir apps/desktop tauri build --bundles app,dmg")
   fail_if tauri-build
+  [ "$RUSTFLAGS" = "--remap-path-prefix=$HOME=/build" ] || unexpected "RUSTFLAGS=$RUSTFLAGS"
   mkdir -p "$CARGO_TARGET_DIR/release/bundle/macos/App.app" "$CARGO_TARGET_DIR/release/bundle/dmg"
+  echo "${LEAK:-/build}/src/lib.rs" >"$CARGO_TARGET_DIR/release/bundle/macos/App.app/program"
   echo dmg >"$CARGO_TARGET_DIR/release/bundle/dmg/App.dmg"
   ;;
 *) unexpected "$@" ;;
@@ -177,6 +179,10 @@ case "$*" in
   cat >"$public/release.json"
   ;;
 *"$to"*) unexpected "$@" ;;
+"api user")
+  fail_if user
+  jq -n --arg commit_email "${EMAIL:-1-me@users.noreply.gitlab.com}" '{$commit_email}'
+  ;;
 "api projects/"*"/packages?"*) echo "[]" ;;
 "api --method PUT --input "*) echo "upload $5" >>"$STATE/published" ;;
 *) unexpected "$@" ;;
@@ -240,11 +246,11 @@ fresh() { # a new checkout, holding installers left over from an earlier build
   : >"$state/dirty"
 }
 
-release() { # command, with FAIL, EMPTY, DURING, QUEUED, DAMAGE and VISIBILITY passed through
+release() { # command, with FAIL, EMPTY, DURING, QUEUED, DAMAGE, VISIBILITY, LEAK and EMAIL passed through
   status=0
   env -i PATH="$bin" HOME="$tmp" STATE="$state" \
     FAIL="${FAIL:-}" EMPTY="${EMPTY:-}" DURING="${DURING:-}" QUEUED="${QUEUED:-}" \
-    DAMAGE="${DAMAGE:-}" VISIBILITY="${VISIBILITY:-}" \
+    DAMAGE="${DAMAGE:-}" VISIBILITY="${VISIBILITY:-}" LEAK="${LEAK:-}" EMAIL="${EMAIL:-}" \
     "$bin/bash" "$work/scripts/release.sh" "$1" >"$state/output" 2>&1 || status=$?
   if [ -e "$state/unexpected" ]; then
     cat "$state/unexpected" >&2
@@ -305,6 +311,13 @@ for step in pnpm-install cargo-test tauri-build codesign linux-check \
   check "no commit is recorded" not_recorded
   check "no leftover installer is taken" no_stale_installer
 done
+
+echo "the app contains a folder of the owner"
+fresh
+LEAK=$tmp release build
+check "build fails" failed
+check "says why" says "must not become public"
+check "no commit is recorded" not_recorded
 
 for arch in arm64 amd64; do
   echo "the $arch build writes no installers"
@@ -381,6 +394,17 @@ release publish-downloads
 check "a second run refuses" failed
 check "says why" says "already released"
 check "changes nothing" cmp -s "$state/before" "$public/release.json"
+
+echo "publish-downloads would show the owner's email address"
+published
+EMAIL=me@example.com release publish-downloads
+check "fails" failed
+check "says why" says "email address would become public"
+check "makes nothing public" nothing_public
+published
+FAIL=user release publish-downloads
+check "fails when GitLab does not say" failed
+check "makes nothing public" nothing_public
 
 echo "publish-downloads into a project that has a README"
 published
@@ -485,7 +509,18 @@ Tracked as GL-9
 See issue 12
 See other/project#4
 [Plan](https://gitlab.com/-/project/1/work_items/2)
+Closes issue#12
+issue no. 12
+In MR!45
+Part of &12
+Built in /Users/someone/project
+Since 0123456789abcdef0123456789abcdef01234567
+Ask me@example.com
 EOF
+printf 'fine \377\nFixed in audio-organzer\n' >"$work/docs/releases/v9.9.9.md"
+release publish-downloads
+check "refuses a line after one that is not UTF-8" failed
+check "nothing is made public" nothing_public
 cat >"$work/docs/releases/v9.9.9.md" <<'EOF'
 # Changes
 Older versions: https://gitlab.com/void-realm-solutions/sample-organizer-downloads/-/releases

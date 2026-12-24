@@ -60,7 +60,12 @@ macos() {
   rm -rf "$CARGO_TARGET_DIR/release/bundle"
   pnpm --dir apps/desktop install --frozen-lockfile
   cargo test --workspace --locked
-  pnpm --dir apps/desktop tauri build --bundles app,dmg
+  # Rust puts the paths of source files into the program, and with them the name
+  # of the owner's account.
+  RUSTFLAGS="--remap-path-prefix=$HOME=/build" pnpm --dir apps/desktop tauri build --bundles app,dmg
+  if grep -rqF -e "$HOME/" "$CARGO_TARGET_DIR"/release/bundle/macos/*.app; then
+    die "the app contains paths in $HOME, which must not become public"
+  fi
   codesign --verify --deep --strict "$CARGO_TARGET_DIR"/release/bundle/macos/*.app
   cp "$CARGO_TARGET_DIR"/release/bundle/dmg/*.dmg "$out/${name}_macos_arm64.dmg"
 }
@@ -164,17 +169,21 @@ is_public() { # file: whether anyone can download it; stops if that is not our f
 }
 
 check_notes() {
-  local changes found status=0
+  local changes text found status=0
   [ -s "$notes" ] || die "$notes is missing"
   changes=$(git status --porcelain -- "$notes")
   [ -z "$changes" ] || die "$notes has uncommitted changes"
-  # Any GitLab address but that of the downloads project, and everything GitLab
-  # reads as an issue or merge request. "C#3" is a note, not an issue.
-  found=$(sed "s#https://gitlab.com/$downloads_path##g" "$notes" | grep -niE \
+  # Any GitLab address but that of the downloads project, everything GitLab
+  # reads as an issue or merge request, folders, commits and email addresses. "C#3" is a note, not an issue.
+  text=$(LC_ALL=C sed "s#https://gitlab.com/$downloads_path##g" "$notes") || die "could not read $notes"
+  found=$(LC_ALL=C grep -naiE \
     -e 'audio-organzer|gitlab\.com|void-realm-solutions|work_items|merge_requests' \
-    -e '(^|[^[:alnum:]_&])([#!]|gl-)[0-9]' \
+    -e '(^|[^[:alnum:]_&])([#!&]|gl-)[0-9]' \
     -e '/[[:alnum:]_.-]+[#!][0-9]' \
-    -e '(^|[^[:alnum:]])(issues?|merge requests?|mrs?) +[0-9]') || status=$?
+    -e '(^|[^[:alnum:]])(issues?|merge requests?|mrs?)[^[:alnum:]]*(no[. ]+)?[0-9]' \
+    -e '/(users|home)/' \
+    -e '(^|[^[:alnum:]])[0-9a-f]{40}([^[:alnum:]]|$)' \
+    -e '[[:alnum:]._+-]+@[[:alnum:]-]+\.[[:alnum:]]' <<<"$text") || status=$?
   case $status in
   0) die "$notes would be public, but points to the private project or its issues:
 $found" ;;
@@ -228,6 +237,11 @@ publish_downloads() {
   200) die "$tag is already released in $downloads_path, and a finished release is not changed" ;;
   *) die "GitLab answered $code when asked for the release $tag; try again later" ;;
   esac
+
+  # GitLab signs the README's commit with this address, for anyone to read.
+  glab api user | jq -e '.commit_email // "" | endswith("@users.noreply.gitlab.com")' >/dev/null ||
+    die "your real email address would become public. In GitLab, under Edit profile, set \
+\"Commit email\" to \"Use a private email\", then run this again"
 
   files+=(SHA256SUMS)
   for file in "${files[@]}"; do
