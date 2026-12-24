@@ -27,11 +27,10 @@ export interface FolderNode {
 /** The tempo of a loop. */
 export interface Tempo {
   bpm: number;
-  /** What it was read from; null for a moment after a reset, until the row is
-   * loaded again. */
-  source: "you" | "name" | "folder" | "length" | null;
-  /** The tempo without the owner's choice. */
+  source: "you" | "name" | "folder" | "length";
+  /** The tempo without the owner's choice, and its source. */
   auto: number | null;
+  autoSource: "name" | "folder" | "length" | null;
 }
 
 export interface SampleRow {

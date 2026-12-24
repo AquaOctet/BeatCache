@@ -188,7 +188,7 @@ export default function App() {
     }
   }, [outdateRows]);
 
-  const { choose: onCorrectBpm, withChoice, forget: forgetTempos } = useTempoChoices(scheduleRefresh, setLastError);
+  const { choose: onCorrectBpm, withChoice, forget: forgetTempos } = useTempoChoices(setLastError);
   const current = useMemo(() => withChoice(picked), [withChoice, picked]);
 
   useEffect(() => {

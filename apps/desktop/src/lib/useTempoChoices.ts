@@ -10,33 +10,38 @@ type Choice = number | null;
 
 function chosenTempo({ tempo, isLoop }: SampleRow, choice: Choice): Tempo | null {
   // Two names of the same audio can have two automatic tempos.
-  const auto = tempo && (tempo.source === "you" ? tempo.auto : tempo.bpm);
-  if (choice !== null) return isLoop ? { bpm: choice, source: "you", auto } : null;
-  if (tempo?.source !== "you") return tempo;
-  return auto === null ? null : { bpm: auto, source: null, auto };
+  const { auto, autoSource } = tempo ?? { auto: null, autoSource: null };
+  if (choice !== null) return isLoop ? { bpm: choice, source: "you", auto, autoSource } : null;
+  return auto === null || autoSource === null ? null : { bpm: auto, source: autoSource, auto, autoSource };
 }
 
-export function useTempoChoices(onSaved: () => void, onError: (message: string) => void) {
+export function useTempoChoices(onError: (message: string) => void) {
   const [shown, setShown] = useState<ReadonlyMap<number, Choice>>(new Map());
   const wanted = useRef(new Map<number, Choice>());
   const saved = useRef(new Map<number, Choice>());
   const saving = useRef(new Set<number>());
+  /** To be forgotten when their save ends. */
+  const leaving = useRef(new Set<number>());
+
+  const drop = useCallback((sampleId: number) => {
+    wanted.current.delete(sampleId);
+    saved.current.delete(sampleId);
+  }, []);
 
   /** One call per sample at a time, so that a slow one cannot overtake the
    * last choice; choices replaced meanwhile are never sent. */
   const choose = useCallback(
     async (sampleId: number, choice: Choice) => {
+      leaving.current.delete(sampleId);
       wanted.current.set(sampleId, choice);
       setShown(new Map(wanted.current));
       if (saving.current.has(sampleId)) return;
       saving.current.add(sampleId);
-      let changed = false;
       for (;;) {
         const next = wanted.current.get(sampleId) ?? null;
         try {
           await api.correctBpm(sampleId, next);
           saved.current.set(sampleId, next);
-          changed = true;
         } catch (e) {
           onError(`Tempo not saved: ${String(e)}`);
           if (wanted.current.get(sampleId) === next) {
@@ -50,9 +55,12 @@ export function useTempoChoices(onSaved: () => void, onError: (message: string) 
         if (wanted.current.get(sampleId) === next) break;
       }
       saving.current.delete(sampleId);
-      if (changed) onSaved();
+      if (leaving.current.delete(sampleId)) {
+        drop(sampleId);
+        setShown(new Map(wanted.current));
+      }
     },
-    [onSaved, onError],
+    [onError, drop],
   );
 
   const withChoice = useCallback(
@@ -66,12 +74,11 @@ export function useTempoChoices(onSaved: () => void, onError: (message: string) 
   /** For when samples were deleted: new ones can get their ids. */
   const forget = useCallback(() => {
     for (const id of [...wanted.current.keys()]) {
-      if (saving.current.has(id)) continue;
-      wanted.current.delete(id);
-      saved.current.delete(id);
+      if (saving.current.has(id)) leaving.current.add(id);
+      else drop(id);
     }
     setShown(new Map(wanted.current));
-  }, []);
+  }, [drop]);
 
   return { choose, withChoice, forget };
 }

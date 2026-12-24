@@ -87,8 +87,9 @@ pub struct TempoDto {
     pub bpm: f64,
     /// "you" | "name" | "folder" | "length".
     pub source: &'static str,
-    /// The tempo without the owner's choice.
+    /// The tempo without the owner's choice, and its source.
     pub auto: Option<f64>,
+    pub auto_source: Option<&'static str>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -262,16 +263,21 @@ fn file_name(rel_path: &str) -> String {
     rel_path.rsplit('/').next().unwrap_or(rel_path).to_string()
 }
 
+fn tempo_source(source: TempoSource) -> &'static str {
+    match source {
+        TempoSource::You => "you",
+        TempoSource::Name => "name",
+        TempoSource::Folder => "folder",
+        TempoSource::Length => "length",
+    }
+}
+
 fn tempo_dto(t: Tempo) -> TempoDto {
     TempoDto {
         bpm: t.bpm,
-        source: match t.source {
-            TempoSource::You => "you",
-            TempoSource::Name => "name",
-            TempoSource::Folder => "folder",
-            TempoSource::Length => "length",
-        },
+        source: tempo_source(t.source),
         auto: t.auto,
+        auto_source: t.auto_source.map(tempo_source),
     }
 }
 
@@ -1167,7 +1173,7 @@ mod tests {
             }
             ["a 130 bpm.wav", "b.wav", "90 BPM/c.wav"].map(|p| tempos[p].clone())
         };
-        let tempo = |bpm: f64, source: &str, auto: f64| serde_json::json!({ "bpm": bpm, "source": source, "auto": auto });
+        let tempo = |bpm: f64, source: &str, auto: f64, auto_source: &str| serde_json::json!({ "bpm": bpm, "source": source, "auto": auto, "autoSource": auto_source });
         let none = serde_json::Value::Null;
         assert_eq!(tempos(), [none.clone(), none.clone(), none.clone()]);
 
@@ -1181,13 +1187,14 @@ mod tests {
         };
         describe(true);
         let found = [
-            tempo(130.0, "name", 130.0),
-            tempo(120.0, "length", 120.0),
-            tempo(90.0, "folder", 90.0),
+            tempo(130.0, "name", 130.0, "name"),
+            tempo(120.0, "length", 120.0, "length"),
+            tempo(90.0, "folder", 90.0, "folder"),
         ];
         assert_eq!(tempos(), found);
         lib.correct_bpm(id, Some(65.0)).unwrap();
-        let chosen = [130.0, 120.0, 90.0].map(|auto| tempo(65.0, "you", auto));
+        let chosen = [(130.0, "name"), (120.0, "length"), (90.0, "folder")]
+            .map(|(auto, source)| tempo(65.0, "you", auto, source));
         assert_eq!(tempos(), chosen);
         describe(false);
         assert_eq!(tempos(), [none.clone(), none.clone(), none]);

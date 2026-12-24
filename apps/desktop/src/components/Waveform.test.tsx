@@ -76,7 +76,7 @@ describe("timing grid", () => {
   const loop = (tempo: Partial<Tempo> | null = {}, duration: number | null = 4): SampleRow => ({
     ...sample,
     duration,
-    tempo: tempo && { bpm: 120, source: "name", auto: 120, ...tempo },
+    tempo: tempo && { bpm: 120, source: "name", auto: 120, autoSource: "name", ...tempo },
   });
   let width = 800;
   let resized: (() => void)[] = [];
@@ -124,7 +124,6 @@ describe("timing grid", () => {
     [loop({ source: "folder" }, 2), "2.00 s · 1 bar · 120 BPM (from folder)"],
     [loop({ bpm: 130.0108, source: "length" }, 3.692), "3.69 s · 2 bars · 130 BPM (from length)"],
     [loop({ bpm: 92.5, source: "you" }, 1.2973), "1.30 s · 0.5 bars · 92.5 BPM (set by you)"],
-    [loop({ source: null }), "4.00 s · 2 bars · 120 BPM"],
     // Within the 1% the engine allows.
     [loop({}, 64.5), "64.5 s · 32 bars · 120 BPM (from name)"],
     [loop({}, 5), "5.00 s · 2.5 bars · 120 BPM (from name)"],

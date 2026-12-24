@@ -19,8 +19,9 @@ pub enum TempoSource {
 pub struct Tempo {
     pub bpm: f64,
     pub source: TempoSource,
-    /// What the rules give without the owner's choice.
+    /// What the rules give without the owner's choice, and which one did.
     pub auto: Option<f64>,
+    pub auto_source: Option<TempoSource>,
 }
 
 /// Tempos accepted next to "bpm".
@@ -45,12 +46,16 @@ pub fn resolve(
     }
     let duration = duration.filter(|d| d.is_finite() && *d > 0.0);
     let found = from_rules(rel_path, duration);
-    let auto = found.map(|(bpm, _)| bpm);
     let chosen = corrected
         .filter(|bpm| CORRECTED_RANGE.contains(bpm))
         .map(|bpm| (bpm, TempoSource::You));
     let (bpm, source) = chosen.or(found)?;
-    Some(Tempo { bpm, source, auto })
+    Some(Tempo {
+        bpm,
+        source,
+        auto: found.map(|(bpm, _)| bpm),
+        auto_source: found.map(|(_, source)| source),
+    })
 }
 
 /// The first rule that applies.
@@ -151,7 +156,8 @@ mod tests {
 
     fn auto(path: &str, duration: Option<f64>) -> Option<(f64, TempoSource)> {
         let tempo = resolve(path, duration, true, None)?;
-        assert_eq!(tempo.auto, Some(tempo.bpm), "{path}");
+        let automatic = (tempo.auto, tempo.auto_source);
+        assert_eq!(automatic, (Some(tempo.bpm), Some(tempo.source)), "{path}");
         Some((tempo.bpm, tempo.source))
     }
 
@@ -212,6 +218,7 @@ mod tests {
         }
         for (path, duration) in [
             ("Loop_128_Am.wav", 6.1),
+            ("Loop_128_Am.wav", 7.58),
             ("Loop_128_Am.wav", 7.6),
             ("x 80 160.wav", 6.0),
             ("TR120_x.wav", 8.0),
@@ -249,6 +256,21 @@ mod tests {
         assert_eq!(auto("x.wav", Some(4.0)), Some((120.0, Length)));
         let (bpm, source) = auto("x.wav", Some(3.692)).unwrap();
         assert!((bpm - 130.0).abs() < 0.1 && source == Length, "{bpm}");
+        // One bar or two would do; the nearer one on a log scale counts.
+        for (duration, bars) in [(2.7, 1.0), (2.8, 2.0), (43.2, 16.0), (44.8, 32.0)] {
+            let expected = (bars * BAR / duration, Length);
+            assert_eq!(auto("x.wav", Some(duration)), Some(expected), "{duration}");
+        }
+        // One bar at 180 and at 181, 32 bars at 70 and at 69.
+        for (duration, found) in [
+            (BAR / 180.0, true),
+            (BAR / 181.0, false),
+            (32.0 * BAR / 70.0, true),
+            (32.0 * BAR / 69.0, false),
+        ] {
+            let tempo = auto("x.wav", Some(duration));
+            assert_eq!(tempo.is_some(), found, "{duration}");
+        }
         assert_eq!(auto("x.wav", Some(0.1)), None);
         assert_eq!(auto("x.wav", Some(3600.0)), None);
     }
@@ -272,19 +294,23 @@ mod tests {
 
     #[test]
     fn the_owners_choice_wins_and_keeps_what_the_rules_give() {
-        let tempo = |bpm, auto| {
+        let tempo = |bpm, auto, auto_source| {
             Some(Tempo {
                 bpm,
                 source: You,
                 auto,
+                auto_source,
             })
         };
         let path = "x 130 bpm.wav";
         assert_eq!(
             resolve(path, None, true, Some(65.0)),
-            tempo(65.0, Some(130.0))
+            tempo(65.0, Some(130.0), Some(Name))
         );
-        assert_eq!(resolve("x.wav", None, true, Some(65.0)), tempo(65.0, None));
+        assert_eq!(
+            resolve("x.wav", None, true, Some(65.0)),
+            tempo(65.0, None, None)
+        );
         for bad in [f64::NAN, 0.0, -65.0, f64::INFINITY] {
             assert_eq!(resolve(path, None, true, Some(bad)).unwrap().bpm, 130.0);
         }
