@@ -122,7 +122,35 @@ impl Weights {
         out
     }
 
-    /// Inverse of [`Weights::to_bytes`]; `None` for a malformed or foreign blob.
+    /// Whether every number is finite. One that is not makes every
+    /// probability NaN, so such weights are useless for any input.
+    pub fn is_finite(&self) -> bool {
+        [&self.mean, &self.scale, &self.w, &self.b]
+            .into_iter()
+            .flatten()
+            .all(|x| x.is_finite())
+    }
+
+    /// Whether the training examples covered at least two classes. Classes
+    /// without examples all start at zero and get the same updates, so their
+    /// rows stay identical; a class with examples differs from them. (With two
+    /// classes in total the question cannot be answered; the head has 13.)
+    pub fn tells_classes_apart(&self) -> bool {
+        let row = |c: usize| (&self.w[c * self.dim..(c + 1) * self.dim], self.b[c]);
+        // Two of any three rows are without examples if at most one has some.
+        let untrained = if self.classes > 2 && row(0) != row(1) && row(0) != row(2) {
+            1
+        } else {
+            0
+        };
+        (0..self.classes)
+            .filter(|&c| row(c) != row(untrained))
+            .count()
+            > 1
+    }
+
+    /// Inverse of [`Weights::to_bytes`]; `None` for a malformed or foreign
+    /// blob, or one with weights that are not finite.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 16 || &bytes[..4] != MAGIC {
             return None;
@@ -142,14 +170,15 @@ impl Weights {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
         let mut take = |n: usize| floats.by_ref().take(n).collect::<Vec<f32>>();
-        Some(Self {
+        let weights = Self {
             classes,
             dim,
             mean: take(dim),
             scale: take(dim),
             w: take(classes * dim),
             b: take(classes),
-        })
+        };
+        weights.is_finite().then_some(weights)
     }
 }
 
@@ -337,5 +366,26 @@ mod tests {
         assert_eq!(w.argmax(&[1.0, 0.0]), 0);
         assert_eq!(w.argmax(&[0.0, 1.0]), 1);
         assert_eq!(w.argmax(&[1.0]), 0, "short input pads with the mean");
+    }
+
+    #[test]
+    fn a_head_trained_on_one_class_is_told_from_a_real_one() {
+        let example = |label: usize, x: f32| Example {
+            features: vec![x, 1.0 - x, x * x],
+            label,
+            weight: 1.0,
+        };
+        for a in 0..5 {
+            let one: Vec<_> = (0..20).map(|i| example(a, i as f32 / 20.0)).collect();
+            let head = train(&one, 5, &TrainConfig::default());
+            assert!(!head.tells_classes_apart(), "only class {a}");
+            for b in (0..5).filter(|b| *b != a) {
+                let mut two = one.clone();
+                two.push(example(b, 0.5));
+                let head = train(&two, 5, &TrainConfig::default());
+                assert!(head.tells_classes_apart(), "classes {a} and {b}");
+            }
+        }
+        assert!(!train(&[], 5, &TrainConfig::default()).tells_classes_apart());
     }
 }

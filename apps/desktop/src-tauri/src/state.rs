@@ -23,8 +23,53 @@ pub struct AppState {
     pub handle: PipelineHandle,
     pub watcher: Watcher,
     pub player: engine::player::Player,
-    /// Live progress subscribers (one per mounted frontend listener).
-    subscribers: Mutex<Vec<Channel<ProgressEvent>>>,
+    pub subscribers: Arc<Subscribers>,
+}
+
+/// Live progress subscribers (one per mounted frontend listener).
+#[derive(Default)]
+pub struct Subscribers(Mutex<Listeners>);
+
+#[derive(Default)]
+struct Listeners {
+    channels: Vec<Channel<ProgressEvent>>,
+    /// Failures from before the first subscriber: the scan at startup can be
+    /// faster than the window, and nothing reports them again.
+    unheard: Vec<ScanEventDto>,
+}
+
+impl Subscribers {
+    pub fn add(&self, channel: Channel<ProgressEvent>) {
+        let mut subs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !subs.unheard.is_empty() {
+            let events = std::mem::take(&mut subs.unheard);
+            let _ = channel.send(ProgressEvent::Scan { events });
+        }
+        subs.channels.push(channel);
+    }
+
+    fn broadcast(&self, event: ProgressEvent) {
+        let mut subs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        subs.channels.retain(|c| c.send(event.clone()).is_ok());
+        if let (true, ProgressEvent::Scan { events }) = (subs.channels.is_empty(), event) {
+            let errors = events
+                .into_iter()
+                .filter(|e| matches!(e, ScanEventDto::Error { .. }));
+            subs.unheard.extend(errors);
+        }
+    }
+
+    /// Shows a failure of background work in the app. Those of a scan are
+    /// reported by the engine and must not be passed here again.
+    pub fn report_error(&self, message: String) {
+        eprintln!("[app] {message}");
+        self.broadcast(ProgressEvent::Scan {
+            events: vec![ScanEventDto::Error {
+                root: None,
+                message,
+            }],
+        });
+    }
 }
 
 /// One event on the progress channel: either a pipeline progress snapshot or
@@ -49,6 +94,9 @@ pub struct RootProgressDto {
     pub waiting: u64,
     pub done: u64,
     pub failed: u64,
+    /// Samples waiting for this offline root, and all it holds.
+    pub offline_waiting: u64,
+    pub offline_total: u64,
 }
 
 /// Scanner events as the frontend sees them. Per-file `Observed` and
@@ -82,6 +130,8 @@ pub fn progress_dto(p: &[engine::progress::RootProgress]) -> Vec<RootProgressDto
             waiting: r.waiting,
             done: r.done,
             failed: r.failed,
+            offline_waiting: r.offline_waiting,
+            offline_total: r.offline_total,
         })
         .collect()
 }
@@ -99,7 +149,7 @@ impl AppState {
             pipeline: Mutex::new(Some(pipeline)),
             watcher,
             player,
-            subscribers: Mutex::new(Vec::new()),
+            subscribers: Arc::default(),
         }
     }
 
@@ -112,15 +162,7 @@ impl AppState {
                 predictions: self.handle.predictions(),
             });
         }
-        self.subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(channel);
-    }
-
-    fn broadcast(&self, event: ProgressEvent) {
-        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        subs.retain(|c| c.send(event.clone()).is_ok());
+        self.subscribers.add(channel);
     }
 
     /// Stops the pipeline (joining its threads) on exit.
@@ -139,7 +181,7 @@ impl AppState {
 /// Forwards pipeline progress and batched scanner events to every
 /// subscriber. Ends when both senders are gone.
 pub fn spawn_forwarder(
-    state: Arc<AppState>,
+    subscribers: Arc<Subscribers>,
     progress: Receiver<Progress>,
     scan: Receiver<ScanEvent>,
 ) {
@@ -155,7 +197,7 @@ pub fn spawn_forwarder(
             while scan_open || progress_open {
                 if progress_open {
                     match progress.recv_timeout(Duration::from_millis(50)) {
-                        Ok(p) => state.broadcast(ProgressEvent::Progress {
+                        Ok(p) => subscribers.broadcast(ProgressEvent::Progress {
                             roots: progress_dto(&p.roots),
                             predictions: p.predictions,
                         }),
@@ -211,7 +253,7 @@ pub fn spawn_forwarder(
                             files: std::mem::take(&mut changed_files),
                         });
                     }
-                    state.broadcast(ProgressEvent::Scan {
+                    subscribers.broadcast(ProgressEvent::Scan {
                         events: std::mem::take(&mut pending),
                     });
                     last_flush = Instant::now();

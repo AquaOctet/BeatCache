@@ -100,6 +100,10 @@ class Page:
         self.request("DELETE", self.session)
         self.driver.terminate()
         time.sleep(3)
+        # The driver now and then leaves the app open, with an empty window
+        # that would cover the next one. Quitting by hand is checked later.
+        subprocess.run(["pkill", "-f", APP], check=False)
+        time.sleep(1)
 
 
 def index_samples(page):
@@ -220,7 +224,7 @@ def use_with_mouse(at):
     check("4 drags out of the list", len(set(got)) == 4 and all(d.startswith("ok") for d in got), got)
     click(spot(at["rows"][3]))
     time.sleep(3)
-    drag(spot(at["similar"][1]))
+    drag(spot(at["similar"][0]))  # not one that is clicked below: the press selects it
     check("drag out of Similar", len(drops()) == 5 and drops()[-1].startswith("ok"), drops()[4:])
 
     time.sleep(1)

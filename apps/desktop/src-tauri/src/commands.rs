@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use engine::analyze::category::{self, CONFIDENCE_FLOOR};
 use engine::analyze::taxonomy::Category;
-use engine::db::{AnalysisState, Library, PathEntry, RootId, Sample, SampleId};
-use engine::search::{Filter, Scope, Sort, SortKey};
+use engine::db::{AnalysisState, Library, PathEntry, RootId, RootState, Sample, SampleId};
+use engine::search::{self, Filter, Scope, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
@@ -297,6 +297,11 @@ fn sample_path(lib: &Library, id: SampleId) -> Result<PathBuf, String> {
     let p = primary_path(&paths)
         .filter(|p| p.present)
         .ok_or_else(|| format!("sample {} has no present path", id.0))?;
+    if let Some(root) = lib.get_root(p.root_id).map_err(err)? {
+        if root.state == RootState::Offline {
+            return Err(format!("the folder {} is offline", root.path.display()));
+        }
+    }
     lib.full_path(p.root_id, &p.rel_path).map_err(err)
 }
 
@@ -328,25 +333,22 @@ pub async fn add_root(state: AppStateRef<'_>, path: String) -> Result<RootDto, S
     .await
 }
 
+/// The engine reports the outcome, failures included, as a scan event, and
+/// queues what is new for analysis.
 fn spawn_reconcile(st: Arc<AppState>, id: RootId) {
     std::thread::Builder::new()
         .name(format!("app-reconcile-{}", id.0))
         .spawn(move || {
-            if let Err(e) = st.watcher.reconcile_now(id) {
-                eprintln!("[app] reconcile of root {} failed: {e}", id.0);
-            }
-            if let Err(e) = st.handle.enqueue_pending() {
-                eprintln!("[app] enqueue after reconcile failed: {e}");
-            }
+            let _ = st.watcher.reconcile_now(id);
         })
         .expect("spawn reconcile thread");
 }
 
+/// The root is gone when this returns; its rows are deleted in the background.
 #[tauri::command]
 pub async fn remove_root(state: AppStateRef<'_>, root: i64) -> Result<(), String> {
     blocking(&state, move |s| {
-        let _ = s.watcher.unwatch(RootId(root));
-        s.library.remove_root(RootId(root)).map_err(err)
+        s.watcher.remove_root(RootId(root)).map_err(err)
     })
     .await
 }
@@ -434,6 +436,132 @@ pub async fn search(
         })
     })
     .await
+}
+
+/// A row and the index the frontend shows it at.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ListingPosDto {
+    pub index: usize,
+    pub root: i64,
+    pub rel_path: String,
+}
+
+/// Root id and relative path of a listing row.
+type RowPath = (i64, String);
+
+/// Every row of a listing, for a select-all over rows the frontend has not
+/// loaded.
+#[tauri::command]
+pub async fn listing_all(
+    state: AppStateRef<'_>,
+    scope: ScopeDto,
+    filter: FilterDto,
+    sort: SortDto,
+) -> Result<Vec<RowPath>, String> {
+    blocking(&state, move |s| {
+        let (scope, filter) = (scope.to_scope(), filter.to_filter());
+        listing_paths(&s.library, &scope, &filter, sort.to_sort(), 0, ALL_ROWS)
+    })
+    .await
+}
+
+/// Every row between two rows of a listing, both included, for a Shift
+/// selection. `None` when one of the two is no longer in the listing.
+#[tauri::command]
+pub async fn listing_range(
+    state: AppStateRef<'_>,
+    scope: ScopeDto,
+    filter: FilterDto,
+    sort: SortDto,
+    from: ListingPosDto,
+    to: ListingPosDto,
+) -> Result<Option<Vec<RowPath>>, String> {
+    blocking(&state, move |s| {
+        let (scope, filter) = (scope.to_scope(), filter.to_filter());
+        range_paths(&s.library, &scope, &filter, sort.to_sort(), &from, &to)
+    })
+    .await
+}
+
+/// Those of `keys` (`<root id>/<relative path>`, as the frontend names rows)
+/// that are not in a listing, so that no row the user cannot see any more
+/// stays selected.
+#[tauri::command]
+pub async fn listing_gone(
+    state: AppStateRef<'_>,
+    scope: ScopeDto,
+    filter: FilterDto,
+    keys: Vec<String>,
+) -> Result<Vec<String>, String> {
+    blocking(&state, move |s| {
+        gone_from_listing(&s.library, &scope.to_scope(), &filter.to_filter(), keys)
+    })
+    .await
+}
+
+fn gone_from_listing(
+    lib: &Library,
+    scope: &Scope,
+    filter: &Filter,
+    keys: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let split = |key: &str| {
+        let (root, path) = key.split_once('/')?;
+        Some((RootId(root.parse().ok()?), path.to_string()))
+    };
+    let rows: Vec<(RootId, String)> = keys.iter().filter_map(|k| split(k)).collect();
+    let listed = search::listed(lib, scope, filter, &rows).map_err(err)?;
+    let gone = |key: &String| split(key).is_none_or(|row| !listed.contains(&row));
+    Ok(keys.into_iter().filter(gone).collect())
+}
+
+const ALL_ROWS: usize = i64::MAX as usize;
+
+fn listing_paths(
+    lib: &Library,
+    scope: &Scope,
+    filter: &Filter,
+    sort: Sort,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<RowPath>, String> {
+    let page = lib
+        .search(scope, filter, sort, offset, limit)
+        .map_err(err)?;
+    let paths = page.rows.into_iter().map(|r| (r.root_id.0, r.rel_path));
+    Ok(paths.collect())
+}
+
+fn range_paths(
+    lib: &Library,
+    scope: &Scope,
+    filter: &Filter,
+    sort: Sort,
+    from: &ListingPosDto,
+    to: &ListingPosDto,
+) -> Result<Option<Vec<RowPath>>, String> {
+    let is = |row: Option<&RowPath>, pos: &ListingPosDto| {
+        row.is_some_and(|(root, path)| *root == pos.root && *path == pos.rel_path)
+    };
+    let (first, last) = if from.index <= to.index {
+        (from, to)
+    } else {
+        (to, from)
+    };
+    let count = last.index - first.index + 1;
+    let rows = listing_paths(lib, scope, filter, sort, first.index, count)?;
+    if is(rows.first(), first) && is(rows.last(), last) {
+        return Ok(Some(rows));
+    }
+    // A scan moved the rows since they were shown: find both ends again.
+    let mut all = listing_paths(lib, scope, filter, sort, 0, ALL_ROWS)?;
+    let find = |pos| all.iter().position(|row| is(Some(row), pos));
+    let (Some(a), Some(b)) = (find(first), find(last)) else {
+        return Ok(None);
+    };
+    all.truncate(a.max(b) + 1);
+    Ok(Some(all.split_off(a.min(b))))
 }
 
 /// "N of M analyzed in this scope" (missing samples excluded).
@@ -679,7 +807,13 @@ pub fn engine_version() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use engine::scan::Watcher;
+
     use super::*;
+    use crate::state::{progress_dto, spawn_forwarder, Subscribers};
 
     #[test]
     fn scope_dto_maps_to_engine_scope() {
@@ -711,6 +845,276 @@ mod tests {
         assert_eq!(filter.text, None);
         let f: FilterDto = serde_json::from_str(r#"{"showMissing":true}"#).unwrap();
         assert!(f.to_filter().includes_missing());
+    }
+
+    fn pos(index: usize, rel_path: &str) -> ListingPosDto {
+        ListingPosDto {
+            index,
+            root: 1,
+            rel_path: rel_path.into(),
+        }
+    }
+
+    #[test]
+    fn listing_range_returns_every_row_between_two_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let root = lib.add_root(dir.path()).unwrap();
+        let add = |name: &str| {
+            lib.observe(&engine::db::Observation {
+                root,
+                rel_path: name,
+                hash: engine::hash::content_hash_bytes(name.as_bytes()),
+                mtime: 0,
+            })
+            .unwrap();
+        };
+        let names: Vec<String> = (0..500).map(|i| format!("s-{i:03}.wav")).collect();
+        names.iter().for_each(|n| add(n));
+        let range = |sort, from: &ListingPosDto, to: &ListingPosDto| {
+            range_paths(&lib, &Scope::Library, &Filter::default(), sort, from, to)
+        };
+        let path = Sort::default();
+        let expected: Vec<(i64, String)> = names[10..=450]
+            .iter()
+            .map(|n| (root.0, n.clone()))
+            .collect();
+        assert_eq!(root.0, 1);
+
+        let (a, b) = (pos(10, "s-010.wav"), pos(450, "s-450.wav"));
+        assert_eq!(range(path, &a, &b).unwrap().unwrap(), expected);
+        assert_eq!(range(path, &b, &a).unwrap().unwrap(), expected);
+
+        // Rows were added ahead after the frontend loaded the listing.
+        add("a.wav");
+        assert_eq!(range(path, &a, &b).unwrap().unwrap(), expected);
+        // The same rows under another order.
+        let down = Sort::new(SortKey::Path, true);
+        let mut reversed = expected.clone();
+        reversed.reverse();
+        assert_eq!(range(down, &b, &a).unwrap().unwrap(), reversed);
+
+        assert_eq!(range(path, &a, &pos(450, "gone.wav")).unwrap(), None);
+
+        let all = |filter: &Filter| {
+            listing_paths(&lib, &Scope::Library, filter, path, 0, ALL_ROWS).unwrap()
+        };
+        assert_eq!(all(&Filter::default()).len(), 501);
+        let filter = Filter {
+            text: Some("s-01".into()),
+            ..Default::default()
+        };
+        assert_eq!(all(&filter), expected[..10]);
+    }
+
+    #[test]
+    fn rows_that_left_the_listing_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let roots = ["one", "two"].map(|n| lib.add_root(&dir.path().join(n)).unwrap());
+        let paths = [
+            "top.wav",
+            "Kicks/a.wav",
+            "Kicks/Deep/b.wav",
+            "Kicks Extra/c.wav",
+            "Snares/d.wav",
+        ];
+        let mut all = Vec::new();
+        for root in roots {
+            for path in paths {
+                lib.observe(&engine::db::Observation {
+                    root,
+                    rel_path: path,
+                    hash: engine::hash::content_hash_bytes(format!("{root:?}{path}").as_bytes()),
+                    mtime: 0,
+                })
+                .unwrap();
+                all.push(format!("{}/{path}", root.0));
+            }
+        }
+        let [one, two] = roots;
+        let id = lib.sample_id_by_path(one, "Kicks/a.wav").unwrap().unwrap();
+        lib.set_category(id, "kick", 0.9).unwrap();
+        let missing = "Kicks/Deep/b.wav";
+        lib.mark_path_missing(one, missing).unwrap();
+
+        // Whatever is asked for, a few keys or all, the answer has to agree
+        // with the listing.
+        let check = || {
+            let kicks = Filter {
+                categories: vec!["kick".into()],
+                ..Default::default()
+            };
+            for scope in [
+                Scope::Library,
+                Scope::root(one),
+                Scope::folder(one, "kicks"),
+                Scope::folder(two, "Kicks/Deep"),
+            ] {
+                for filter in [&Filter::default(), &kicks] {
+                    let listing =
+                        listing_paths(&lib, &scope, filter, Sort::default(), 0, ALL_ROWS).unwrap();
+                    let listed: Vec<String> =
+                        listing.iter().map(|(r, p)| format!("{r}/{p}")).collect();
+                    let gone = |keys: &[String]| {
+                        gone_from_listing(&lib, &scope, filter, keys.to_vec()).unwrap()
+                    };
+                    let expected: Vec<String> = all
+                        .iter()
+                        .filter(|k| !listed.contains(k))
+                        .cloned()
+                        .collect();
+                    assert_eq!(gone(&all), expected, "{scope:?}");
+                    for key in &all {
+                        let one = std::slice::from_ref(key);
+                        assert_eq!(gone(one).len(), usize::from(!listed.contains(key)), "{key}");
+                    }
+                }
+            }
+        };
+        check();
+        lib.set_root_state(two, RootState::Offline).unwrap();
+        check();
+        let gone = |key: &str| {
+            let keys = vec![key.to_string()];
+            gone_from_listing(&lib, &Scope::Library, &Filter::default(), keys).unwrap()
+        };
+        assert!(gone(&all[1]).is_empty());
+        assert_eq!(gone(&all[2]).len(), 1); // missing
+        assert_eq!(gone(&all[6]).len(), 1); // offline
+        assert_eq!(gone("nonsense").len(), 1);
+    }
+
+    /// What the frontend gets on the progress channel, scanner events only.
+    fn listen(subscribers: &Subscribers) -> mpsc::Receiver<serde_json::Value> {
+        let (tx, rx) = mpsc::channel();
+        subscribers.add(Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(json) = body else {
+                panic!("expected JSON");
+            };
+            let event: serde_json::Value = serde_json::from_str(&json).unwrap();
+            for e in event["events"].as_array().unwrap() {
+                let _ = tx.send(e.clone());
+            }
+            Ok(())
+        }));
+        rx
+    }
+
+    /// The error messages up to the next finished scan.
+    fn errors_until_scanned(events: &mpsc::Receiver<serde_json::Value>) -> Vec<String> {
+        let mut errors = Vec::new();
+        loop {
+            let e = events.recv_timeout(Duration::from_secs(20)).unwrap();
+            match e["type"].as_str().unwrap() {
+                "rootReconciled" => return errors,
+                "error" => errors.push(e["message"].as_str().unwrap().to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_scan_is_shown_exactly_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let samples = dir.path().join("samples");
+        std::fs::create_dir(&samples).unwrap();
+        let lib = Arc::new(Library::open(&dir.path().join("library.db")).unwrap());
+        let id = lib.add_root(&samples).unwrap();
+        let (watcher, scan) = Watcher::start(Arc::clone(&lib)).unwrap();
+        let subscribers = Arc::new(Subscribers::default());
+        let (_progress, progress) = mpsc::channel();
+        spawn_forwarder(Arc::clone(&subscribers), progress, scan);
+        let deny = |mode| {
+            std::fs::set_permissions(&samples, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        deny(0o000);
+        if std::fs::read_dir(&samples).is_ok() {
+            deny(0o755);
+            return; // Root, as in the Linux container, can read it anyway.
+        }
+        // At startup, before the window has loaded and listens.
+        watcher.startup().unwrap();
+        let events = listen(&subscribers);
+        let next_error = || {
+            let e = events.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!(e["type"], "error", "{e}");
+            let message = e["message"].as_str().unwrap();
+            assert!(message.contains(&*samples.to_string_lossy()), "{e}");
+        };
+        next_error();
+        // Adding or rescanning a folder.
+        assert!(watcher.reconcile_now(id).is_err());
+        next_error();
+        // In the background.
+        watcher.rescan_all().unwrap();
+        next_error();
+        deny(0o755);
+        watcher.reconcile_now(id).unwrap();
+        assert_eq!(errors_until_scanned(&events), Vec::<String>::new());
+        assert_eq!(watcher.watched(), vec![id]);
+    }
+
+    #[test]
+    fn a_failure_before_the_window_listens_is_kept_for_it() {
+        let subscribers = Subscribers::default();
+        subscribers.report_error("early".into());
+        let first = listen(&subscribers);
+        let second = listen(&subscribers);
+        subscribers.report_error("late".into());
+        let heard = |events: mpsc::Receiver<serde_json::Value>| {
+            let messages = events.try_iter().map(|e| e["message"].clone());
+            messages.collect::<Vec<_>>()
+        };
+        assert_eq!(heard(first), ["early", "late"]);
+        assert_eq!(heard(second), ["late"]);
+    }
+
+    #[test]
+    fn a_sample_in_an_offline_folder_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let root = lib.add_root(&dir.path().join("drive")).unwrap();
+        lib.observe(&engine::db::Observation {
+            root,
+            rel_path: "a.wav",
+            hash: engine::hash::content_hash_bytes(b"a"),
+            mtime: 0,
+        })
+        .unwrap();
+        let id = lib.samples_in_states(&[AnalysisState::Listed]).unwrap()[0].id;
+        assert!(sample_path(&lib, id).unwrap().ends_with("drive/a.wav"));
+        lib.set_root_state(root, RootState::Offline).unwrap();
+        let e = sample_path(&lib, id).unwrap_err();
+        assert!(e.contains("drive") && e.contains("offline"), "{e}");
+    }
+
+    #[test]
+    fn progress_carries_what_waits_offline() {
+        let dto = progress_dto(&[engine::progress::RootProgress {
+            root: RootId(2),
+            waiting: 0,
+            done: 0,
+            failed: 0,
+            offline_waiting: 120,
+            offline_total: 300,
+        }]);
+        let json = serde_json::to_value(&dto[0]).unwrap();
+        assert_eq!(json["offlineWaiting"], 120);
+        assert_eq!(json["offlineTotal"], 300);
+    }
+
+    /// The names the filter bar offers are the ones the engine stores.
+    #[test]
+    fn key_filter_names_match_the_engine() {
+        use stratum_dsp::analysis::result::Key;
+        let offered: HashMap<String, Vec<String>> =
+            serde_json::from_str(include_str!("../../src/lib/keys.json")).unwrap();
+        let stored = |key: fn(u32) -> Key| (0..12).map(|i| key(i).name()).collect::<Vec<_>>();
+        assert_eq!(offered["major"], stored(Key::Major));
+        assert_eq!(offered["minor"], stored(Key::Minor));
     }
 
     #[test]

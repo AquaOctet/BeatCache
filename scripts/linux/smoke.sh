@@ -57,12 +57,14 @@ win=$(xdotool search --name '^Sample Organizer$' | tail -1)
 xdotool windowmove "$win" 0 0 sleep 3
 
 # Twice round, because a missed button release loses every second drag.
-for y in 242 270 298 242 270 298; do
+# The three rows' heights; they move when the filter bar grows a line.
+for y in 264 292 320 264 292 320; do
   xdotool mousemove 300 "$y" sleep 0.3 mousedown 1 sleep 0.3
   for x in 310 325 340 600 1000 1300 1400; do xdotool mousemove "$x" 260 sleep 0.15; done
   xdotool mouseup 1 sleep 1.5
 done
 kill -0 "$app" || fail "app died"
-[ "$(grep -c '^ok' /tmp/drops)" = 6 ] || fail "expected 6 good drops"
+[ "$(sort /tmp/drops | uniq -c | grep -cE '^ +2 ok ')" = 3 ] && [ "$(wc -l </tmp/drops)" -eq 6 ] ||
+  fail "expected each of the 3 files dropped twice"
 cat /tmp/drops
 echo "smoke test passed"

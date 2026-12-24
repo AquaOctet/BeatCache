@@ -28,6 +28,32 @@ pub struct WalkedFile {
     pub mtime: i64,
 }
 
+/// What a walk found.
+#[derive(Debug, Default)]
+pub struct Walk {
+    pub files: Vec<WalkedFile>,
+    /// Folders and files that are there but could not be read. Nothing is
+    /// known about what they hold.
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// A folder or file inside a root that could not be read.
+#[derive(Debug)]
+pub struct Unreadable {
+    pub path: PathBuf,
+    pub rel_path: RelPath,
+    pub error: io::Error,
+}
+
+/// Whether an error means there is nothing at the path, rather than that it
+/// could not be looked at.
+pub fn is_absent(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
 /// True when `name` (a file name) has an allowlisted audio extension,
 /// compared case-insensitively. `.asd` sidecars are never audio.
 pub fn is_audio_extension(name: &str) -> bool {
@@ -62,12 +88,13 @@ pub fn mtime_secs(md: &Metadata) -> i64 {
 /// Walks every audio file under `root`. Fails only when `root` itself cannot
 /// be read; unreadable subfolders are skipped.
 pub fn walk(root: &Path) -> io::Result<Vec<WalkedFile>> {
-    walk_under(root, root)
+    walk_under(root, root).map(|w| w.files)
 }
 
 /// Walks the audio files under `dir`, which must be `root` or inside it;
-/// relative paths are computed against `root`.
-pub fn walk_under(root: &Path, dir: &Path) -> io::Result<Vec<WalkedFile>> {
+/// relative paths are computed against `root`. Fails only when `dir` itself
+/// cannot be read.
+pub fn walk_under(root: &Path, dir: &Path) -> io::Result<Walk> {
     let prefix = if dir == root {
         String::new()
     } else {
@@ -75,17 +102,28 @@ pub fn walk_under(root: &Path, dir: &Path) -> io::Result<Vec<WalkedFile>> {
             .map(|r| r.as_str().to_string())
             .unwrap_or_default()
     };
-    let mut out = Vec::new();
+    let mut out = Walk::default();
     let mut stack = vec![(dir.to_path_buf(), prefix)];
     let mut first = true;
     while let Some((path, rel_prefix)) = stack.pop() {
         let entries = match std::fs::read_dir(&path) {
             Ok(e) => e,
             Err(e) if first => return Err(e),
-            Err(_) => continue,
+            Err(error) => {
+                out.skip(path, &rel_prefix, error);
+                continue;
+            }
         };
         first = false;
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                // The listing broke off, so any file may be missing from it.
+                Err(error) => {
+                    out.skip(path.clone(), &rel_prefix, error);
+                    continue;
+                }
+            };
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 continue;
@@ -93,23 +131,31 @@ pub fn walk_under(root: &Path, dir: &Path) -> io::Result<Vec<WalkedFile>> {
             if is_skipped_segment(name) {
                 continue;
             }
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            // `file_type` does not follow links, so a symlink is neither a
-            // dir nor a file here and is skipped.
             let rel = if rel_prefix.is_empty() {
                 name.to_string()
             } else {
                 format!("{rel_prefix}/{name}")
             };
+            // `file_type` does not follow links, so a symlink is neither a
+            // dir nor a file here and is skipped.
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(error) => {
+                    out.skip(entry.path(), &rel, error);
+                    continue;
+                }
+            };
             if ft.is_dir() {
                 stack.push((entry.path(), rel));
             } else if ft.is_file() && is_audio_extension(name) {
-                let Ok(md) = entry.metadata() else {
-                    continue;
+                let md = match entry.metadata() {
+                    Ok(md) => md,
+                    Err(error) => {
+                        out.skip(entry.path(), &rel, error);
+                        continue;
+                    }
                 };
-                out.push(WalkedFile {
+                out.files.push(WalkedFile {
                     path: entry.path(),
                     rel_path: RelPath::new(&rel),
                     size: md.len(),
@@ -119,6 +165,52 @@ pub fn walk_under(root: &Path, dir: &Path) -> io::Result<Vec<WalkedFile>> {
         }
     }
     Ok(out)
+}
+
+impl Walk {
+    /// The result for a folder or file that could not even be opened.
+    pub(crate) fn failed(path: PathBuf, rel: &RelPath, error: io::Error) -> Self {
+        let mut walk = Self::default();
+        walk.skip(path, rel.as_str(), error);
+        walk
+    }
+
+    /// Notes something that could not be read. What has disappeared since its
+    /// folder was listed is simply not there.
+    fn skip(&mut self, path: PathBuf, rel: &str, error: io::Error) {
+        if !is_absent(&error) {
+            self.unreadable.push(Unreadable {
+                path,
+                rel_path: RelPath::new(rel),
+                error,
+            });
+        }
+    }
+}
+
+/// Whether `dir` can be read and holds nothing but hidden entries.
+pub fn looks_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.all(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with('.')))
+    })
+}
+
+/// Whether every folder on the way to `rel`, and `rel` itself, is listed
+/// under exactly this name. A case-insensitive disk opens a file under other
+/// spellings too.
+pub fn is_exact_spelling(root: &Path, rel: &RelPath) -> bool {
+    let mut dir = root.to_path_buf();
+    rel.as_str().split('/').all(|segment| {
+        let listed = std::fs::read_dir(&dir).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|name| RelPath::new(name).as_str() == segment)
+            })
+        });
+        dir.push(segment);
+        listed
+    })
 }
 
 #[cfg(test)]

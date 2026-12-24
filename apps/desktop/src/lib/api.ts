@@ -44,6 +44,28 @@ export interface Page {
   total: number;
 }
 
+export interface ListingQuery {
+  scope: Scope;
+  filter: FilterState;
+  sort: Sort;
+}
+
+/** A row and where it stands in the listing. */
+export interface ListingPos {
+  index: number;
+  row: SampleRow;
+}
+
+/** Same as MAX_FILES in drag.rs, which enforces it. */
+export const MAX_DRAG_FILES = 2000;
+
+export interface DragStarted {
+  /** Files being dragged; 0 when the press ended before the start. */
+  count: number;
+  /** Requested files that are not on disk and were left out. */
+  skipped: string[];
+}
+
 export interface ScopeSummary {
   total: number;
   analyzed: number;
@@ -87,6 +109,11 @@ export interface RootProgress {
   waiting: number;
   done: number;
   failed: number;
+  /** Samples waiting for this offline root to return; the counts above are
+   * zero meanwhile. */
+  offlineWaiting: number;
+  /** All samples in this offline root, analyzed ones included. */
+  offlineTotal: number;
 }
 
 export type ScanEvent =
@@ -205,6 +232,8 @@ export function isFilterActive(f: FilterState): boolean {
   );
 }
 
+const toKeys = (paths: [number, string][]) => paths.map(([rootId, relPath]) => rowKey({ rootId, relPath }));
+
 export const api = {
   engineVersion: () => invoke<string>("engine_version"),
 
@@ -219,6 +248,27 @@ export const api = {
 
   search: (scope: Scope, filter: FilterState, sort: Sort, offset: number, limit: number) =>
     invoke<Page>("search", { scope, filter: toEngineFilter(filter), sort, offset, limit }),
+
+  /** Keys (see `rowKey`) of every row of the listing. */
+  listingAll: async ({ scope, filter, sort }: ListingQuery) =>
+    toKeys(await invoke<[number, string][]>("listing_all", { scope, filter: toEngineFilter(filter), sort })),
+
+  /** Keys of every row from `from` to `to`; null when one of them is gone. */
+  listingRange: async ({ scope, filter, sort }: ListingQuery, from: ListingPos, to: ListingPos) => {
+    const pos = ({ index, row }: ListingPos) => ({ index, root: row.rootId, relPath: row.relPath });
+    const paths = await invoke<[number, string][] | null>("listing_range", {
+      scope,
+      filter: toEngineFilter(filter),
+      sort,
+      from: pos(from),
+      to: pos(to),
+    });
+    return paths && toKeys(paths);
+  },
+
+  /** Those of `keys` that are not in the listing (any more). */
+  listingGone: ({ scope, filter }: ListingQuery, keys: string[]) =>
+    invoke<string[]>("listing_gone", { scope, filter: toEngineFilter(filter), keys }),
 
   scopeSummary: (scope: Scope) => invoke<ScopeSummary>("scope_summary", { scope }),
 
@@ -241,7 +291,9 @@ export const api = {
   analyzeNow: (sample: number) => invoke<void>("analyze_now", { sample }),
 
   /** Native drag-out (KTD8): call synchronously from a pointer-down handler. */
-  startDrag: (paths: string[]) => invoke<number>("start_drag", { paths }),
+  startDrag: (paths: string[], press: number) => invoke<DragStarted>("start_drag", { paths, press }),
+  /** The press has ended: a drag of it that has not started yet must not. */
+  cancelDrag: (press: number) => invoke<void>("cancel_drag", { press }),
 
   subscribeProgress: (onEvent: (event: ProgressEvent) => void) => {
     const channel = new Channel<ProgressEvent>();
@@ -250,8 +302,20 @@ export const api = {
   },
 };
 
+/** What identifies a row: its file path. Identical files in two folders are
+ * two rows that share one `sampleId`. */
+export function rowKey(row: Pick<SampleRow, "rootId" | "relPath">): string {
+  return `${row.rootId}/${row.relPath}`;
+}
+
+/** Absolute path of the row with this key; null when its root is gone. */
+export function keyPath(roots: Map<number, Root>, key: string): string | null {
+  const slash = key.indexOf("/");
+  return absolutePath(roots, { rootId: Number(key.slice(0, slash)), relPath: key.slice(slash + 1) });
+}
+
 /** Absolute path of a row, for drag-out; roots store forward slashes. */
-export function absolutePath(roots: Map<number, Root>, row: SampleRow): string | null {
+export function absolutePath(roots: Map<number, Root>, row: Pick<SampleRow, "rootId" | "relPath">): string | null {
   const root = roots.get(row.rootId);
   if (!root) return null;
   const base = root.path.endsWith("/") ? root.path.slice(0, -1) : root.path;

@@ -899,18 +899,22 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "drag",
  "engine",
  "gtk",
+ "objc2-app-kit",
+ "objc2-foundation",
  "serde",
  "serde_json",
+ "stratum-dsp",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-drag",
  "tauri-plugin-opener",
+ "tempfile",
  "windows 0.52.0",
 ]
 
@@ -1149,7 +1153,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "directories",

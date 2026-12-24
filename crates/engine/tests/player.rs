@@ -38,6 +38,7 @@ fn play_twice_within_50ms_leaves_exactly_one_voice() {
     assert_eq!(snap.plays[0].path, kick);
     assert_eq!(snap.plays[1].path, sine);
     assert_eq!(snap.plays[1].sample_rate, RATE);
+    assert_eq!(snap.plays[1].channels, 1, "a mono file is not doubled");
     // Short files are decoded fully before they reach the output.
     assert_eq!(snap.plays[1].mode, SourceMode::Memory);
 }
@@ -246,4 +247,114 @@ fn play_from_starts_a_streamed_file_at_the_requested_fraction() {
     assert_eq!(pulled.len(), 64);
     let expected = (frames / 2 / step) as f32 / 32768.0;
     assert!((pulled[0] - expected).abs() < 1e-4, "first {}", pulled[0]);
+}
+
+/// Writes a float WAV with `channels` channels; `value(frame, channel)`.
+fn write_channels(path: &Path, channels: u16, frames: u32, value: impl Fn(u32, u16) -> f32) {
+    let spec = hound::WavSpec {
+        channels,
+        sample_rate: RATE,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(path, spec).expect("create wav");
+    for frame in 0..frames {
+        for channel in 0..channels {
+            w.write_sample(value(frame, channel)).expect("write");
+        }
+    }
+    w.finalize().expect("finalize wav");
+}
+
+/// Left counts frames upward, right is its negative: averaged, silence.
+fn anti_phase(frame: u32, channel: u16) -> f32 {
+    let v = (frame % 30_000) as f32 / 32_768.0;
+    if channel == 0 {
+        v
+    } else {
+        -v
+    }
+}
+
+#[test]
+fn a_stereo_file_plays_in_stereo_from_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wide.wav");
+    write_channels(&path, 2, 1000, anti_phase);
+
+    let (player, probe) = null_player();
+    player.play_from(&path, 0.5).expect("play");
+    let voice = &probe.snapshot().plays[0];
+    assert_eq!((voice.channels, voice.total_frames), (2, Some(500)));
+    let pulled = probe.pull(5000);
+    let expected: Vec<f32> = (500..1000)
+        .flat_map(|f| [anti_phase(f, 0), anti_phase(f, 1)])
+        .collect();
+    assert_eq!(pulled, expected);
+}
+
+#[test]
+fn a_long_stereo_file_streams_in_stereo_from_the_requested_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wide-long.wav");
+    let frames = (STREAM_THRESHOLD_SECS as u32 + 2) * RATE;
+    write_channels(&path, 2, frames, anti_phase);
+
+    let (player, probe) = null_player();
+    player.play_from(&path, 0.501).expect("play");
+    assert_eq!(player.state().unwrap().mode, Some(SourceMode::Streaming));
+    let first = (f64::from(frames) * 0.501) as u32;
+    let expected: Vec<f32> = (first..first + 2000)
+        .flat_map(|f| [anti_phase(f, 0), anti_phase(f, 1)])
+        .collect();
+    assert_eq!(probe.pull(4000), expected);
+}
+
+#[test]
+fn surround_files_are_mixed_down_to_stereo() {
+    let dir = tempfile::tempdir().unwrap();
+    // 5.1 order: front left, front right, centre, LFE, back left, back right.
+    let play_only = |channel: u16| {
+        let path = dir.path().join(format!("only-{channel}.wav"));
+        write_channels(&path, 6, 10, |_, c| if c == channel { 1.0 } else { 0.0 });
+        let (player, probe) = null_player();
+        player.play(&path).expect("play");
+        let pulled = probe.pull(1000);
+        assert_eq!(pulled.len(), 20, "ten stereo frames");
+        (pulled[0], pulled[1])
+    };
+    let (left, centre) = (play_only(0), play_only(2));
+    assert!(left.0 > 0.3 && left.1 == 0.0, "{left:?}");
+    assert_eq!(play_only(1), (left.1, left.0));
+    assert!(centre.0 == centre.1 && centre.0 > 0.2, "{centre:?}");
+    assert_eq!(play_only(3), (0.0, 0.0), "LFE is left out");
+    let back = play_only(4);
+    assert!(back.0 > 0.2 && back.1 == 0.0, "{back:?}");
+    assert_eq!(play_only(5), (back.1, back.0));
+    // All channels at full scale must not clip.
+    let sum = left.0 + centre.0 + back.0;
+    assert!((sum - 1.0).abs() < 1e-6, "{sum}");
+}
+
+#[test]
+fn broken_sample_values_reach_the_output_as_silence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nan.wav");
+    write_channels(&path, 2, 4, |f, c| match (f, c) {
+        (1, 0) => f32::NAN,
+        (2, 1) => f32::INFINITY,
+        _ => 0.5,
+    });
+    let (player, probe) = null_player();
+    player.play(&path).expect("play");
+    assert_eq!(probe.pull(100), [0.5, 0.5, 0.0, 0.5, 0.5, 0.0, 0.5, 0.5]);
+}
+
+#[test]
+fn peaks_of_a_stereo_file_still_show_the_average() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("panned.wav");
+    write_channels(&path, 2, 1000, |_, c| if c == 0 { 0.5 } else { 0.0 });
+    let peaks = engine::player::compute_peaks(&path, 4).unwrap();
+    assert_eq!(peaks, vec![(0.25, 0.25); 4]);
 }

@@ -5,7 +5,7 @@
 //!
 //! - Workers run the descriptors stage and, once a vector exists, the
 //!   category stage. Each stage is one transactional commit
-//!   ([`Library::commit_descriptors`], [`Library::set_prediction`]), so a
+//!   ([`Library::commit_descriptors`], [`Library::set_predictions`]), so a
 //!   crash resumes from the last committed stage and nothing already
 //!   committed is recomputed (AE1).
 //! - The embedding thread owns the ONNX Runtime session (one intra-op
@@ -15,6 +15,14 @@
 //! - Failures land in `Failed` with a reason; the store re-lists a failed
 //!   sample only when its size or mtime changes, and the scanner then
 //!   reports it again through [`Pipeline::notify`].
+//! - An unreachable root is not a failure: its samples keep their state and
+//!   leave the queue, the scanner is told to look at the root
+//!   ([`Pipeline::report_unreachable_roots`]), and they are queued again when
+//!   it finds the root back. Samples that failed because their file could not
+//!   be read are retried at that point too.
+//! - Libraries from v0.1.0 have no loudness for clips under 400 ms. A
+//!   backfill thread measures those of each root the scanner reports
+//!   available; nothing else about them is analyzed again.
 //! - [`Pipeline::prioritize`] pushes one sample to the front of every lane
 //!   it still has to pass through ("analyze now", AE10).
 //! - Progress is emitted per root at most once per
@@ -24,25 +32,26 @@
 //! The stage functions themselves (`analyze_descriptors`, `Embedder`,
 //! `CategoryHead`) are unchanged; this module only orchestrates them.
 
+use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::category::{assemble_features, recategorize, CategoryHead, TrainingSet};
-use super::decode::decode_mono;
-use super::descriptors::analyze_descriptors;
-use super::embedding::{default_model_path, Embedder, MAX_BATCH, WINDOW_SECS};
+use super::decode::{decode_mono, Mono};
+use super::descriptors::{analyze_descriptors, measure_loudness};
+use super::embedding::{default_model_path, Embedder, Embedding, MAX_BATCH, WINDOW_SECS};
 use super::queue::{Queue, Stage, Work};
 use super::taxonomy::Category;
 use super::train::TrainConfig;
 use super::AnalyzeError;
-use crate::db::{self, AnalysisState, Library, ObserveOutcome, SampleId};
+use crate::db::{self, AnalysisState, Library, ObserveOutcome, Root, RootId, RootState, SampleId};
 use crate::progress::{Progress, DEFAULT_PROGRESS_INTERVAL};
-use crate::scan::ScanEvent;
+use crate::scan::{is_offline, ScanEvent};
 
 /// A category head is seeded from the library once at least this many
 /// labeled (corrected or keyword-seeded) embedded samples exist. Until then
@@ -62,7 +71,7 @@ fn head_outgrown(now: u64, then: u64, idle: bool) -> bool {
     now > 0 && (now >= then.saturating_mul(2) || (idle && now >= then + then.div_ceil(5)))
 }
 
-/// Errors from starting the pipeline.
+/// Errors from starting the pipeline or retraining its category head.
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
     #[error(transparent)]
@@ -72,6 +81,15 @@ pub enum PipelineError {
     Model(#[from] AnalyzeError),
     #[error("cannot spawn analysis thread: {0}")]
     Io(#[from] std::io::Error),
+    /// Every labeled sample is in the same category, or there are none.
+    #[error(
+        "retraining needs examples from at least two categories: \
+         set the category of a sample of another kind, then retrain"
+    )]
+    TooFewCategories,
+    /// Training diverged; the previous head stays in use.
+    #[error("retraining produced unusable numbers; the previous categories were kept")]
+    UnusableHead,
 }
 
 pub type Result<T> = std::result::Result<T, PipelineError>;
@@ -103,6 +121,12 @@ impl Default for PipelineConfig {
     }
 }
 
+type RootChecker = Box<dyn Fn(RootId) + Send>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// State shared by every pipeline thread and handle.
 struct Shared {
     lib: Arc<Library>,
@@ -113,6 +137,14 @@ struct Shared {
     /// Wakes the trainer thread; sent when a sample reaches `Embedded`
     /// while no head exists, and on shutdown.
     trainer_wake: Sender<()>,
+    /// Asks the backfill thread to go over a root; `None` wakes it to stop.
+    backfill: Sender<Option<RootId>>,
+    /// Samples being processed that turned out to be out of reach.
+    set_aside: Mutex<HashSet<SampleId>>,
+    /// See [`Pipeline::report_unreachable_roots`].
+    root_checker: Mutex<Option<RootChecker>>,
+    /// Roots passed to it that were not reconciled since.
+    reported: Mutex<HashSet<RootId>>,
     /// Samples that reached `Embedded` since the last seeding attempt.
     embedded_since_attempt: AtomicUsize,
     /// Set whenever a sample changed state; the reporter clears it.
@@ -136,23 +168,11 @@ impl std::fmt::Debug for PipelineHandle {
 
 impl PipelineHandle {
     /// Queues every sample that is not in a terminal state, each at the
-    /// stage after the one it last committed. Returns how many were newly
+    /// stage after the one it last committed, except those whose file is
+    /// needed but only in offline roots. Returns how many were newly
     /// queued (samples already queued or in flight are skipped).
     pub fn enqueue_pending(&self) -> db::Result<usize> {
-        let sh = &self.0;
-        let mut n = 0;
-        for s in sh.lib.samples_in_states(&[
-            AnalysisState::Listed,
-            AnalysisState::Described,
-            AnalysisState::Embedded,
-        ])? {
-            if let Some(stage) = stage_for(s.analysis_state) {
-                if sh.queue.push(stage, s.id) {
-                    n += 1;
-                }
-            }
-        }
-        Ok(n)
+        enqueue_pending(&self.0)
     }
 
     /// Queues one sample at its next stage (the scanner calls this for every
@@ -184,8 +204,9 @@ impl PipelineHandle {
 
     /// Trains a new head from the library's corrections and seeds, persists
     /// and installs it, and applies it to every embedded or categorized
-    /// sample. Blocks until done (seconds on a large library).
-    pub fn retrain(&self) -> db::Result<()> {
+    /// sample. Blocks until done (seconds on a large library). Fails without
+    /// changing anything when the labels cover fewer than two categories.
+    pub fn retrain(&self) -> Result<()> {
         let _guard = self.0.training.lock().unwrap_or_else(|e| e.into_inner());
         train_and_apply(&self.0, &TrainingSet::from_library(&self.0.lib)?)
     }
@@ -205,10 +226,13 @@ impl PipelineHandle {
     }
 
     /// Handles one scanner event: every observed sample is offered to the
-    /// queue, and a finished reconcile requeues anything pending.
-    fn on_scan_event(&self, event: &ScanEvent) {
+    /// queue, and anything pending is requeued when a root returns and when a
+    /// reconcile is finished. All of them retry read failures first: the file
+    /// was just seen. Returns what to report if the requeueing fails.
+    fn on_scan_event(&self, event: &ScanEvent) -> Option<ScanEvent> {
+        let sh = &self.0;
         match event {
-            ScanEvent::Observed { outcome, .. } => {
+            ScanEvent::Observed { root, outcome, .. } => {
                 let id = match *outcome {
                     ObserveOutcome::Added { sample }
                     | ObserveOutcome::Unchanged { sample }
@@ -216,13 +240,62 @@ impl PipelineHandle {
                     | ObserveOutcome::Duplicate { sample } => sample,
                     ObserveOutcome::ContentChanged { new_sample, .. } => new_sample,
                 };
+                // A new sample cannot have failed, and a first scan is all new.
+                if !matches!(outcome, ObserveOutcome::Added { .. }) {
+                    let _ = sh.lib.retry_read_failures(*root, Some(id));
+                }
                 let _ = self.notify(id);
             }
-            ScanEvent::RootReconciled { .. } => {
-                let _ = self.enqueue_pending();
+            ScanEvent::RootReconciled { root, report } => {
+                let available = report.state == RootState::Available;
+                if available {
+                    let _ = sh.backfill.send(Some(*root));
+                }
+                return self.requeue(*root, available);
             }
-            ScanEvent::RootState { .. } | ScanEvent::Missing { .. } | ScanEvent::Error { .. } => {}
+            // The scan has only begun, but may yet end with an error.
+            ScanEvent::RootState {
+                root,
+                state: RootState::Available,
+            } => return self.requeue(*root, true),
+            // Offline roots are counted apart.
+            ScanEvent::RootState { .. } => sh.dirty.store(true, Ordering::Release),
+            // If this was the scan that samples set aside are waiting for,
+            // no other event follows. The root stays reported: a scan that
+            // fails every time must not be asked for again and again.
+            ScanEvent::Error {
+                root: Some(root), ..
+            } if lock(&sh.reported).contains(root) => {
+                return self.enqueue_pending().err().map(|e| not_queued(*root, &e));
+            }
+            ScanEvent::Missing { .. } | ScanEvent::Error { .. } => {}
         }
+        None
+    }
+
+    /// Queues whatever is pending now that `root` has been looked at.
+    fn requeue(&self, root: RootId, available: bool) -> Option<ScanEvent> {
+        let sh = &self.0;
+        let retried = match available {
+            true => sh.lib.retry_read_failures(root, None),
+            false => Ok(0),
+        };
+        // First, so that a sample found out of reach from here on reports its
+        // root again.
+        lock(&sh.reported).remove(&root);
+        let queued = self.enqueue_pending();
+        sh.dirty.store(true, Ordering::Release);
+        retried.and(queued).err().map(|e| not_queued(root, &e))
+    }
+}
+
+fn not_queued(root: RootId, error: &db::Error) -> ScanEvent {
+    ScanEvent::Error {
+        root: Some(root),
+        message: format!(
+            "waiting samples were not queued for analysis: {error}; \
+             rescan the folder to try again"
+        ),
     }
 }
 
@@ -233,6 +306,7 @@ pub struct Pipeline {
     workers: Vec<JoinHandle<()>>,
     embedder: Option<JoinHandle<()>>,
     trainer: Option<JoinHandle<()>>,
+    backfill: Option<JoinHandle<()>>,
     reporter: Option<JoinHandle<()>>,
     reporter_stop: Sender<()>,
 }
@@ -253,14 +327,28 @@ impl Pipeline {
     /// [`notify`](Self::notify) is called.
     pub fn start(lib: Arc<Library>, cfg: PipelineConfig) -> Result<(Self, Receiver<Progress>)> {
         let embedder = Embedder::load(&cfg.model_path)?;
+        Self::start_with(lib, cfg, embedder)
+    }
+
+    fn start_with(
+        lib: Arc<Library>,
+        cfg: PipelineConfig,
+        model: impl EmbedModel,
+    ) -> Result<(Self, Receiver<Progress>)> {
+        CategoryHead::withdraw_one_sided(&lib)?;
         let head = CategoryHead::load(&lib)?.map(Arc::new);
         let (trainer_wake, trainer_rx) = mpsc::channel();
+        let (backfill, backfill_rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             lib,
             queue: Queue::new(),
             head: RwLock::new(head),
             training: Mutex::new(()),
             trainer_wake,
+            backfill,
+            set_aside: Mutex::default(),
+            root_checker: Mutex::default(),
+            reported: Mutex::default(),
             embedded_since_attempt: AtomicUsize::new(0),
             dirty: AtomicBool::new(false),
             predictions: AtomicU64::new(0),
@@ -278,13 +366,19 @@ impl Pipeline {
             let sh = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("analyze-embed".into())
-                .spawn(move || embed_loop(&sh, embedder))?
+                .spawn(move || embed_loop(&sh, model))?
         };
         let trainer = {
             let sh = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("analyze-trainer".into())
                 .spawn(move || trainer_loop(&sh, trainer_rx))?
+        };
+        let backfill = {
+            let sh = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("analyze-backfill".into())
+                .spawn(move || backfill_loop(&sh, backfill_rx))?
         };
         let (progress_tx, progress_rx) = mpsc::channel();
         let (reporter_stop, stop_rx) = mpsc::channel();
@@ -301,6 +395,7 @@ impl Pipeline {
                 workers,
                 embedder: Some(embed_thread),
                 trainer: Some(trainer),
+                backfill: Some(backfill),
                 reporter: Some(reporter),
                 reporter_stop,
             },
@@ -334,7 +429,7 @@ impl Pipeline {
     }
 
     /// See [`PipelineHandle::retrain`].
-    pub fn retrain(&self) -> db::Result<()> {
+    pub fn retrain(&self) -> Result<()> {
         self.handle.retrain()
     }
 
@@ -346,7 +441,8 @@ impl Pipeline {
     /// Wires a scanner's event channel into the pipeline: every event is
     /// applied ([`PipelineHandle::notify`] for observed files,
     /// [`PipelineHandle::enqueue_pending`] after a reconcile) and then
-    /// forwarded on the returned channel for the app. The bridge thread ends
+    /// forwarded on the returned channel for the app, followed by an error
+    /// event if samples could not be queued. The bridge thread ends
     /// when the scanner's sender is dropped.
     pub fn attach_scanner(&self, events: Receiver<ScanEvent>) -> Receiver<ScanEvent> {
         let (tx, rx) = mpsc::channel();
@@ -356,12 +452,23 @@ impl Pipeline {
             .name("analyze-scan-bridge".into())
             .spawn(move || {
                 for event in events {
-                    handle.on_scan_event(&event);
+                    let failure = handle.on_scan_event(&event);
                     let _ = tx.send(event);
+                    if let Some(failure) = failure {
+                        let _ = tx.send(failure);
+                    }
                 }
             })
             .expect("spawn analyze-scan-bridge");
         rx
+    }
+
+    /// Has `check` called with a root whose files are out of reach, so that
+    /// the scanner decides whether it is offline; see
+    /// [`Watcher::root_checker`](crate::scan::Watcher::root_checker). Without
+    /// it, the samples wait for the next reconcile.
+    pub fn report_unreachable_roots(&self, check: impl Fn(RootId) + Send + 'static) {
+        *lock(&self.handle.0.root_checker) = Some(Box::new(check));
     }
 
     /// Cancels between stages and joins every thread. The current stage of
@@ -383,6 +490,10 @@ impl Pipeline {
         if let Some(t) = self.trainer.take() {
             let _ = t.join();
         }
+        let _ = self.handle.0.backfill.send(None);
+        if let Some(b) = self.backfill.take() {
+            let _ = b.join();
+        }
         let _ = self.reporter_stop.send(());
         if let Some(r) = self.reporter.take() {
             let _ = r.join();
@@ -394,6 +505,7 @@ impl Drop for Pipeline {
     fn drop(&mut self) {
         self.handle.0.queue.cancel();
         let _ = self.handle.0.trainer_wake.send(());
+        let _ = self.handle.0.backfill.send(None);
         let _ = self.reporter_stop.send(());
     }
 }
@@ -402,73 +514,98 @@ impl Drop for Pipeline {
 // Threads
 // ---------------------------------------------------------------------------
 
+/// Runs one stage of one sample. A panic (a decoder bug, say) marks that
+/// sample failed instead of ending the thread; the release profile has to
+/// unwind for this to work.
+fn contained(
+    sh: &Shared,
+    id: SampleId,
+    stage: Stage,
+    run: impl FnOnce() -> Option<Stage>,
+) -> Option<Stage> {
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        let stage = stage_name(stage);
+        fail(
+            sh,
+            id,
+            &format!("internal error: the {stage} stage crashed on this file"),
+        );
+        None
+    })
+}
+
 fn worker_loop(sh: &Shared) {
     while let Some(Work { stage, id }) = sh.queue.pop_worker() {
-        let next = catch_unwind(AssertUnwindSafe(|| match stage {
+        let next = contained(sh, id, stage, || match stage {
             Stage::Descriptors => describe(sh, id),
             Stage::Category => categorize(sh, id),
             Stage::Embedding => route_by_state(sh, id),
-        }))
-        .unwrap_or_else(|_| {
-            fail(sh, id, &format!("{} stage panicked", stage_name(stage)));
-            None
         });
-        sh.queue.finish(id, next);
+        finish(sh, id, next);
         sh.dirty.store(true, Ordering::Release);
     }
 }
 
-fn embed_loop(sh: &Shared, mut embedder: Embedder) {
+/// What the embedding thread runs clips through: the [`Embedder`], or a
+/// stand-in in tests.
+trait EmbedModel: Send + 'static {
+    fn embed_batch(&mut self, clips: &[Mono]) -> super::Result<Vec<Embedding>>;
+}
+
+impl EmbedModel for Embedder {
+    fn embed_batch(&mut self, clips: &[Mono]) -> super::Result<Vec<Embedding>> {
+        Embedder::embed_batch(self, clips)
+    }
+}
+
+fn embed_loop(sh: &Shared, mut model: impl EmbedModel) {
     while let Some(batch) = sh.queue.pop_embed_batch(MAX_BATCH) {
         let mut results: Vec<(SampleId, Option<Stage>)> = Vec::with_capacity(batch.len());
         let mut ids = Vec::new();
         let mut clips = Vec::new();
         for id in batch {
-            match present_path(sh, id) {
-                None => results.push((id, route_by_state(sh, id))),
-                Some(path) => match decode_mono(&path, Some(WINDOW_SECS)) {
-                    Ok(clip) => {
-                        ids.push(id);
-                        clips.push(clip);
+            let mut clip = None;
+            let next = contained(sh, id, Stage::Embedding, || {
+                let (root, path) = locate_or_set_aside(sh, id)?;
+                match decode_mono(&path, Some(WINDOW_SECS)) {
+                    Ok(c) => clip = Some(c),
+                    Err(e) => fail_unless_offline(sh, id, &root, &e),
+                }
+                None
+            });
+            match clip {
+                Some(clip) => {
+                    ids.push(id);
+                    clips.push(clip);
+                }
+                None => results.push((id, next)),
+            }
+        }
+        // When the batch as a whole fails or panics, retry one at a time so
+        // one bad clip does not take its neighbours down with it.
+        let embeddings = catch_unwind(AssertUnwindSafe(|| model.embed_batch(&clips)))
+            .ok()
+            .and_then(|r| r.ok())
+            .filter(|e| e.len() == clips.len());
+        for (i, id) in ids.into_iter().enumerate() {
+            let next = contained(sh, id, Stage::Embedding, || match &embeddings {
+                Some(e) => commit_embedding(sh, id, &e[i].features),
+                None => match model.embed_batch(&clips[i..=i]) {
+                    Ok(e) if !e.is_empty() => commit_embedding(sh, id, &e[0].features),
+                    Ok(_) => {
+                        fail(sh, id, "embedding model returned no output");
+                        None
                     }
                     Err(e) => {
                         fail(sh, id, &e.to_string());
-                        results.push((id, None));
+                        None
                     }
                 },
-            }
-        }
-        if !clips.is_empty() {
-            match embedder.embed_batch(&clips) {
-                Ok(embeddings) => {
-                    for (id, e) in ids.iter().zip(&embeddings) {
-                        results.push((*id, commit_embedding(sh, *id, &e.features)));
-                    }
-                }
-                // The batch as a whole failed: retry one at a time so one bad
-                // clip does not take its neighbours down with it.
-                Err(_) => {
-                    for (id, clip) in ids.iter().zip(&clips) {
-                        let next = match embedder.embed_batch(std::slice::from_ref(clip)) {
-                            Ok(mut e) if !e.is_empty() => {
-                                commit_embedding(sh, *id, &e.remove(0).features)
-                            }
-                            Ok(_) => {
-                                fail(sh, *id, "embedding model returned no output");
-                                None
-                            }
-                            Err(e) => {
-                                fail(sh, *id, &e.to_string());
-                                None
-                            }
-                        };
-                        results.push((*id, next));
-                    }
-                }
-            }
+            });
+            results.push((id, next));
         }
         for (id, next) in results {
-            sh.queue.finish(id, next);
+            finish(sh, id, next);
         }
         sh.dirty.store(true, Ordering::Release);
     }
@@ -503,10 +640,60 @@ fn trainer_loop(sh: &Shared, wake: Receiver<()>) {
             continue;
         }
         last_attempt = Some(Instant::now());
-        refresh_head(sh, idle);
+        // A panic must not end the thread: later samples still need a head.
+        if catch_unwind(AssertUnwindSafe(|| refresh_head(sh, idle))).is_err() {
+            eprintln!("[engine] category head refresh panicked");
+        }
         // While indexing runs keep checking, so the final idle check happens.
         pending = !idle;
     }
+}
+
+/// Measurements written per transaction by [`backfill_loudness`].
+const LOUDNESS_BATCH: usize = 200;
+
+fn backfill_loop(sh: &Shared, roots: Receiver<Option<RootId>>) {
+    while let Ok(Some(root)) = roots.recv() {
+        match backfill_loudness(sh, root) {
+            Ok(0) => {}
+            // Lists refresh when the prediction counter moves.
+            Ok(_) => {
+                sh.predictions.fetch_add(1, Ordering::AcqRel);
+                sh.dirty.store(true, Ordering::Release);
+            }
+            Err(e) => eprintln!("[engine] loudness backfill failed: {e}"),
+        }
+        if sh.queue.is_cancelled() {
+            break;
+        }
+    }
+}
+
+/// Measures the short clips of `root` that have no loudness and returns how
+/// many now do. Files that cannot be read or are too quiet to measure stay
+/// as they are.
+fn backfill_loudness(sh: &Shared, root: RootId) -> db::Result<usize> {
+    let mut filled = 0;
+    for clips in sh
+        .lib
+        .short_clips_without_loudness(root)?
+        .chunks(LOUDNESS_BATCH)
+    {
+        let mut measured = Vec::with_capacity(clips.len());
+        for (id, rel_path) in clips {
+            if sh.queue.is_cancelled() {
+                break;
+            }
+            let path = sh.lib.full_path(root, rel_path)?;
+            let loudness = catch_unwind(AssertUnwindSafe(|| measure_loudness(&path)));
+            if let Ok(Ok(Some(lufs))) = loudness {
+                measured.push((*id, lufs));
+            }
+        }
+        sh.lib.fill_loudness(&measured)?;
+        filled += measured.len();
+    }
+    Ok(filled)
 }
 
 fn reporter_loop(sh: &Shared, interval: Duration, tx: Sender<Progress>, stop: Receiver<()>) {
@@ -576,27 +763,97 @@ fn route_by_state(sh: &Shared, id: SampleId) -> Option<Stage> {
 /// Marks a sample failed with a reason unless it already left the
 /// non-terminal states (a concurrent scan may have made it missing).
 fn fail(sh: &Shared, id: SampleId, reason: &str) {
-    let Ok(Some(s)) = sh.lib.get_sample(id) else {
-        return;
-    };
-    if stage_for(s.analysis_state).is_some() {
-        let _ = sh
-            .lib
-            .set_analysis_state(id, AnalysisState::Failed, Some(reason));
+    let _ = sh.lib.fail_pending(id, reason);
+}
+
+/// Fails a sample whose file in `root` could not be analyzed, unless the root
+/// is offline: then the drive went away and the file is not to blame.
+fn fail_unless_offline(sh: &Shared, id: SampleId, root: &Root, error: &AnalyzeError) {
+    if is_offline(&sh.lib, root).unwrap_or(false) {
+        set_aside(sh, id);
+    } else {
+        fail(sh, id, &error.to_string());
     }
 }
 
-/// The sample's first present path on disk, if any.
-fn present_path(sh: &Shared, id: SampleId) -> Option<PathBuf> {
-    let paths = sh.lib.paths_for_sample(id).ok()?;
-    let entry = paths.into_iter().find(|p| p.present)?;
-    sh.lib.full_path(entry.root_id, &entry.rel_path).ok()
+/// Where a sample's audio can be read.
+enum Location {
+    /// A file, which may turn out to be missing or unreadable, and its root.
+    File { root: Root, path: PathBuf },
+    /// No copy is within reach; these offline roots have one.
+    Unreachable(Vec<RootId>),
+}
+
+/// Finds a copy of the sample, preferring one that is on disk. Only looks;
+/// whether a root is offline for everyone is up to the scanner.
+fn locate(sh: &Shared, id: SampleId) -> Location {
+    let paths = sh.lib.paths_for_sample(id).unwrap_or_default();
+    let mut found = None;
+    let mut offline = Vec::new();
+    for p in paths.into_iter().filter(|p| p.present) {
+        // A root that is being removed is unknown.
+        let Ok(Some(root)) = sh.lib.get_root(p.root_id) else {
+            continue;
+        };
+        let path = root.path.join(&p.rel_path);
+        if path.is_file() {
+            return Location::File { root, path };
+        }
+        if is_offline(&sh.lib, &root).unwrap_or(true) {
+            offline.push(root.id);
+        } else if found.is_none() {
+            found = Some(Location::File { root, path });
+        }
+    }
+    found.unwrap_or(Location::Unreachable(offline))
+}
+
+/// [`locate`], setting the sample aside when there is no file to read.
+fn locate_or_set_aside(sh: &Shared, id: SampleId) -> Option<(Root, PathBuf)> {
+    match locate(sh, id) {
+        Location::File { root, path } => Some((root, path)),
+        Location::Unreachable(_) => {
+            set_aside(sh, id);
+            None
+        }
+    }
+}
+
+/// Notes that the sample leaves the queue with its stage undone.
+fn set_aside(sh: &Shared, id: SampleId) {
+    lock(&sh.set_aside).insert(id);
+}
+
+/// Releases a sample to its next stage or out of the queue. One that was set
+/// aside keeps its state and is queued again by the next event that brings it
+/// within reach. It could have come before the sample was released and so
+/// been missed, hence the second look.
+fn finish(sh: &Shared, id: SampleId, next: Option<Stage>) {
+    sh.queue.finish(id, next);
+    if !lock(&sh.set_aside).remove(&id) {
+        return;
+    }
+    match locate(sh, id) {
+        Location::File { .. } => {
+            if let Some(stage) = route_by_state(sh, id) {
+                sh.queue.push(stage, id);
+            }
+        }
+        Location::Unreachable(roots) => {
+            for root in roots {
+                // Once per root, until the scanner has looked at it.
+                if lock(&sh.reported).insert(root) {
+                    if let Some(check) = &*lock(&sh.root_checker) {
+                        check(root);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn describe(sh: &Shared, id: SampleId) -> Option<Stage> {
-    let Some(path) = present_path(sh, id) else {
-        return route_by_state(sh, id);
-    };
+    let (root, path) = locate_or_set_aside(sh, id)?;
     match analyze_descriptors(&path) {
         Ok(d) => match sh
             .lib
@@ -610,7 +867,7 @@ fn describe(sh: &Shared, id: SampleId) -> Option<Stage> {
             }
         },
         Err(e) => {
-            fail(sh, id, &e.to_string());
+            fail_unless_offline(sh, id, &root, &e);
             None
         }
     }
@@ -648,10 +905,11 @@ fn categorize(sh: &Shared, id: SampleId) -> Option<Stage> {
         Ok(Some(v)) => v,
         Ok(None) => {
             // Embedded without a vector: redo the embedding stage.
-            let _ = sh
-                .lib
-                .set_analysis_state(id, AnalysisState::Described, None);
-            return Some(Stage::Embedding);
+            if let Err(e) = sh.lib.redo_embedding(id) {
+                fail(sh, id, &format!("cannot redo the embedding: {e}"));
+                return None;
+            }
+            return route_by_state(sh, id);
         }
         Err(e) => {
             fail(sh, id, &format!("cannot read vector: {e}"));
@@ -659,11 +917,9 @@ fn categorize(sh: &Shared, id: SampleId) -> Option<Stage> {
         }
     };
     let p = head.predict(&assemble_features(&vector, s.duration, &s.descriptors));
-    if let Err(e) = sh.lib.set_prediction(
-        id,
-        p.category.map(Category::as_str),
-        f64::from(p.confidence),
-    ) {
+    let category = p.category.map(Category::as_str);
+    let prediction = [(id, category, f64::from(p.confidence))];
+    if let Err(e) = sh.lib.set_predictions(&prediction) {
         fail(sh, id, &format!("cannot store category: {e}"));
     }
     None
@@ -678,9 +934,9 @@ fn current_head(sh: &Shared) -> Option<Arc<CategoryHead>> {
 }
 
 /// Trains and applies a head when there is none or the stored one is
-/// outgrown, provided [`MIN_SEED_ROWS`] labeled samples exist; without them
-/// an idle library is finished uncategorized. Serialized
-/// with [`PipelineHandle::retrain`].
+/// outgrown, provided [`MIN_SEED_ROWS`] labeled samples in two or more
+/// categories exist; without them an idle library is finished uncategorized.
+/// Serialized with [`PipelineHandle::retrain`].
 fn refresh_head(sh: &Shared, idle: bool) {
     let _guard = sh.training.lock().unwrap_or_else(|e| e.into_inner());
     let (Ok(now), Ok(then)) = (sh.lib.embedded_count(), sh.lib.vectors_at_training()) else {
@@ -689,15 +945,16 @@ fn refresh_head(sh: &Shared, idle: bool) {
     if current_head(sh).is_some() && !head_outgrown(now, then, idle) {
         return;
     }
-    let result = TrainingSet::from_library(&sh.lib).and_then(|set| {
-        if set.len() >= MIN_SEED_ROWS {
-            train_and_apply(sh, &set)
+    let refresh = || -> Result<()> {
+        let set = TrainingSet::from_library(&sh.lib)?;
+        if set.len() >= MIN_SEED_ROWS && set.is_trainable() {
+            train_and_apply(sh, &set)?;
         } else if idle && current_head(sh).is_none() {
-            finish_uncertain(sh)
-        } else {
-            Ok(())
+            finish_uncertain(sh)?;
         }
-    });
+        Ok(())
+    };
+    let result = refresh();
     if let Err(e) = result {
         eprintln!("[engine] category head refresh failed: {e}");
     }
@@ -722,25 +979,42 @@ fn finish_uncertain(sh: &Shared) -> db::Result<()> {
 /// Trains, persists, and installs a head, then applies it to the whole
 /// library. The caller holds the training lock. When a shutdown interrupts
 /// the last step the head stays unmarked, so the next start redoes it.
-fn train_and_apply(sh: &Shared, set: &TrainingSet) -> db::Result<()> {
+fn train_and_apply(sh: &Shared, set: &TrainingSet) -> Result<()> {
+    if !set.is_trainable() {
+        return Err(PipelineError::TooFewCategories);
+    }
     let embedded = sh.lib.embedded_count()?;
     let head = Arc::new(CategoryHead::train_next(
         &sh.lib,
         set,
         &TrainConfig::default(),
     )?);
+    if !head.weights().is_finite() {
+        return Err(PipelineError::UnusableHead);
+    }
     head.save(&sh.lib)?;
     *write(&sh.head) = Some(Arc::clone(&head));
     let applied = recategorize(&sh.lib, &head, || !sh.queue.is_cancelled())?;
     // Samples that found no head at the category stage are waiting in
-    // `Embedded`, some possibly since the pass above took its snapshot.
-    requeue_embedded(sh)?;
+    // `Embedded`, some possibly since the pass above took its snapshot, and
+    // those it found without a usable vector are back in `Described`.
+    enqueue_pending(sh)?;
     if applied.is_some() {
         sh.lib.mark_head_applied(embedded)?;
     }
     sh.predictions.fetch_add(1, Ordering::AcqRel);
     sh.dirty.store(true, Ordering::Release);
     Ok(())
+}
+
+fn enqueue_pending(sh: &Shared) -> db::Result<usize> {
+    let mut n = 0;
+    for (id, state) in sh.lib.pending_samples()? {
+        if stage_for(state).is_some_and(|stage| sh.queue.push(stage, id)) {
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 fn requeue_embedded(sh: &Shared) -> db::Result<()> {
@@ -757,6 +1031,157 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyze::embedding::EMBED_DIM;
+    use crate::analyze::train::train;
+
+    const POISON_RATE: u32 = 8_000;
+
+    /// Panics on any batch holding a [`POISON_RATE`] clip.
+    struct PanickyModel;
+
+    impl EmbedModel for PanickyModel {
+        fn embed_batch(&mut self, clips: &[Mono]) -> crate::analyze::Result<Vec<Embedding>> {
+            assert!(clips.iter().all(|c| c.sample_rate != POISON_RATE));
+            let mut features = [0.0; EMBED_DIM];
+            features[0] = 1.0;
+            Ok(clips
+                .iter()
+                .map(|_| Embedding {
+                    features,
+                    top_labels: Vec::new(),
+                })
+                .collect())
+        }
+    }
+
+    /// Runs `write` for a sample in `state` while a scan that finds its file
+    /// gone is under way: the scan has not committed when `write` looks at the
+    /// sample, and has by the time it stores something. Returns the state left.
+    fn state_after_late_write(
+        state: AnalysisState,
+        vector: Option<&[f32]>,
+        write: impl FnOnce(&Shared, SampleId) + Send,
+    ) -> AnalysisState {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Samples");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.wav"), b"a").unwrap();
+        let lib = Arc::new(Library::open(&tmp.path().join("library.db")).unwrap());
+        let root = lib.add_root(&dir).unwrap();
+        crate::scan::reconcile_root(&lib, root).unwrap();
+        let id = lib.sample_id_by_path(root, "a.wav").unwrap().unwrap();
+        if let Some(vector) = vector {
+            lib.store_vector(id, vector).unwrap();
+        }
+        lib.set_analysis_state(id, state, None).unwrap();
+        let (pipeline, _rx) =
+            Pipeline::start_with(Arc::clone(&lib), PipelineConfig::default(), PanickyModel)
+                .unwrap();
+        let sh = &pipeline.handle.0;
+        *super::write(&sh.head) = Some(Arc::new(CategoryHead::from_weights(train(
+            &[],
+            Category::COUNT,
+            &TrainConfig::default(),
+        ))));
+
+        let mut scan = rusqlite::Connection::open(lib.path()).unwrap();
+        let tx = scan
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(
+            "UPDATE paths SET present = 0; \
+             UPDATE samples SET state_before_missing = analysis_state, \
+             analysis_state = 'missing';",
+        )
+        .unwrap();
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| write(sh, id));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !lib.is_writing() && !writer.is_finished() {
+                assert!(Instant::now() < deadline, "nothing was written");
+                std::thread::yield_now();
+            }
+            tx.commit().unwrap();
+        });
+        pipeline.stop();
+        lib.get_sample(id).unwrap().unwrap().analysis_state
+    }
+
+    #[test]
+    fn a_late_failure_does_not_overwrite_missing() {
+        let left = state_after_late_write(AnalysisState::Listed, None, |sh, id| {
+            fail(
+                sh,
+                id,
+                "cannot read a.wav: No such file or directory (os error 2)",
+            );
+        });
+        assert_eq!(left, AnalysisState::Missing);
+    }
+
+    #[test]
+    fn a_late_category_does_not_overwrite_missing() {
+        let vector = [0.0; EMBED_DIM];
+        let left = state_after_late_write(AnalysisState::Embedded, Some(&vector), |sh, id| {
+            categorize(sh, id);
+        });
+        assert_eq!(left, AnalysisState::Missing);
+    }
+
+    #[test]
+    fn a_late_return_to_the_embedding_stage_does_not_overwrite_missing() {
+        let left = state_after_late_write(AnalysisState::Embedded, None, |sh, id| {
+            assert_eq!(categorize(sh, id), None, "nothing to embed");
+        });
+        assert_eq!(left, AnalysisState::Missing);
+    }
+
+    #[test]
+    fn a_panic_while_embedding_a_batch_fails_only_the_sample_that_caused_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Samples");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..20 {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: if i == 7 { POISON_RATE } else { 44_100 },
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::create(dir.join(format!("{i:02}.wav")), spec).unwrap();
+            for n in 0..2000 {
+                w.write_sample((n * (i + 1)) as i16).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let lib = Arc::new(Library::open(&tmp.path().join("library.db")).unwrap());
+        let root = lib.add_root(&dir).unwrap();
+        crate::scan::reconcile_root(&lib, root).unwrap();
+        // Already described, so the first batch is a full one.
+        for s in lib.samples_in_states(&[AnalysisState::Listed]).unwrap() {
+            assert!(lib
+                .commit_descriptors(s.id, Some(0.05), &Default::default())
+                .unwrap());
+        }
+        let bad = lib.sample_id_by_path(root, "07.wav").unwrap().unwrap();
+
+        let (pipeline, _rx) =
+            Pipeline::start_with(Arc::clone(&lib), PipelineConfig::default(), PanickyModel)
+                .unwrap();
+        assert_eq!(pipeline.enqueue_pending().unwrap(), 20);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !pipeline.is_idle() {
+            assert!(Instant::now() < deadline, "the embedding thread is gone");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pipeline.stop();
+
+        let failed = lib.samples_in_states(&[AnalysisState::Failed]).unwrap();
+        assert_eq!(failed.iter().map(|s| s.id).collect::<Vec<_>>(), [bad]);
+        let reason = failed[0].failure_reason.as_deref().unwrap();
+        assert!(reason.contains("embedding stage crashed"), "{reason}");
+        assert_eq!(lib.embedded_count().unwrap(), 19);
+    }
 
     #[test]
     fn a_head_is_outgrown_by_doubling_or_by_a_fifth_when_idle() {

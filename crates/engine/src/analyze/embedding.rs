@@ -168,6 +168,11 @@ impl Embedder {
                 &l_shape[..]
             )));
         }
+        // An extreme input overflows inside the graph and comes out as NaN,
+        // which would poison every head trained with it.
+        if !features.iter().all(|x| x.is_finite()) {
+            return Err(model_error("the model returned invalid numbers".into()));
+        }
         Ok(features
             .chunks_exact(EMBED_DIM)
             .zip(logits.chunks_exact(NUM_LABELS))

@@ -3,6 +3,7 @@
 //! behind its mutex.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
@@ -22,7 +23,7 @@ pub fn add_root(conn: &Connection, path: &Path) -> Result<RootId> {
     let display = normalize_absolute(path);
     let key = fold_key(&display);
 
-    let mut stmt = conn.prepare("SELECT path, path_key FROM roots")?;
+    let mut stmt = conn.prepare("SELECT path, path_key FROM roots WHERE state != 'removed'")?;
     let existing = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in existing {
         let (other_display, other_key) = row?;
@@ -58,20 +59,67 @@ fn is_under(child: &str, parent: &str) -> bool {
         && child.as_bytes()[parent.len()] == b'/'
 }
 
-pub fn remove_root(conn: &mut Connection, id: RootId) -> Result<()> {
-    let tx = conn.transaction()?;
-    tx.execute("DELETE FROM paths WHERE root_id = ?1", [id.0])?;
-    let removed = tx.execute("DELETE FROM roots WHERE id = ?1", [id.0])?;
-    if removed == 0 {
+/// Takes a root out of the library at once. Its row stays, hidden and with a
+/// key no folder has (so the folder can be added again), until
+/// [`purge_removed_root`] has deleted everything under it.
+pub fn mark_root_removed(conn: &Connection, id: RootId) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE roots SET state = 'removed', path_key = 'removed:' || id \
+         WHERE id = ?1 AND state != 'removed'",
+        [id.0],
+    )?;
+    if n == 0 {
         return Err(Error::UnknownRoot(id.0));
     }
-    purge_orphans_tx(&tx)?;
+    Ok(())
+}
+
+/// Roots whose removal has not finished.
+pub fn removed_roots(conn: &Connection) -> Result<Vec<RootId>> {
+    let mut stmt = conn.prepare("SELECT id FROM roots WHERE state = 'removed' ORDER BY id")?;
+    let rows = stmt.query_map([], |r| r.get(0).map(RootId))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Deletes path rows of a removed root, and the samples left without a path,
+/// for about `budget`. Returns whether anything may be left to delete; never
+/// touches a later root that was given the same id.
+pub fn purge_removed_root(conn: &mut Connection, id: RootId, budget: Duration) -> Result<bool> {
+    let started = Instant::now();
+    let tx = conn.transaction()?;
+    let rows: Vec<(i64, SampleId)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, sample_id FROM paths WHERE root_id = ?1 \
+                 AND EXISTS (SELECT 1 FROM roots WHERE id = ?1 AND state = 'removed') LIMIT 1000",
+        )?;
+        let rows = stmt.query_map([id.0], |r| Ok((r.get(0)?, SampleId(r.get(1)?))))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    for (path, sample) in &rows {
+        tx.execute("DELETE FROM paths WHERE id = ?1", [path])?;
+        if !delete_if_orphan(&tx, *sample)? {
+            demote_if_unreachable(&tx, *sample)?;
+        }
+        if started.elapsed() >= budget {
+            break;
+        }
+    }
     tx.commit()?;
+    Ok(!rows.is_empty())
+}
+
+/// Deletes the row of a removed root that has no path rows left.
+pub fn delete_removed_root(conn: &Connection, id: RootId) -> Result<()> {
+    conn.execute(
+        "DELETE FROM roots WHERE id = ?1 AND state = 'removed'",
+        [id.0],
+    )?;
     Ok(())
 }
 
 pub fn list_roots(conn: &Connection) -> Result<Vec<Root>> {
-    let mut stmt = conn.prepare("SELECT id, path, state FROM roots ORDER BY id")?;
+    let mut stmt =
+        conn.prepare("SELECT id, path, state FROM roots WHERE state != 'removed' ORDER BY id")?;
     let rows = stmt.query_map([], |r| {
         Ok(Root {
             id: RootId(r.get(0)?),
@@ -84,7 +132,7 @@ pub fn list_roots(conn: &Connection) -> Result<Vec<Root>> {
 
 pub fn get_root(conn: &Connection, id: RootId) -> Result<Option<Root>> {
     conn.query_row(
-        "SELECT id, path, state FROM roots WHERE id = ?1",
+        "SELECT id, path, state FROM roots WHERE id = ?1 AND state != 'removed'",
         [id.0],
         |r| {
             Ok(Root {
@@ -98,9 +146,16 @@ pub fn get_root(conn: &Connection, id: RootId) -> Result<Option<Root>> {
     .map_err(Into::into)
 }
 
+/// Where a root is, also while it is being removed.
+pub fn root_path(conn: &Connection, id: RootId) -> Result<Option<String>> {
+    conn.query_row("SELECT path FROM roots WHERE id = ?1", [id.0], |r| r.get(0))
+        .optional()
+        .map_err(Into::into)
+}
+
 pub fn set_root_state(conn: &Connection, id: RootId, state: RootState) -> Result<()> {
     let n = conn.execute(
-        "UPDATE roots SET state = ?2 WHERE id = ?1",
+        "UPDATE roots SET state = ?2 WHERE id = ?1 AND state != 'removed'",
         params![id.0, state.as_str()],
     )?;
     if n == 0 {
@@ -193,9 +248,27 @@ pub fn observe(conn: &mut Connection, obs: &Observation<'_>) -> Result<ObserveOu
     Ok(outcome)
 }
 
+/// Prepares the write connection for [`insert_sample`]: a table of its own
+/// that remembers the highest sample id of this session.
+pub fn track_sample_ids(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE highest_sample AS SELECT COALESCE(MAX(id), 0) AS id FROM samples",
+    )?;
+    Ok(())
+}
+
+/// Adds a sample under an id that no sample had since the library was opened.
+/// SQLite would hand out the highest id again once its row is deleted, and
+/// an analysis still running for the old sample would be stored for this one.
 fn insert_sample(tx: &Transaction<'_>, hash: &ContentHash) -> Result<SampleId> {
     tx.execute(
-        "INSERT INTO samples (content_hash, size, analysis_state) VALUES (?1, ?2, 'listed')",
+        "UPDATE temp.highest_sample \
+         SET id = 1 + MAX(id, (SELECT COALESCE(MAX(s.id), 0) FROM samples s))",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO samples (id, content_hash, size, analysis_state) \
+         SELECT id, ?1, ?2, 'listed' FROM temp.highest_sample",
         params![hash.key(), hash.size as i64],
     )?;
     Ok(SampleId(tx.last_insert_rowid()))
@@ -274,30 +347,64 @@ pub fn mark_path_missing(conn: &mut Connection, root: RootId, rel_path: &str) ->
     Ok(())
 }
 
-/// Deletes samples with no path rows at all, along with their vectors and
-/// corrections. Returns the number of samples removed.
-pub fn purge_orphans(conn: &mut Connection) -> Result<usize> {
-    let tx = conn.transaction()?;
-    let n = purge_orphans_tx(&tx)?;
-    tx.commit()?;
-    Ok(n)
+/// Demotes the samples with a path in `root` that have no present path left
+/// and yet are not `Missing`. Up to v0.1.0 the result of an analysis could be
+/// stored after the scan had found the file gone, and stayed.
+pub fn demote_unreachable(conn: &Connection, root: RootId) -> Result<()> {
+    conn.execute(
+        "UPDATE samples SET state_before_missing = analysis_state, analysis_state = 'missing', \
+         updated_at = unixepoch() \
+         WHERE id IN (SELECT sample_id FROM paths WHERE root_id = ?1 AND present = 0) \
+           AND analysis_state != 'missing' \
+           AND NOT EXISTS (SELECT 1 FROM paths WHERE sample_id = samples.id AND present = 1)",
+        [root.0],
+    )?;
+    Ok(())
 }
 
-fn purge_orphans_tx(tx: &Transaction<'_>) -> Result<usize> {
-    let ids: Vec<i64> = {
-        let mut stmt = tx.prepare(
-            "SELECT id FROM samples s WHERE NOT EXISTS \
-             (SELECT 1 FROM paths p WHERE p.sample_id = s.id)",
-        )?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        rows.collect::<std::result::Result<_, _>>()?
-    };
-    for id in &ids {
-        // vec0 has no foreign keys; drop the vector explicitly.
-        tx.execute("DELETE FROM vec_samples WHERE rowid = ?1", [id])?;
-        tx.execute("DELETE FROM samples WHERE id = ?1", [id])?;
+/// Samples with no path rows at all.
+pub fn orphans(conn: &Connection) -> Result<Vec<SampleId>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM samples s WHERE NOT EXISTS \
+         (SELECT 1 FROM paths p WHERE p.sample_id = s.id)",
+    )?;
+    let rows = stmt.query_map([], |r| r.get(0).map(SampleId))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Deletes those of `ids` that (still) have no path rows, for about `budget`.
+/// Returns how many ids were looked at and how many samples were deleted.
+pub fn purge_orphans(
+    conn: &mut Connection,
+    ids: &[SampleId],
+    budget: Duration,
+) -> Result<(usize, usize)> {
+    let started = Instant::now();
+    let tx = conn.transaction()?;
+    let (mut seen, mut deleted) = (0, 0);
+    for id in ids {
+        seen += 1;
+        deleted += usize::from(delete_if_orphan(&tx, *id)?);
+        if started.elapsed() >= budget {
+            break;
+        }
     }
-    Ok(ids.len())
+    tx.commit()?;
+    Ok((seen, deleted))
+}
+
+/// Deletes a sample with no path rows, along with its vector and corrections.
+fn delete_if_orphan(tx: &Transaction<'_>, id: SampleId) -> Result<bool> {
+    let n = tx.execute(
+        "DELETE FROM samples WHERE id = ?1 \
+         AND NOT EXISTS (SELECT 1 FROM paths WHERE sample_id = ?1)",
+        [id.0],
+    )?;
+    if n > 0 {
+        // vec0 has no foreign keys; drop the vector explicitly.
+        tx.execute("DELETE FROM vec_samples WHERE rowid = ?1", [id.0])?;
+    }
+    Ok(n > 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -451,11 +558,17 @@ pub fn correct_category(conn: &mut Connection, id: SampleId, category: Option<&s
 // Paths
 // ---------------------------------------------------------------------------
 
+/// Orders path rows so that copies in available roots come first: the first
+/// present path is then one that opens, if there is any.
+const REACHABLE_FIRST: &str =
+    "(SELECT r.state != 'available' FROM roots r WHERE r.id = root_id), root_id, rel_path_key";
+
+/// Every path row of a sample, those in available roots first.
 pub fn paths_for_sample(conn: &Connection, id: SampleId) -> Result<Vec<PathEntry>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT sample_id, root_id, rel_path, mtime, present FROM paths \
-         WHERE sample_id = ?1 ORDER BY root_id, rel_path_key",
-    )?;
+         WHERE sample_id = ?1 ORDER BY {REACHABLE_FIRST}",
+    ))?;
     let rows = stmt.query_map([id.0], path_from_row)?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
@@ -471,21 +584,10 @@ fn path_from_row(r: &Row<'_>) -> rusqlite::Result<PathEntry> {
 }
 
 /// Path rows of `scope` itself and of everything below it, with their
-/// sample's size (scanner reconcile input). Both arms use the unique index on
-/// (root_id, rel_path_key), so one changed file costs one lookup and not a
-/// read of the whole root; `0` is the character after `/`.
+/// sample's size (scanner reconcile input).
 pub fn paths_in_scope(conn: &Connection, root: RootId, scope: &str) -> Result<Vec<StoredPath>> {
     let key = RelPath::new(scope).key();
-    let filter = if key.is_empty() {
-        "?2 = ''"
-    } else {
-        "(p.rel_path_key = ?2 OR (p.rel_path_key > ?2 || '/' AND p.rel_path_key < ?2 || '0'))"
-    };
-    let mut stmt = conn.prepare(&format!(
-        "SELECT p.sample_id, p.rel_path, p.mtime, s.size, p.present \
-         FROM paths p JOIN samples s ON s.id = p.sample_id \
-         WHERE p.root_id = ?1 AND {filter} ORDER BY p.rel_path_key",
-    ))?;
+    let mut stmt = conn.prepare(&paths_in_scope_sql(&key))?;
     let rows = stmt.query_map(params![root.0, key], |r| {
         Ok(StoredPath {
             sample_id: SampleId(r.get(0)?),
@@ -498,8 +600,50 @@ pub fn paths_in_scope(conn: &Connection, root: RootId, scope: &str) -> Result<Ve
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
+/// The statement behind [`paths_in_scope`] for a folded scope key. The scope
+/// itself and what is below it are two lookups in the unique index on
+/// (root_id, rel_path_key): written as one `OR`, SQLite reads every index
+/// entry of the root unless the database has planner statistics. `0` is the
+/// character after `/`.
+pub(super) fn paths_in_scope_sql(key: &str) -> String {
+    let select = "SELECT p.sample_id, p.rel_path, p.mtime, s.size, p.present, p.rel_path_key \
+         FROM paths p CROSS JOIN samples s ON s.id = p.sample_id WHERE p.root_id = ?1";
+    if key.is_empty() {
+        return format!("{select} AND ?2 = '' ORDER BY p.rel_path_key");
+    }
+    format!(
+        "{select} AND p.rel_path_key = ?2 UNION ALL \
+         {select} AND p.rel_path_key > ?2 || '/' AND p.rel_path_key < ?2 || '0' \
+         ORDER BY 6"
+    )
+}
+
+/// Whether any path in a root was on disk when last looked at.
+pub fn has_present_paths(conn: &Connection, root: RootId) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM paths WHERE root_id = ?1 AND present = 1)",
+        [root.0],
+        |r| r.get(0),
+    )?)
+}
+
+/// Stores new spellings (case or Unicode form) of paths already known under
+/// the same key.
+pub fn respell_paths(conn: &mut Connection, root: RootId, paths: &[&RelPath]) -> Result<()> {
+    let tx = conn.transaction()?;
+    for rel in paths {
+        tx.execute(
+            "UPDATE paths SET rel_path = ?3 WHERE root_id = ?1 AND rel_path_key = ?2",
+            params![root.0, rel.key(), rel.as_str()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Present paths in a root whose samples are not missing, optionally limited
-/// to a case-insensitive relative-path prefix.
+/// to a case-insensitive relative-path prefix. What the index holds, also
+/// for an offline root; [`search`] is what the producer browses.
 pub fn list_samples(
     conn: &Connection,
     root: RootId,
@@ -546,6 +690,16 @@ fn check_dim(v: &[f32]) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Largest component a stored vector may have. The model's vectors have unit
+/// length, so anything beyond this is damaged.
+const MAX_COMPONENT: f32 = 1e3;
+
+/// Whether a vector holds only sane numbers. One NaN is enough to make every
+/// distance to it NULL and a head trained on it useless.
+pub(crate) fn is_usable_vector(vector: &[f32]) -> bool {
+    vector.iter().all(|x| x.abs() <= MAX_COMPONENT)
 }
 
 pub fn store_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Result<()> {
@@ -636,7 +790,7 @@ use crate::search::{
 
 /// SQL conditions and their bound values, built up clause by clause.
 #[derive(Default)]
-struct Where {
+pub(super) struct Where {
     clauses: Vec<String>,
     values: Vec<Value>,
 }
@@ -681,9 +835,16 @@ fn scope_conditions(w: &mut Where, scope: &Scope) {
     }
 }
 
+/// Excludes the paths of offline and removed roots, whose rows are kept.
+/// `NOT IN`, so that it stays a filter and the listing keeps walking its
+/// index in order.
+const IN_AVAILABLE_ROOT: &str =
+    "p.root_id NOT IN (SELECT id FROM roots WHERE state != 'available')";
+
 /// Presence conditions: present paths of non-missing samples, unless the
-/// caller asked for missing samples (AE8).
+/// caller asked for missing samples (AE8), in available roots only (AE9).
 fn presence_conditions(w: &mut Where, include_missing: bool) {
+    w.push(IN_AVAILABLE_ROOT, []);
     if include_missing {
         w.push("(p.present = 1 OR s.analysis_state = 'missing')", []);
     } else {
@@ -765,6 +926,24 @@ fn order_by(sort: Sort) -> String {
 
 const LISTING_FROM: &str = "FROM paths p JOIN samples s ON s.id = p.sample_id";
 
+pub(super) fn listing_conditions(scope: &Scope, filter: &Filter) -> Where {
+    let mut w = Where::default();
+    scope_conditions(&mut w, scope);
+    filter_conditions(&mut w, filter);
+    w
+}
+
+/// One page of the listing; takes the values of `w`, a limit, and an offset.
+pub(super) fn listing_sql(w: &Where, sort: Sort) -> String {
+    format!(
+        "SELECT p.sample_id, p.root_id, p.rel_path, s.analysis_state, {EFFECTIVE_CATEGORY}, \
+         s.duration, s.bpm, s.key, s.loudness_lufs, s.brightness, s.is_loop \
+         {LISTING_FROM} WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
+        w.sql(),
+        order_by(sort)
+    )
+}
+
 pub fn search(
     conn: &Connection,
     scope: &Scope,
@@ -773,23 +952,14 @@ pub fn search(
     offset: usize,
     limit: usize,
 ) -> Result<Page> {
-    let mut w = Where::default();
-    scope_conditions(&mut w, scope);
-    filter_conditions(&mut w, filter);
-    let where_sql = w.sql();
-
+    let w = listing_conditions(scope, filter);
     let total: i64 = conn.query_row(
-        &format!("SELECT COUNT(*) {LISTING_FROM} WHERE {where_sql}"),
+        &format!("SELECT COUNT(*) {LISTING_FROM} WHERE {}", w.sql()),
         rusqlite::params_from_iter(w.values.iter()),
         |r| r.get(0),
     )?;
 
-    let sql = format!(
-        "SELECT p.sample_id, p.root_id, p.rel_path, s.analysis_state, {EFFECTIVE_CATEGORY}, \
-         s.duration, s.bpm, s.key, s.loudness_lufs, s.brightness, s.is_loop \
-         {LISTING_FROM} WHERE {where_sql} ORDER BY {} LIMIT ? OFFSET ?",
-        order_by(sort)
-    );
+    let sql = listing_sql(&w, sort);
     let mut values = w.values;
     values.push(Value::Integer(limit as i64));
     values.push(Value::Integer(offset as i64));
@@ -816,15 +986,16 @@ pub fn search(
 }
 
 /// KNN from `reference`'s stored vector, pre-filtered (before the k cut) to
-/// present, non-missing samples in `scope` other than the reference.
-/// `None` when the reference has no vector.
+/// present, non-missing samples in `scope` other than the reference, in
+/// available roots.
+/// `None` when the reference has no (usable) vector.
 pub fn similar(
     conn: &Connection,
     reference: SampleId,
     scope: &Scope,
     k: usize,
 ) -> Result<Option<SimilarResult>> {
-    let Some(query) = get_vector(conn, reference)? else {
+    let Some(query) = get_vector(conn, reference)?.filter(|v| is_usable_vector(v)) else {
         return Ok(None);
     };
     let mut w = Where::default();
@@ -853,12 +1024,18 @@ pub fn similar(
         values.extend(w.values);
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
-            Ok(SimilarHit {
-                sample_id: SampleId(r.get(0)?),
-                distance: r.get::<_, f64>(1)? as f32,
-            })
+            // No distance to a vector that is not finite.
+            let distance: Option<f64> = r.get(1)?;
+            Ok(distance.map(|d| (SampleId(r.get_unwrap(0)), d as f32)))
         })?;
-        neighbors = rows.collect::<std::result::Result<_, _>>()?;
+        for hit in rows {
+            if let Some((sample_id, distance)) = hit? {
+                neighbors.push(SimilarHit {
+                    sample_id,
+                    distance,
+                });
+            }
+        }
     }
     Ok(Some(SimilarResult {
         neighbors,
@@ -924,13 +1101,13 @@ pub fn samples_by_ids(conn: &Connection, ids: &[SampleId]) -> Result<Vec<Sample>
 }
 
 /// Every path row of the given samples, ordered by sample id and then as
-/// [`paths_for_sample`] orders them (root, then path key).
+/// [`paths_for_sample`] orders them.
 pub fn paths_for_samples(conn: &Connection, ids: &[SampleId]) -> Result<Vec<PathEntry>> {
     let mut out = Vec::with_capacity(ids.len());
     for chunk in sorted_ids(ids).chunks(ID_CHUNK) {
         let mut stmt = conn.prepare(&format!(
             "SELECT sample_id, root_id, rel_path, mtime, present FROM paths \
-             WHERE sample_id IN ({}) ORDER BY sample_id, root_id, rel_path_key",
+             WHERE sample_id IN ({}) ORDER BY sample_id, {REACHABLE_FIRST}",
             placeholders(chunk.len())
         ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), path_from_row)?;
@@ -1095,11 +1272,14 @@ pub fn for_each_vector(
     Ok(())
 }
 
-/// Every present path as `(sample id, relative path)`, ordered by sample id
-/// then path, so a sample's first entry is a stable choice.
+/// Every present path outside removed roots as `(sample id, relative path)`,
+/// ordered by sample id then path, so a sample's first entry is a stable
+/// choice.
 pub fn present_paths(conn: &Connection) -> Result<Vec<(SampleId, String)>> {
     let mut stmt = conn.prepare(
-        "SELECT sample_id, rel_path FROM paths WHERE present = 1 ORDER BY sample_id, rel_path_key",
+        "SELECT sample_id, rel_path FROM paths WHERE present = 1 \
+         AND root_id NOT IN (SELECT id FROM roots WHERE state = 'removed') \
+         ORDER BY sample_id, rel_path_key",
     )?;
     let rows = stmt.query_map([], |r| Ok((SampleId(r.get(0)?), r.get(1)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -1114,15 +1294,12 @@ pub fn set_prediction(
     category: Option<&str>,
     confidence: f64,
 ) -> Result<()> {
-    let n = conn.execute(
+    conn.execute(
         "UPDATE samples SET category = ?2, category_confidence = ?3, \
          analysis_state = 'categorized', failure_reason = NULL, updated_at = unixepoch() \
-         WHERE id = ?1",
+         WHERE id = ?1 AND analysis_state != 'missing'",
         params![id.0, category, confidence],
     )?;
-    if n == 0 {
-        return Err(Error::UnknownSample(id.0));
-    }
     Ok(())
 }
 
@@ -1208,9 +1385,13 @@ pub fn commit_descriptors(
 
 /// Commits the embedding stage in one transaction: the vector plus the
 /// `Embedded` state, only when the sample is still `Described`. Returns
-/// whether the commit applied (nothing is written otherwise).
+/// whether the commit applied (nothing is written otherwise). An unusable
+/// vector is an error, so that none gets into the library.
 pub fn commit_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Result<bool> {
     check_dim(vector)?;
+    if !is_usable_vector(vector) {
+        return Err(Error::UnusableVector);
+    }
     let tx = conn.transaction()?;
     let n = tx.execute(
         "UPDATE samples SET analysis_state = 'embedded', failure_reason = NULL, \
@@ -1237,7 +1418,9 @@ pub fn commit_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Res
 
 /// Per-root analysis counts over present paths (R22): waiting covers
 /// `Listed`, `Described`, and `Embedded`; done is `Categorized`; failed is
-/// `Failed`. Roots without present paths are still listed with zeros.
+/// `Failed`. Roots without present paths are still listed with zeros, and so
+/// are offline roots: nothing in them can be analyzed or browsed. What they
+/// hold is counted apart.
 pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
     let mut by_root: std::collections::BTreeMap<i64, RootProgress> = list_roots(conn)?
         .into_iter()
@@ -1249,15 +1432,17 @@ pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
                     waiting: 0,
                     done: 0,
                     failed: 0,
+                    offline_waiting: 0,
+                    offline_total: 0,
                 },
             )
         })
         .collect();
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT p.root_id, s.analysis_state, COUNT(DISTINCT s.id) \
          FROM paths p JOIN samples s ON s.id = p.sample_id \
-         WHERE p.present = 1 GROUP BY p.root_id, s.analysis_state",
-    )?;
+         WHERE p.present = 1 AND {IN_AVAILABLE_ROOT} GROUP BY p.root_id, s.analysis_state",
+    ))?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -1273,6 +1458,8 @@ pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
             waiting: 0,
             done: 0,
             failed: 0,
+            offline_waiting: 0,
+            offline_total: 0,
         });
         match AnalysisState::parse(&state) {
             AnalysisState::Listed | AnalysisState::Described | AnalysisState::Embedded => {
@@ -1283,5 +1470,181 @@ pub fn analysis_progress(conn: &Connection) -> Result<Vec<RootProgress>> {
             AnalysisState::Missing => {}
         }
     }
+    let mut stmt = conn.prepare(
+        "SELECT p.root_id, COUNT(DISTINCT s.id), COUNT(DISTINCT CASE \
+             WHEN s.analysis_state IN ('listed', 'described', 'embedded') THEN s.id END) \
+         FROM roots r JOIN paths p ON p.root_id = r.id JOIN samples s ON s.id = p.sample_id \
+         WHERE r.state = 'offline' AND p.present = 1 AND NOT EXISTS \
+               (SELECT 1 FROM paths c JOIN roots cr ON cr.id = c.root_id \
+                WHERE c.sample_id = s.id AND c.present = 1 AND cr.state = 'available') \
+         GROUP BY p.root_id",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        if let Some(entry) = by_root.get_mut(&r.get(0)?) {
+            entry.offline_total = u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
+            entry.offline_waiting = u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
+        }
+    }
     Ok(by_root.into_values().collect())
+}
+
+/// Deletes the vectors of `ids` and moves those samples from `Embedded` or
+/// `Categorized` back to `Described`, so the embedding stage runs again; for a
+/// missing one, once its file is back.
+pub fn discard_vectors(conn: &Connection, ids: &[SampleId]) -> Result<()> {
+    for id in ids {
+        conn.execute("DELETE FROM vec_samples WHERE rowid = ?1", [id.0])?;
+        for (column, missing) in [("analysis_state", "!="), ("state_before_missing", "=")] {
+            conn.execute(
+                &format!(
+                    "UPDATE samples SET {column} = 'described', category = NULL, \
+                     category_confidence = NULL, updated_at = unixepoch() \
+                     WHERE id = ?1 AND analysis_state {missing} 'missing' \
+                       AND {column} IN ('embedded', 'categorized')"
+                ),
+                [id.0],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// [`discard_vectors`] for every vector that is not usable.
+pub fn discard_unusable_vectors(conn: &Connection) -> Result<()> {
+    let mut unusable = Vec::new();
+    for_each_vector(conn, |id, vector| {
+        if !is_usable_vector(&vector) {
+            unusable.push(id);
+        }
+        Ok(true)
+    })?;
+    discard_vectors(conn, &unusable)
+}
+
+/// Every sample the pipeline still has work for, by id: `Listed` or
+/// `Described` ones with a present path in an available root (those stages
+/// read the file), and `Embedded` ones unless their root is being removed.
+pub fn pending_samples(conn: &Connection) -> Result<Vec<(SampleId, AnalysisState)>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.analysis_state FROM samples s \
+         WHERE s.analysis_state IN ('listed', 'described', 'embedded') AND EXISTS \
+               (SELECT 1 FROM paths p JOIN roots r ON r.id = p.root_id \
+                WHERE p.sample_id = s.id AND p.present = 1 \
+                  AND (r.state = 'available' \
+                       OR (r.state = 'offline' AND s.analysis_state = 'embedded'))) \
+         ORDER BY s.id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            SampleId(r.get(0)?),
+            AnalysisState::parse(&r.get::<_, String>(1)?),
+        ))
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Re-lists samples (one, or all) with a present path in `root` that failed
+/// because their file could not be read, as opposed to decoded. Only an
+/// operating system error carries "(os error N)"; the prefixes are those of
+/// `AnalyzeError::Io` and of an I/O error in the middle of decoding.
+pub fn retry_read_failures(
+    conn: &Connection,
+    root: RootId,
+    sample: Option<SampleId>,
+) -> Result<usize> {
+    // One sample is looked up by key: the scanner asks once per file.
+    let which = match sample {
+        Some(id) => format!("id = {}", id.0),
+        None => "1".to_string(),
+    };
+    Ok(conn.execute(
+        &format!(
+            "UPDATE samples SET analysis_state = 'listed', failure_reason = NULL, \
+             updated_at = unixepoch() \
+             WHERE {which} AND analysis_state = 'failed' \
+               AND (failure_reason LIKE 'cannot read %(os error %' \
+                    OR failure_reason LIKE 'decode error: io: %(os error %') \
+               AND EXISTS (SELECT 1 FROM paths p \
+                           WHERE p.sample_id = samples.id AND p.root_id = ?1 AND p.present = 1)"
+        ),
+        [root.0],
+    )?)
+}
+
+/// Analyzed samples in `root` too short for the loudness measurement of
+/// v0.1.0 (400 ms) that have none, each with one of its present paths.
+/// Silent files, which rightly have none, also have no true peak.
+pub fn short_clips_without_loudness(
+    conn: &Connection,
+    root: RootId,
+) -> Result<Vec<(SampleId, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, MIN(p.rel_path) FROM samples s JOIN paths p ON p.sample_id = s.id \
+         WHERE s.analysis_state IN ('described', 'embedded', 'categorized') \
+           AND s.loudness_lufs IS NULL AND s.true_peak IS NOT NULL \
+           AND s.duration > 0 AND s.duration < 0.401 \
+           AND p.root_id = ?1 AND p.present = 1 \
+         GROUP BY s.id ORDER BY s.id",
+    )?;
+    let rows = stmt.query_map([root.0], |r| Ok((SampleId(r.get(0)?), r.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Stores loudness for samples that still have none, in one transaction.
+pub fn fill_loudness(conn: &mut Connection, measured: &[(SampleId, f64)]) -> Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE samples SET loudness_lufs = ?2, updated_at = unixepoch() \
+             WHERE id = ?1 AND loudness_lufs IS NULL",
+        )?;
+        for (id, lufs) in measured {
+            stmt.execute(params![id.0, lufs])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Deletes the stored head and what it predicted, as if none had been trained:
+/// categorized samples go back to `Embedded`. Corrections stay.
+pub fn withdraw_head(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM category_head", [])?;
+    tx.execute(
+        "UPDATE samples SET category = NULL, category_confidence = NULL, \
+         analysis_state = CASE analysis_state WHEN 'categorized' THEN 'embedded' \
+                          ELSE analysis_state END, \
+         state_before_missing = CASE state_before_missing WHEN 'categorized' THEN 'embedded' \
+                                ELSE state_before_missing END, \
+         updated_at = unixepoch() \
+         WHERE 'categorized' IN (analysis_state, state_before_missing)",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Fails a sample that still has analysis ahead of it. In one statement: a
+/// scan may find its file gone at any moment, and `Missing` has to stay.
+pub fn fail_pending(conn: &Connection, id: SampleId, reason: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE samples SET analysis_state = 'failed', failure_reason = ?2, \
+         updated_at = unixepoch() \
+         WHERE id = ?1 AND analysis_state IN ('listed', 'described', 'embedded')",
+        params![id.0, reason],
+    )?;
+    Ok(())
+}
+
+/// Sends an `Embedded` sample without a vector back to the embedding stage.
+pub fn redo_embedding(conn: &Connection, id: SampleId) -> Result<()> {
+    conn.execute(
+        "UPDATE samples SET analysis_state = 'described', updated_at = unixepoch() \
+         WHERE id = ?1 AND analysis_state = 'embedded' \
+           AND NOT EXISTS (SELECT 1 FROM vec_samples WHERE rowid = ?1)",
+        [id.0],
+    )?;
+    Ok(())
 }

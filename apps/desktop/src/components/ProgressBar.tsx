@@ -8,19 +8,44 @@ import { api, type FailedSample, type Root, type RootProgress } from "../lib/api
 export interface ProgressBarProps {
   progress: RootProgress[];
   roots: Map<number, Root>;
-  /** Last scanner error, if any. */
-  lastError: string | null;
+  /** Errors and notices from anywhere in the app; the last one is shown. */
+  messages: string[];
+  /** Drops the shown message, which reveals the one before it. */
+  onNextMessage: () => void;
+  onDismissMessages: () => void;
 }
 
-export default function ProgressBar({ progress, roots, lastError }: ProgressBarProps) {
+const samples = (n: number) => `${n.toLocaleString("en-US")} ${n === 1 ? "sample" : "samples"}`;
+
+/** What the analysis is doing, and what it cannot do while folders are offline. */
+function summaryText(progress: RootProgress[], totals: Omit<RootProgress, "root">): string {
+  const n = (count: number) => count.toLocaleString("en-US");
+  const { waiting, done, failed, offlineWaiting, offlineTotal } = totals;
+  const folders = (holds: (r: RootProgress) => number) =>
+    progress.filter((r) => holds(r) > 0).length === 1 ? "an offline folder" : "offline folders";
+  const parts: string[] = [];
+  if (waiting > 0) parts.push(`Analyzing: ${n(waiting)} waiting, ${n(done)} done`);
+  else if (done + failed > 0) parts.push(offlineWaiting > 0 ? `${n(done)} done` : `Analysis complete: ${n(done)} done`);
+  if (offlineWaiting > 0) parts.push(`${samples(offlineWaiting)} waiting for ${folders((r) => r.offlineWaiting)}`);
+  else if (parts.length === 0 && offlineTotal > 0) parts.push(`${samples(offlineTotal)} in ${folders((r) => r.offlineTotal)}`);
+  return parts.join(" · ") || "Nothing indexed yet";
+}
+
+export default function ProgressBar({ progress, roots, messages, onNextMessage, onDismissMessages }: ProgressBarProps) {
   const [showFailed, setShowFailed] = useState(false);
   const [failed, setFailed] = useState<FailedSample[]>([]);
 
   const totals = progress.reduce(
-    (t, r) => ({ waiting: t.waiting + r.waiting, done: t.done + r.done, failed: t.failed + r.failed }),
-    { waiting: 0, done: 0, failed: 0 },
+    (t, r) => ({
+      waiting: t.waiting + r.waiting,
+      done: t.done + r.done,
+      failed: t.failed + r.failed,
+      offlineWaiting: t.offlineWaiting + r.offlineWaiting,
+      offlineTotal: t.offlineTotal + r.offlineTotal,
+    }),
+    { waiting: 0, done: 0, failed: 0, offlineWaiting: 0, offlineTotal: 0 },
   );
-  const all = totals.waiting + totals.done + totals.failed;
+  const all = totals.waiting + totals.done + totals.failed + totals.offlineWaiting;
   const pct = all === 0 ? 100 : Math.round(((totals.done + totals.failed) / all) * 100);
 
   useEffect(() => {
@@ -47,13 +72,7 @@ export default function ProgressBar({ progress, roots, lastError }: ProgressBarP
         <div className="meter" aria-label="Analysis progress">
           <div className="meter-fill" style={{ width: `${pct}%` }} />
         </div>
-        <span>
-          {totals.waiting > 0
-            ? `Analyzing: ${totals.waiting.toLocaleString("en-US")} waiting, ${totals.done.toLocaleString("en-US")} done`
-            : all === 0
-              ? "Nothing indexed yet"
-              : `Analysis complete: ${totals.done.toLocaleString("en-US")} done`}
-        </span>
+        <span>{summaryText(progress, totals)}</span>
         {totals.failed > 0 && (
           <button type="button" className="mini danger" onClick={() => setShowFailed((s) => !s)} aria-expanded={showFailed}>
             {totals.failed.toLocaleString("en-US")} failed {showFailed ? "▾" : "▸"}
@@ -63,13 +82,25 @@ export default function ProgressBar({ progress, roots, lastError }: ProgressBarP
           <span className="per-root">
             {progress.map((r) => (
               <span key={r.root} className="root-progress" title={roots.get(r.root)?.path ?? ""}>
-                {rootName(r.root)}: {r.done}/{r.waiting + r.done + r.failed}
+                {rootName(r.root)}: {r.offlineTotal > 0 ? "offline" : `${r.done}/${r.waiting + r.done + r.failed}`}
                 {r.failed > 0 ? ` (${r.failed} failed)` : ""}
               </span>
             ))}
           </span>
         )}
-        {lastError && <span className="error-text">{lastError}</span>}
+        {messages.length > 0 && (
+          <span className="error-text">
+            {messages[messages.length - 1]}{" "}
+            {messages.length > 1 && (
+              <button type="button" className="mini" onClick={onNextMessage}>
+                {messages.length - 1} more
+              </button>
+            )}{" "}
+            <button type="button" className="mini" onClick={onDismissMessages} aria-label="Dismiss message">
+              ✕
+            </button>
+          </span>
+        )}
       </div>
       {showFailed && (
         <ul className="failed-list">

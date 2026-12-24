@@ -5,8 +5,15 @@
 
 import { useCallback, useEffect, useMemo, useRef, type KeyboardEvent, type PointerEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { absolutePath, type Category, type Root, type SampleRow, type Sort, type SortKey } from "../lib/api";
-import { useFileDrag } from "../lib/useFileDrag";
+import {
+  rowKey,
+  type Category,
+  type ListingPos,
+  type SampleRow,
+  type Sort,
+  type SortKey,
+} from "../lib/api";
+import { useFileDrag, type OnDrag } from "../lib/useFileDrag";
 
 export interface SampleListProps {
   /**
@@ -16,14 +23,23 @@ export interface SampleListProps {
   rows: (SampleRow | undefined)[];
   total: number;
   categories: Category[];
-  roots: Map<number, Root>;
-  selected: Set<number>;
-  focusedId: number | null;
+  /** Keys of the selected rows and of the focused one, see `rowKey`. */
+  selected: Set<string>;
+  focusedKey: string | null;
+  /** A range or the whole listing is being looked up by the engine. */
+  selecting?: boolean;
   sort: Sort;
   loading?: boolean;
   onSortChange: (sort: Sort) => void;
-  /** New selection; `autoPlay` asks the app to preview the focused sample. */
-  onSelect: (selected: Set<number>, focusedId: number | null, autoPlay: boolean) => void;
+  /** New selection; `focused === null` leaves the focus where it is, and
+   * `autoPlay` asks the app to preview the focused sample. */
+  onSelect: (selected: Set<string>, focused: SampleRow | null, autoPlay: boolean) => void;
+  /** Adds the rows from `from` to `to` to the selection. If `from` is no longer
+   * in the listing only `to` is selected, and `onRestart` is called. */
+  onSelectRange: (from: ListingPos, to: ListingPos, autoPlay: boolean, onRestart: () => void) => void;
+  onSelectAll: () => void;
+  /** The selection as of now, or "wait" while it is being looked up. */
+  currentSelection: () => Set<string> | "wait";
   /** First and last row index currently rendered; the app loads those rows. */
   onVisibleRange?: (start: number, end: number) => void;
   onCorrect: (sampleId: number, category: string | null) => void;
@@ -32,8 +48,9 @@ export interface SampleListProps {
   /** A retrain is running (it takes seconds on a large library). */
   retraining?: boolean;
   onStop: () => void;
-  /** Overrides the native drag for tests. */
-  onDrag?: (paths: string[]) => void;
+  /** Starts the native drag of the rows with these keys; the pointer is moving
+   * with the button held. */
+  onDrag: OnDrag;
   /** Scroll viewport size before layout; used by tests under jsdom. */
   initialRect?: { width: number; height: number };
 }
@@ -64,13 +81,16 @@ export default function SampleList(props: SampleListProps) {
     rows,
     total,
     categories,
-    roots,
     selected,
-    focusedId,
+    focusedKey,
+    selecting,
     sort,
     loading,
     onSortChange,
     onSelect,
+    onSelectRange,
+    onSelectAll,
+    currentSelection,
     onVisibleRange,
     onCorrect,
     onAnalyzeNow,
@@ -81,8 +101,8 @@ export default function SampleList(props: SampleListProps) {
     initialRect,
   } = props;
   const parentRef = useRef<HTMLDivElement>(null);
-  const anchorRef = useRef<number | null>(null);
-  const armDrag = useFileDrag(onDrag);
+  const anchorRef = useRef<ListingPos | null>(null);
+  const { arm: armDrag, disarm: disarmDrag } = useFileDrag(onDrag);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -102,15 +122,9 @@ export default function SampleList(props: SampleListProps) {
   });
 
   const focusedIndex = useMemo(
-    () => (focusedId === null ? -1 : rows.findIndex((r) => r?.sampleId === focusedId)),
-    [rows, focusedId],
+    () => (focusedKey === null ? -1 : rows.findIndex((r) => r && rowKey(r) === focusedKey)),
+    [rows, focusedKey],
   );
-  const byId = useMemo(() => {
-    const map = new Map<number, SampleRow>();
-    // `forEach` skips the unloaded slots of a sparse list.
-    rows.forEach((r) => r && map.set(r.sampleId, r));
-    return map;
-  }, [rows]);
 
   const virtualItems = virtualizer.getVirtualItems();
   const firstVisible = virtualItems.length > 0 ? virtualItems[0].index : 0;
@@ -123,42 +137,37 @@ export default function SampleList(props: SampleListProps) {
   const hadRows = useRef(false);
   useEffect(() => {
     if (rows.length > 0 && !hadRows.current && parentRef.current) parentRef.current.scrollTop = 0;
+    if (rows.length === 0) {
+      anchorRef.current = null;
+      disarmDrag();
+    }
     hadRows.current = rows.length > 0;
-  }, [rows.length]);
-
-  useEffect(() => {
-    if (focusedIndex >= 0) virtualizer.scrollToIndex(focusedIndex, { align: "auto" });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusedIndex]);
+  }, [rows.length, disarmDrag]);
 
   const selectIndex = useCallback(
     (index: number, mode: "single" | "toggle" | "range", autoPlay: boolean) => {
       const row = rows[index];
-      if (!row) {
-        // Not loaded yet: bring it into view so the app fetches it.
-        if (index >= 0 && index < rows.length) virtualizer.scrollToIndex(index, { align: "auto" });
-        return;
-      }
-      let next: Set<number>;
+      if (!row) return;
+      const key = rowKey(row);
+      let next: Set<string>;
       if (mode === "toggle") {
         next = new Set(selected);
-        if (next.has(row.sampleId)) next.delete(row.sampleId);
-        else next.add(row.sampleId);
-        anchorRef.current = index;
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        anchorRef.current = { index, row };
       } else if (mode === "range" && anchorRef.current !== null) {
-        const [a, b] = [anchorRef.current, index].sort((x, y) => x - y);
-        next = new Set(selected);
-        for (let i = a; i <= b; i++) {
-          const r = rows[i];
-          if (r) next.add(r.sampleId);
-        }
+        onSelectRange(anchorRef.current, { index, row }, autoPlay, () => {
+          anchorRef.current = { index, row };
+          disarmDrag();
+        });
+        return;
       } else {
-        next = new Set([row.sampleId]);
-        anchorRef.current = index;
+        next = new Set([key]);
+        anchorRef.current = { index, row };
       }
-      onSelect(next, row.sampleId, autoPlay);
+      onSelect(next, row, autoPlay);
     },
-    [rows, selected, onSelect, virtualizer],
+    [rows, selected, onSelect, onSelectRange, disarmDrag],
   );
 
   const handlePointerDown = (index: number) => (e: PointerEvent<HTMLDivElement>) => {
@@ -169,24 +178,56 @@ export default function SampleList(props: SampleListProps) {
     if (!row) return;
     const toggle = e.metaKey || e.ctrlKey;
     const range = e.shiftKey;
-    const alreadySelected = selected.has(row.sampleId);
-    // Selection first so a drag that swallows the click still leaves the
-    // row selected and previewed.
-    if (toggle) selectIndex(index, "toggle", false);
-    else if (range) selectIndex(index, "range", false);
-    else if (!alreadySelected || selected.size <= 1) selectIndex(index, "single", true);
-    else onSelect(selected, row.sampleId, true);
+    const key = rowKey(row);
+    const selectOnly = (autoPlay: boolean) => {
+      anchorRef.current = { index, row };
+      onSelect(new Set([key]), row, autoPlay);
+    };
 
     // KTD8: the native drag needs the button held, so it is armed here and
     // started from the first pointer move past the threshold.
-    const dragIds = alreadySelected && !toggle ? [...selected] : [row.sampleId];
-    const paths = dragIds
-      .map((id) => byId.get(id))
-      .filter((r): r is SampleRow => r !== undefined && r.state !== "missing")
-      .map((r) => absolutePath(roots, r))
-      .filter((p): p is string => p !== null);
-    if (paths.length === 0) return;
-    armDrag(e, paths);
+    // The whole selection, but only if it turns out to contain this row.
+    const wholeSelection = () => {
+      const now = currentSelection();
+      if (now === "wait") return now;
+      return now.has(key) ? [...now] : null;
+    };
+    if (range) {
+      selectIndex(index, "range", false);
+      armDrag(e, wholeSelection);
+      return;
+    }
+    if (selecting) {
+      // Whether this row belongs to the selection is not known yet, so only a
+      // click replaces it.
+      if (toggle) selectIndex(index, "toggle", false);
+      else armDrag(e, wholeSelection, () => selectOnly(true));
+      return;
+    }
+
+    const alreadySelected = selected.has(key);
+    const inMultiSelection = alreadySelected && selected.size > 1 && !toggle;
+    // Selection first so a drag that swallows the click still leaves the
+    // row selected and previewed.
+    if (toggle) selectIndex(index, "toggle", false);
+    else if (!inMultiSelection) selectIndex(index, "single", true);
+    else onSelect(selected, row, true);
+    // A press inside a multi-selection may start a drag of all of it, so the
+    // selection is only reduced to this row once the button is released.
+    armDrag(
+      e,
+      () => (alreadySelected && !toggle ? [...selected] : [key]),
+      inMultiSelection ? () => selectOnly(false) : undefined,
+    );
+  };
+
+  /** Selects a row from the keyboard. Only this scrolls the list: the focused
+   * row also moves when rows are loaded or inserted, and following it then
+   * would pull the user away from what they are looking at. An index that is
+   * not loaded yet is only brought into view, so the app fetches it. */
+  const navigate = (index: number, mode: "single" | "range") => {
+    virtualizer.scrollToIndex(index, { align: "auto" });
+    selectIndex(index, mode, true);
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -196,20 +237,19 @@ export default function SampleList(props: SampleListProps) {
       const delta = e.key === "ArrowDown" ? 1 : -1;
       const base = focusedIndex < 0 ? (delta > 0 ? -1 : rows.length) : focusedIndex;
       const next = Math.min(rows.length - 1, Math.max(0, base + delta));
-      selectIndex(next, e.shiftKey ? "range" : "single", true);
+      navigate(next, e.shiftKey ? "range" : "single");
     } else if (e.key === " ") {
       e.preventDefault();
       onStop();
     } else if (e.key === "Home") {
       e.preventDefault();
-      selectIndex(0, "single", true);
+      navigate(0, "single");
     } else if (e.key === "End") {
       e.preventDefault();
-      selectIndex(rows.length - 1, "single", true);
+      navigate(rows.length - 1, "single");
     } else if (e.key === "a" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      // Selects what is loaded; rows never scrolled to are not in memory.
-      onSelect(new Set(byId.keys()), focusedId, false);
+      onSelectAll();
     }
   };
 
@@ -227,6 +267,9 @@ export default function SampleList(props: SampleListProps) {
       </button>
     );
   };
+
+  // While a refresh is under way a row can briefly stand in two pages.
+  const rendered = new Set<string>();
 
   return (
     <div className="sample-list" role="table" aria-rowcount={rows.length}>
@@ -279,16 +322,19 @@ export default function SampleList(props: SampleListProps) {
                   </div>
                 );
               }
-              const isSelected = selected.has(row.sampleId);
+              const key = rowKey(row);
+              const reactKey = rendered.has(key) ? `${key}#${item.index}` : key;
+              rendered.add(key);
+              const isSelected = selected.has(key);
               const uncertain = row.state === "analyzed" && row.category === null;
               return (
                 <div
-                  key={row.sampleId}
+                  key={reactKey}
                   role="row"
                   data-index={item.index}
                   aria-selected={isSelected}
                   className={`sample-row state-${row.state}${isSelected ? " selected" : ""}${
-                    row.sampleId === focusedId ? " focused" : ""
+                    key === focusedKey ? " focused" : ""
                   }`}
                   style={{
                     position: "absolute",
@@ -350,7 +396,8 @@ export default function SampleList(props: SampleListProps) {
       </div>
       <div className="sample-list-foot">
         {total.toLocaleString("en-US")} samples
-        {selected.size > 1 ? ` · ${selected.size} selected` : ""}
+        {selected.size > 1 ? ` · ${selected.size.toLocaleString("en-US")} selected` : ""}
+        {selecting ? " · selecting…" : ""}
       </div>
     </div>
   );

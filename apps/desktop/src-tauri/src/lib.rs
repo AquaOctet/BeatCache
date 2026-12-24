@@ -55,10 +55,11 @@ fn start_engine(app: &tauri::AppHandle) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     let scan_rx = pipeline.attach_scanner(scan_rx);
+    pipeline.report_unreachable_roots(watcher.root_checker());
     eprintln!("[app] analysis pipeline started");
 
     let state = Arc::new(AppState::new(library, pipeline, watcher, player));
-    state::spawn_forwarder(Arc::clone(&state), progress_rx, scan_rx);
+    state::spawn_forwarder(Arc::clone(&state.subscribers), progress_rx, scan_rx);
     app.manage(Arc::clone(&state));
 
     // Reconcile every root off the main thread; the tree fills in through
@@ -68,11 +69,15 @@ fn start_engine(app: &tauri::AppHandle) -> Result<(), String> {
         .spawn(move || {
             match state.watcher.startup() {
                 Ok(reports) => eprintln!("[app] startup reconciled {} root(s)", reports.len()),
-                Err(e) => eprintln!("[app] startup reconcile failed: {e}"),
+                Err(e) => state
+                    .subscribers
+                    .report_error(format!("Could not scan the folders: {e}")),
             }
             match state.handle.enqueue_pending() {
                 Ok(n) => eprintln!("[app] queued {n} pending sample(s)"),
-                Err(e) => eprintln!("[app] enqueue_pending failed: {e}"),
+                Err(e) => state
+                    .subscribers
+                    .report_error(format!("Could not queue samples for analysis: {e}")),
             }
         })
         .map_err(|e| e.to_string())?;
@@ -87,6 +92,10 @@ pub fn run() {
         .plugin(tauri_plugin_drag::init())
         .setup(|app| {
             start_engine(app.handle())?;
+            #[cfg(target_os = "linux")]
+            for window in app.webview_windows().values() {
+                drag_linux::watch_presses(&window.gtk_window()?);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -98,6 +107,9 @@ pub fn run() {
             commands::rescan_all,
             commands::folder_tree,
             commands::search,
+            commands::listing_all,
+            commands::listing_range,
+            commands::listing_gone,
             commands::scope_summary,
             commands::similar,
             commands::sample_detail,
@@ -111,7 +123,8 @@ pub fn run() {
             commands::retrain,
             commands::analyze_now,
             commands::subscribe_progress,
-            drag::start_drag
+            drag::start_drag,
+            drag::cancel_drag
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

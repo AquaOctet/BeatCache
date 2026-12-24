@@ -7,6 +7,9 @@ import { api, type SampleRow } from "../lib/api";
 
 export interface WaveformProps {
   sample: SampleRow | null;
+  /** False while the sample's folder is offline; its return loads the peaks
+   * again. */
+  reachable?: boolean;
   playing: boolean;
   /** Start fraction (0..1) and `performance.now()` time of the current playback. */
   playback?: { start: number; at: number } | null;
@@ -20,7 +23,7 @@ const HEIGHT = 96;
  * arrow keys does not decode every sample passed on the way. */
 const PEAKS_SETTLE_MS = 120;
 
-export default function Waveform({ sample, playing, playback = null, onPlay, onStop }: WaveformProps) {
+export default function Waveform({ sample, reachable = true, playing, playback = null, onPlay, onStop }: WaveformProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const headRef = useRef<HTMLDivElement>(null);
   const [peaks, setPeaks] = useState<[number, number][] | null>(null);
@@ -44,7 +47,7 @@ export default function Waveform({ sample, playing, playback = null, onPlay, onS
       live = false;
       clearTimeout(timer);
     };
-  }, [sampleId]);
+  }, [sampleId, reachable]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

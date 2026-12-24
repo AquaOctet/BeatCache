@@ -282,10 +282,32 @@ select {
   padding: 0 6px;
   font-size: 11px;
 }
+/* One width for "C" and "C#m": switching modes must not move the list. */
+.keys .chip {
+  min-width: 32px;
+  padding: 0 2px;
+  text-align: center;
+}
 .chip.on {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
+}
+.key-modes {
+  display: inline-flex;
+}
+.key-modes .mini {
+  line-height: 14px;
+}
+.key-modes .active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+/* Some keys of this mode are on, also while the other mode is shown. */
+.key-modes .has-keys {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: underline;
 }
 .range {
   display: inline-flex;
@@ -353,7 +375,14 @@ select {
   gap: 4px;
   min-width: 0;
 }
+/* The badges keep their size and the select gives way: it is wider on Linux,
+   where the loop badge would otherwise cover the BPM. */
+.col-category .badge {
+  flex: none;
+}
 .col-category select {
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 120px;
   padding: 0 2px;
   font-size: 12px;
@@ -498,7 +527,8 @@ select {
 }
 .similar-row {
   display: grid;
-  grid-template-columns: 1fr auto auto auto;
+  grid-template-columns: 1fr auto auto auto auto;
+  align-items: center;
   gap: 6px;
   padding: 3px 8px;
   cursor: grab;
@@ -508,6 +538,12 @@ select {
 }
 .similar-row:hover {
   background: var(--row-hover);
+}
+.similar-row.current {
+  background: var(--accent-soft);
+}
+.similar-row .mini {
+  line-height: 14px;
 }
 .similar-name {
   overflow: hidden;
@@ -547,6 +583,11 @@ select {
   display: inline-flex;
   gap: 12px;
   color: var(--muted);
+}
+/* Messages can name several files; show all of it. */
+.progress-summary .error-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .failed-list {
   list-style: none;
