@@ -69,7 +69,11 @@ pub fn reconcile_root_with(
     if is_offline(lib, &info)? {
         return go_offline(lib, root, emit);
     }
-    let walked = walker::walk_under(&info.path, &info.path);
+    let skipped = lib.skipped_in(&info.path);
+    let walked = match &skipped {
+        Some(s) if s.as_str().is_empty() => Ok(Walk::default()),
+        s => walker::walk_under(&info.path, &info.path, s.as_ref()),
+    };
     // A drive that went away during the walk left it incomplete.
     if is_offline(lib, &info)? {
         return go_offline(lib, root, emit);
@@ -185,10 +189,14 @@ pub(crate) fn reconcile_path_with_metadata(
         return reconcile_root_with(lib, root, emit);
     }
     let full = info.path.join(rel.as_str());
+    let skipped = lib.skipped_in(&info.path);
+    let is_skipped = skipped
+        .as_ref()
+        .is_some_and(|s| is_inside(&rel.key(), &s.key()));
     let on_disk = match meta {
-        Some(md) if md.is_dir() => {
-            walker::walk_under(&info.path, &full).unwrap_or_else(|e| Walk::failed(full, rel, e))
-        }
+        _ if is_skipped => Walk::default(),
+        Some(md) if md.is_dir() => walker::walk_under(&info.path, &full, skipped.as_ref())
+            .unwrap_or_else(|e| Walk::failed(full, rel, e)),
         Some(md) if md.is_file() && is_listable_rel_path(rel) => Walk {
             files: vec![WalkedFile {
                 path: full,
@@ -249,7 +257,7 @@ fn reconcile_scope(
         // Not gone when only the spelling that was asked about is: on a
         // case-sensitive disk the stored one may be another file, or this
         // one's new name.
-        if !is_spelled_under(&entry.rel_path, scope)
+        if !is_inside(&entry.rel_path, scope)
             && !matches!(stat(&root.path.join(&entry.rel_path)), Ok(None))
         {
             continue;
@@ -357,7 +365,7 @@ fn one_file_per_key(
 }
 
 /// Whether `rel_path` is `scope` or inside it, in this exact spelling.
-fn is_spelled_under(rel_path: &str, scope: &str) -> bool {
+fn is_inside(rel_path: &str, scope: &str) -> bool {
     scope.is_empty()
         || rel_path
             .strip_prefix(scope)

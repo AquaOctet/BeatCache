@@ -9,7 +9,7 @@ pub(crate) mod queries;
 mod query_plans;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -43,6 +43,8 @@ pub enum Error {
     RootContainsExisting { new: String, existing: String },
     #[error("root {0} is already in the library")]
     RootAlreadyExists(String),
+    #[error("{0} is where the app keeps the loops you dragged; it cannot be added")]
+    SkippedFolder(String),
     #[error("unknown root id {0}")]
     UnknownRoot(i64),
     #[error("unknown sample id {0}")]
@@ -277,6 +279,18 @@ pub struct Library {
     conn: Mutex<Connection>,
     readers: Vec<Mutex<Connection>>,
     path: PathBuf,
+    skipped_folder: OnceLock<PathBuf>,
+}
+
+/// Where a path leads, also when its last part does not exist yet.
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| {
+        let parent = path.parent().and_then(|p| p.canonicalize().ok());
+        match (parent, path.file_name()) {
+            (Some(parent), Some(name)) => parent.join(name),
+            _ => path.to_path_buf(),
+        }
+    })
 }
 
 impl std::fmt::Debug for Library {
@@ -331,7 +345,25 @@ impl Library {
             conn: Mutex::new(conn),
             readers,
             path: path.to_path_buf(),
+            skipped_folder: OnceLock::new(),
         })
+    }
+
+    /// Keeps a folder out of every scan, wherever it lies: the one the app
+    /// writes its own files to. Only the first call counts.
+    pub fn skip_folder(&self, folder: PathBuf) {
+        let _ = self.skipped_folder.set(folder);
+    }
+
+    /// The [skipped folder](Self::skip_folder) as a path in `root`: empty when
+    /// it is the root or holds it, `None` when it lies elsewhere.
+    pub(crate) fn skipped_in(&self, root: &Path) -> Option<RelPath> {
+        let folder = self.skipped_folder.get()?;
+        let relative = |root: &Path, folder: &Path| {
+            RelPath::relative_to(root, folder)
+                .or_else(|| RelPath::relative_to(folder, root).map(|_| RelPath::new("")))
+        };
+        relative(root, folder).or_else(|| relative(&canonical(root), &canonical(folder)))
     }
 
     /// Where this library's database file lives.
@@ -378,6 +410,9 @@ impl Library {
     /// Registers a root folder. Rejects a duplicate, a folder inside an
     /// existing root, and a folder containing an existing root (R4).
     pub fn add_root(&self, path: &Path) -> Result<RootId> {
+        if self.skipped_in(path).is_some_and(|s| s.as_str().is_empty()) {
+            return Err(Error::SkippedFolder(path.display().to_string()));
+        }
         self.with(|c| queries::add_root(c, path))
     }
 
