@@ -12,6 +12,7 @@ pub mod player;
 pub mod progress;
 pub mod scan;
 pub mod search;
+pub mod tempo;
 
 pub use analyze::pipeline::{Pipeline, PipelineConfig, PipelineHandle};
 pub use db::Library;

@@ -27,6 +27,7 @@ function makeRows(n: number): SampleRow[] {
       loudnessLufs: -12,
       brightness: 2400,
       isLoop: false,
+      tempo: null,
     });
   }
   return rows;

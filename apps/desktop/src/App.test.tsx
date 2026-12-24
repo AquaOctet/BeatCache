@@ -97,6 +97,7 @@ describe("App list loading", () => {
         loudnessLufs: null,
         brightness: null,
         isLoop: false,
+        tempo: null,
       }));
       return Promise.resolve({ rows, total: 50_000 });
     });

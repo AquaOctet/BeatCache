@@ -149,6 +149,8 @@ pub struct SampleRow {
     /// Spectral centroid in Hz.
     pub brightness: Option<f64>,
     pub is_loop: Option<bool>,
+    /// The tempo the owner chose; `bpm` stays the detected one.
+    pub corrected_bpm: Option<f64>,
 }
 
 /// A page of listing results with the total match count.

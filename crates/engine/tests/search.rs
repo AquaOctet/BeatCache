@@ -806,7 +806,10 @@ fn a_nan_vector_neither_breaks_nor_distorts_similarity() {
     // Opening a library of v0.1.0 (schema 5) removes it before any search.
     rusqlite::Connection::open(f.lib.path())
         .unwrap()
-        .execute("UPDATE schema_version SET version = 5", [])
+        .execute_batch(
+            "UPDATE schema_version SET version = 5;
+             ALTER TABLE samples DROP COLUMN corrected_bpm;",
+        )
         .unwrap();
     let lib = Library::open(f.lib.path()).unwrap();
     assert!(lib.get_vector(bad).unwrap().is_none());

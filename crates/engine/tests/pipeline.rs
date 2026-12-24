@@ -557,7 +557,10 @@ fn nan_vectors_of_an_earlier_version_are_repaired_without_a_retrain() {
     // Back to the schema of v0.1.0.
     rusqlite::Connection::open(fx.lib.path())
         .unwrap()
-        .execute("UPDATE schema_version SET version = 5", [])
+        .execute_batch(
+            "UPDATE schema_version SET version = 5;
+             ALTER TABLE samples DROP COLUMN corrected_bpm;",
+        )
         .unwrap();
     let version = fx.lib.load_head().unwrap().unwrap().version;
 
