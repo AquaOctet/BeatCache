@@ -1459,6 +1459,18 @@ describe("loops at the project's tempo", () => {
     expect(callsOf("start_drag")[0]).toMatchObject({ paths: ["/lib/a.wav"], project: { bpm: 100, choices: { 1: 60 } } });
   });
 
+  it("marks no text on the way out while the loops are rendered", async () => {
+    kept.set("project.on", "true");
+    answers.start_drag = () => new Promise(() => {});
+    render(<App />);
+    const pressed = await row("a.wav");
+    expect(fireEvent(document.body, new Event("selectstart", { bubbles: true, cancelable: true }))).toBe(true);
+    dragOut(pressed);
+    expect(fireEvent(document.body, new Event("selectstart", { bubbles: true, cancelable: true }))).toBe(false);
+    release();
+    expect(fireEvent(document.body, new Event("selectstart", { bubbles: true, cancelable: true }))).toBe(true);
+  });
+
   it("says when loops were left out or not ready", async () => {
     kept.set("project.on", "true");
     answers.start_drag = () => ({ count: 1, skipped: [], unreadable: ["/lib/a.wav: junk"], unfinished: false });

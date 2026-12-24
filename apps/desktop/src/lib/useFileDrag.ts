@@ -73,6 +73,11 @@ export function useFileDrag(onDrag: OnDrag) {
       end();
       if (p && !p.moved) p.onClick?.();
     };
+    // The pointer passes text on its way out of the window.
+    const onSelectStart = (e: Event) => {
+      if (pending.current !== null || starting.current !== null) e.preventDefault();
+    };
+    window.addEventListener("selectstart", onSelectStart);
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", end);
@@ -80,6 +85,7 @@ export function useFileDrag(onDrag: OnDrag) {
     // Before the rows see the press, and also for presses outside them.
     window.addEventListener("pointerdown", end, true);
     return () => {
+      window.removeEventListener("selectstart", onSelectStart);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", end);
