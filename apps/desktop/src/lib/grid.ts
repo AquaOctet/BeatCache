@@ -22,6 +22,13 @@ const TIME_GAP = 60;
 
 const isPositive = (n: number) => Number.isFinite(n) && n > 0;
 
+/** A number with at most this many decimals, and no trailing zeros. */
+export const short = (n: number, digits: number) => String(Number(n.toFixed(digits)));
+
+/** A tempo as the player and the list show it; the engine filters and sorts by
+ * the same value. */
+export const bpmText = (bpm: number) => short(bpm, 1);
+
 /** Length in bars; null when length or tempo make no sense. */
 export function barsOf(duration: number, bpm: number): number | null {
   const bars = (duration * bpm) / 240;

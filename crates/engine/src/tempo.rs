@@ -58,6 +58,14 @@ pub fn resolve(
     })
 }
 
+/// A tempo as the app shows it: with one decimal, a half rounded up.
+pub fn shown(bpm: f64) -> f64 {
+    let tenths = (bpm * 10.0).round();
+    // The product of a tempo just below a half can be exactly the half.
+    let below = bpm.mul_add(10.0, 0.5 - tenths) < 0.0;
+    (tenths - f64::from(below)) / 10.0
+}
+
 /// The first rule that applies.
 fn from_rules(rel_path: &str, duration: Option<f64>) -> Option<(f64, TempoSource)> {
     let mut parts = rel_path.rsplit('/');
@@ -313,6 +321,24 @@ mod tests {
         );
         for bad in [f64::NAN, 0.0, -65.0, f64::INFINITY] {
             assert_eq!(resolve(path, None, true, Some(bad)).unwrap().bpm, 130.0);
+        }
+    }
+
+    #[test]
+    fn a_tempo_is_shown_with_one_decimal() {
+        // Expected values from JavaScript's `toFixed(1)`.
+        for (bpm, expected) in [
+            (130.0, 130.0),
+            (130.0043, 130.0),
+            (129.96, 130.0),
+            (129.94, 129.9),
+            (92.5, 92.5),
+            // Exactly a half, just below one, and just above one.
+            (46.25, 46.3),
+            (64.05, 64.0),
+            (70.15, 70.2),
+        ] {
+            assert_eq!(shown(bpm), expected, "{bpm}");
         }
     }
 

@@ -15,7 +15,7 @@ function chosenTempo({ tempo, isLoop }: SampleRow, choice: Choice): Tempo | null
   return auto === null || autoSource === null ? null : { bpm: auto, source: autoSource, auto, autoSource };
 }
 
-export function useTempoChoices(onError: (message: string) => void) {
+export function useTempoChoices(onError: (message: string) => void, onSaved: () => void) {
   const [shown, setShown] = useState<ReadonlyMap<number, Choice>>(new Map());
   const wanted = useRef(new Map<number, Choice>());
   const saved = useRef(new Map<number, Choice>());
@@ -42,6 +42,7 @@ export function useTempoChoices(onError: (message: string) => void) {
         try {
           await api.correctBpm(sampleId, next);
           saved.current.set(sampleId, next);
+          onSaved();
         } catch (e) {
           onError(`Tempo not saved: ${String(e)}`);
           if (wanted.current.get(sampleId) === next) {
@@ -60,7 +61,7 @@ export function useTempoChoices(onError: (message: string) => void) {
         setShown(new Map(wanted.current));
       }
     },
-    [onError, drop],
+    [onError, onSaved, drop],
   );
 
   const withChoice = useCallback(

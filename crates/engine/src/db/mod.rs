@@ -316,6 +316,7 @@ impl Library {
         )?;
         migrations::migrate(&mut conn)?;
         queries::track_sample_ids(&conn)?;
+        queries::add_functions(&conn)?;
         let mut readers = Vec::with_capacity(READERS);
         for _ in 0..READERS {
             let reader = Connection::open(path)?;
@@ -323,6 +324,7 @@ impl Library {
                 "PRAGMA busy_timeout = 5000; \
                  PRAGMA query_only = ON;",
             )?;
+            queries::add_functions(&reader)?;
             readers.push(Mutex::new(reader));
         }
         Ok(Self {

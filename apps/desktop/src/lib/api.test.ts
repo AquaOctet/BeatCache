@@ -98,7 +98,7 @@ describe("absolutePath", () => {
     const roots = new Map([[1, { id: 1, path: "/Users/me/Samples/", state: "available" as const }]]);
     const row = {
       sampleId: 5, rootId: 1, relPath: "Drums/kick.wav", name: "kick.wav", state: "analyzed" as const,
-      category: "kick", duration: 1, bpm: null, key: null, loudnessLufs: null, brightness: null, isLoop: null,
+      category: "kick", duration: 1, key: null, loudnessLufs: null, brightness: null, isLoop: null,
       tempo: null,
     };
     expect(absolutePath(roots, row)).toBe("/Users/me/Samples/Drums/kick.wav");

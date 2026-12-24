@@ -41,12 +41,11 @@ export interface SampleRow {
   state: UiState;
   category: string | null;
   duration: number | null;
-  bpm: number | null;
   key: string | null;
   loudnessLufs: number | null;
   brightness: number | null;
   isLoop: boolean | null;
-  /** Null for a one-shot. */
+  /** Null for one-shots and loops without a usable tempo. */
   tempo: Tempo | null;
 }
 

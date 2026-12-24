@@ -72,12 +72,11 @@ pub struct SampleRowDto {
     /// uncertain (the frontend tells those apart by `state`).
     pub category: Option<String>,
     pub duration: Option<f64>,
-    pub bpm: Option<f64>,
     pub key: Option<String>,
     pub loudness_lufs: Option<f64>,
     pub brightness: Option<f64>,
     pub is_loop: Option<bool>,
-    /// The tempo of the timing grid; `bpm` is the detected one.
+    /// `None` for one-shots and loops without a usable tempo.
     pub tempo: Option<TempoDto>,
 }
 
@@ -292,7 +291,6 @@ fn row_dto(r: engine::search::SampleRow) -> SampleRowDto {
         state: ui_state(r.analysis_state).to_string(),
         category: r.category,
         duration: r.duration,
-        bpm: r.bpm,
         key: r.key,
         loudness_lufs: r.loudness_lufs,
         brightness: r.brightness,
@@ -319,7 +317,6 @@ fn sample_row(s: &Sample, p: &PathEntry) -> SampleRowDto {
         state: ui_state(s.analysis_state).to_string(),
         category: category::effective_category(s).map(|c| c.as_str().to_string()),
         duration: s.duration,
-        bpm: s.descriptors.bpm,
         key: s.descriptors.key.clone(),
         loudness_lufs: s.descriptors.loudness_lufs,
         brightness: s.descriptors.brightness,

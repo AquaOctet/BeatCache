@@ -22,7 +22,6 @@ function makeRows(n: number): SampleRow[] {
       state: i % 7 === 0 ? "waiting" : "analyzed",
       category: i % 7 === 0 ? null : i % 5 === 0 ? null : "kick",
       duration: 0.5,
-      bpm: 120,
       key: "C",
       loudnessLufs: -12,
       brightness: 2400,
@@ -49,6 +48,7 @@ const baseProps = {
   onAnalyzeNow: noop,
   onRetrain: noop,
   onStop: noop,
+  withChoice: (row: SampleRow) => row,
 };
 
 describe("SampleList", () => {
@@ -123,6 +123,16 @@ describe("SampleList", () => {
     // One drag per press.
     fireEvent.pointerMove(window, { buttons: 1, clientX: 140, clientY: 70 });
     expect(onDrag).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the BPM as the player does, and none without a tempo", () => {
+    const rows = makeRows(4);
+    [130.0043, 92.5, 46.25].forEach((bpm, i) => {
+      rows[i] = { ...rows[i], isLoop: true, tempo: { bpm, source: "length", auto: bpm, autoSource: "length" } };
+    });
+    render(<SampleList {...baseProps} rows={rows} total={4} initialRect={{ width: 900, height: 300 }} />);
+    const shown = screen.getAllByRole("row").filter((r) => r.dataset.index !== undefined);
+    expect(shown.map((r) => r.querySelector(".col-num")?.textContent)).toEqual(["130", "92.5", "46.3", ""]);
   });
 
   it("shows an uncertain badge distinct from the waiting state badge", () => {

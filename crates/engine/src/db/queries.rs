@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
 use super::{
@@ -884,6 +885,25 @@ fn like_needle(token: &str) -> String {
 
 const EFFECTIVE_CATEGORY: &str = "COALESCE(s.corrected_category, s.category)";
 
+/// The tempo of a path as the app shows it; NULL when it has none.
+const SHOWN_BPM: &str = "shown_bpm(p.rel_path, s.duration, s.is_loop, s.corrected_bpm)";
+
+/// Gives a connection the function that listings by BPM call.
+pub(crate) fn add_functions(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function(
+        "shown_bpm",
+        4,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            if ctx.get::<Option<bool>>(2)? != Some(true) {
+                return Ok(None);
+            }
+            let tempo = tempo::resolve(ctx.get_raw(0).as_str()?, ctx.get(1)?, true, ctx.get(3)?);
+            Ok(tempo.map(|t| tempo::shown(t.bpm)))
+        },
+    )
+}
+
 fn filter_conditions(w: &mut Where, filter: &Filter) {
     presence_conditions(w, filter.includes_missing());
     let states: Vec<String> = filter
@@ -898,7 +918,7 @@ fn filter_conditions(w: &mut Where, filter: &Filter) {
         w.push("s.is_loop = ?", [Value::Integer(i64::from(is_loop))]);
     }
     for (column, range) in [
-        ("s.bpm", filter.bpm),
+        (SHOWN_BPM, filter.bpm),
         ("s.duration", filter.duration),
         ("s.loudness_lufs", filter.loudness),
     ] {
@@ -926,7 +946,7 @@ fn order_by(sort: Sort) -> String {
         SortKey::Path => "p.rel_path_key",
         SortKey::Name => NAME,
         SortKey::Duration => "s.duration",
-        SortKey::Bpm => "s.bpm",
+        SortKey::Bpm => SHOWN_BPM,
         SortKey::Loudness => "s.loudness_lufs",
         SortKey::Category => EFFECTIVE_CATEGORY,
         SortKey::AnalysisState => "s.analysis_state",
@@ -953,8 +973,7 @@ pub(super) fn listing_conditions(scope: &Scope, filter: &Filter) -> Where {
 pub(super) fn listing_sql(w: &Where, sort: Sort) -> String {
     format!(
         "SELECT p.sample_id, p.root_id, p.rel_path, s.analysis_state, {EFFECTIVE_CATEGORY}, \
-         s.duration, s.bpm, s.key, s.loudness_lufs, s.brightness, s.is_loop, \
-         s.corrected_bpm \
+         s.duration, s.key, s.loudness_lufs, s.brightness, s.is_loop, s.corrected_bpm \
          {LISTING_FROM} WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
         w.sql(),
         order_by(sort)
@@ -989,12 +1008,11 @@ pub fn search(
             analysis_state: AnalysisState::parse(&r.get::<_, String>(3)?),
             category: r.get(4)?,
             duration: r.get(5)?,
-            bpm: r.get(6)?,
-            key: r.get(7)?,
-            loudness_lufs: r.get(8)?,
-            brightness: r.get(9)?,
-            is_loop: r.get::<_, Option<i64>>(10)?.map(|v| v != 0),
-            corrected_bpm: r.get(11)?,
+            key: r.get(6)?,
+            loudness_lufs: r.get(7)?,
+            brightness: r.get(8)?,
+            is_loop: r.get::<_, Option<i64>>(9)?.map(|v| v != 0),
+            corrected_bpm: r.get(10)?,
         })
     })?;
     Ok(Page {

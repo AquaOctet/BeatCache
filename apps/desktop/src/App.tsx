@@ -188,7 +188,12 @@ export default function App() {
     }
   }, [outdateRows]);
 
-  const { choose: onCorrectBpm, withChoice, forget: forgetTempos } = useTempoChoices(setLastError);
+  const onBpmSaved = useCallback(() => {
+    const { filter, sort } = query.current;
+    // The row may belong elsewhere now, or not in the list at all.
+    if (sort.key === "bpm" || filter.bpm.min !== null || filter.bpm.max !== null) scheduleRefresh();
+  }, [scheduleRefresh]);
+  const { choose: onCorrectBpm, withChoice, forget: forgetTempos } = useTempoChoices(setLastError, onBpmSaved);
   const current = useMemo(() => withChoice(picked), [withChoice, picked]);
 
   useEffect(() => {
@@ -696,6 +701,7 @@ export default function App() {
         <SampleList
           rows={rows}
           total={total}
+          withChoice={withChoice}
           categories={categories}
           selected={selected}
           focusedKey={focused && rowKey(focused)}

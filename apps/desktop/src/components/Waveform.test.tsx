@@ -19,7 +19,6 @@ const sample: SampleRow = {
   state: "analyzed",
   category: "loop",
   duration: 4,
-  bpm: 120,
   key: null,
   loudnessLufs: -12,
   brightness: 2400,

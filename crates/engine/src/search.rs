@@ -73,6 +73,7 @@ pub struct Filter {
     /// Effective categories (a producer correction wins over the prediction).
     pub categories: Vec<String>,
     pub is_loop: Option<bool>,
+    /// The tempo of the row's path, as the app shows it.
     pub bpm: Option<(f64, f64)>,
     pub keys: Vec<String>,
     /// Seconds.
@@ -114,6 +115,7 @@ pub enum SortKey {
     /// File name only, case-insensitive.
     Name,
     Duration,
+    /// The tempo of the row's path, as the app shows it.
     Bpm,
     Loudness,
     Category,
@@ -143,13 +145,12 @@ pub struct SampleRow {
     /// Effective category: the producer's correction, else the prediction.
     pub category: Option<String>,
     pub duration: Option<f64>,
-    pub bpm: Option<f64>,
     pub key: Option<String>,
     pub loudness_lufs: Option<f64>,
     /// Spectral centroid in Hz.
     pub brightness: Option<f64>,
     pub is_loop: Option<bool>,
-    /// The tempo the owner chose; `bpm` stays the detected one.
+    /// The tempo the owner chose.
     pub corrected_bpm: Option<f64>,
 }
 
@@ -204,6 +205,7 @@ pub fn listed(
         lib.path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    queries::add_functions(&conn)?;
     // Mapped, because a new connection has no pages cached. The file never
     // shrinks: nothing vacuums it.
     conn.execute_batch(
@@ -345,6 +347,7 @@ mod tests {
         }
         lib.correct_category(id(2), Some("kick")).unwrap();
         lib.correct_category(id(3), Some("snare")).unwrap();
+        lib.correct_bpm(id(0), Some(65.0)).unwrap();
 
         let text = |t: &str| Filter {
             text: Some(t.into()),
@@ -364,7 +367,8 @@ mod tests {
         with(&|f| f.categories = vec!["kick".into()]);
         with(&|f| f.keys = vec!["Am".into(), "F".into()]);
         with(&|f| f.is_loop = Some(true));
-        with(&|f| f.bpm = Some((101.0, 102.0)));
+        with(&|f| f.bpm = Some((120.0, 120.0)));
+        with(&|f| f.bpm = Some((60.0, 70.0)));
         with(&|f| f.duration = Some((0.0, 1.0)));
         with(&|f| f.loudness = Some((-11.5, 0.0)));
         with(&|f| f.analysis_states = vec![AnalysisState::Categorized]);

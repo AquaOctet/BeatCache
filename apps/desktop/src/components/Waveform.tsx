@@ -5,7 +5,18 @@
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type Ref } from "react";
 import { api, type SampleRow, type Tempo } from "../lib/api";
-import { barsOf, DIVISIONS, gridLines, snap, timeLines, wholeBars, type GridChoice, type GridLine } from "../lib/grid";
+import {
+  barsOf,
+  bpmText,
+  DIVISIONS,
+  gridLines,
+  short,
+  snap,
+  timeLines,
+  wholeBars,
+  type GridChoice,
+  type GridLine,
+} from "../lib/grid";
 import { useActiveTheme } from "../lib/theme";
 
 export interface WaveformProps {
@@ -38,9 +49,6 @@ const SOURCES = { you: "set by you", name: "from name", folder: "from folder", l
 
 /** A tempo read back from the library can differ in its last digits. */
 const isSameBpm = (a: number, b: number) => Math.abs(a - b) <= 1e-6 * b;
-
-/** A number with at most this many decimals, and no trailing zeros. */
-const short = (n: number, digits: number) => String(Number(n.toFixed(digits)));
 
 function lengthText(seconds: number): string {
   return `${seconds.toFixed(seconds < 0.1 ? 3 : seconds < 60 ? 2 : 1)} s`;
@@ -100,7 +108,7 @@ const Grid = memo(function Grid({ lines, width }: { lines: GridLine[]; width: nu
 
 function Info({ duration, bars, tempo }: { duration: number | null; bars: number | null; tempo: Tempo | null }) {
   const length = duration !== null && Number.isFinite(duration) && duration > 0 ? lengthText(duration) : null;
-  const text = [length, bars && barsText(bars), tempo && `${short(tempo.bpm, 1)} BPM`].filter(Boolean).join(" · ");
+  const text = [length, bars && barsText(bars), tempo && `${bpmText(tempo.bpm)} BPM`].filter(Boolean).join(" · ");
   const source = tempo ? ` (${SOURCES[tempo.source]})` : "";
   return (
     <span className="waveform-info" title={text + source}>

@@ -92,7 +92,6 @@ describe("App list loading", () => {
         state: "analyzed",
         category: "kick",
         duration: 1,
-        bpm: null,
         key: null,
         loudnessLufs: null,
         brightness: null,

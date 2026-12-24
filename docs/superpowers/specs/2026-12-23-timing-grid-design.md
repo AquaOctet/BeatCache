@@ -29,5 +29,10 @@ Only loops get a BPM. No rule applies, or no length: no BPM.
 - Without a BPM: a time scale in seconds, no snap, grid controls disabled.
 - Grid choice and Snap are kept between starts.
 
+## In the list
+The BPM column, sorting by BPM and the BPM filter use the BPM the player shows, ÷2 / ×2 choices included, for the path of each row (approved 2026-12-24). It counts as shown, with one decimal: 130.0043 is 130, and matches 130 to 130. Samples without a BPM are listed last and match no BPM range. The detected BPM stays stored for the analysis, but the app does not show it.
+
+The rules run inside the listing's query, and nothing derived is stored. After a choice the list is loaded again only when it is sorted or filtered by BPM; the player keeps its sample.
+
 ## Not in this change
-The list, filter and sort keep the detected BPM. No stretching, pitching, looping, other time signatures, or moving the first beat.
+No stretching, pitching, looping, other time signatures, or moving the first beat.

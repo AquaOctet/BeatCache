@@ -13,6 +13,7 @@ import {
   type Sort,
   type SortKey,
 } from "../lib/api";
+import { bpmText } from "../lib/grid";
 import { useFileDrag, type OnDrag } from "../lib/useFileDrag";
 
 export interface SampleListProps {
@@ -22,6 +23,8 @@ export interface SampleListProps {
    */
   rows: (SampleRow | undefined)[];
   total: number;
+  /** The row with the tempo chosen for it. */
+  withChoice: (row: SampleRow) => SampleRow;
   categories: Category[];
   /** Keys of the selected rows and of the focused one, see `rowKey`. */
   selected: Set<string>;
@@ -80,6 +83,7 @@ export default function SampleList(props: SampleListProps) {
   const {
     rows,
     total,
+    withChoice,
     categories,
     selected,
     focusedKey,
@@ -327,6 +331,7 @@ export default function SampleList(props: SampleListProps) {
               rendered.add(key);
               const isSelected = selected.has(key);
               const uncertain = row.state === "analyzed" && row.category === null;
+              const { tempo } = withChoice(row);
               return (
                 <div
                   key={reactKey}
@@ -370,7 +375,7 @@ export default function SampleList(props: SampleListProps) {
                     )}
                     {row.isLoop ? <span className="badge badge-loop">loop</span> : null}
                   </div>
-                  <div className="col col-num">{formatNumber(row.bpm)}</div>
+                  <div className="col col-num">{tempo && bpmText(tempo.bpm)}</div>
                   <div className="col col-key">{row.key ?? ""}</div>
                   <div className="col col-num">{formatDuration(row.duration)}</div>
                   <div className="col col-num">{formatNumber(row.loudnessLufs, 1)}</div>
