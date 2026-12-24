@@ -506,20 +506,19 @@ select {
   pointer-events: none;
 }
 .waveform-grid path {
-  stroke: var(--fg);
   shape-rendering: crispEdges;
 }
-.grid-bar {
-  stroke-opacity: 0.45;
+.waveform-grid .grid-bar {
+  stroke: var(--grid-bar);
 }
-.grid-beat {
-  stroke-opacity: 0.25;
+.waveform-grid .grid-beat {
+  stroke: var(--grid-beat);
 }
-.grid-sub {
-  stroke-opacity: 0.12;
+.waveform-grid .grid-sub {
+  stroke: var(--grid-sub);
 }
 .waveform-grid text {
-  fill: var(--muted);
+  fill: var(--grid-label);
   font-size: 10px;
   font-variant-numeric: tabular-nums;
 }
@@ -544,6 +543,16 @@ select {
 @media (max-width: 1000px) {
   .app {
     grid-template-columns: 170px 1fr 210px;
+  }
+  /* Counts go below a folder's name rather than push it out. */
+  .tree-row.folder {
+    flex-wrap: wrap;
+  }
+  .tree-row.folder .tree-label {
+    flex-basis: 60px;
+  }
+  .tree-row.folder .counts {
+    margin-left: auto;
   }
   .waveform-controls {
     gap: 4px;

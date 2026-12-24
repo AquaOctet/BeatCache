@@ -8,7 +8,8 @@
    border        lines between areas        control-border       buttons, inputs
    accent        marks, active text, filled chips; on-accent is text on it
    meter         empty part of the progress bar
-   grid-*        lines of the timing grid over the waveform, and their labels */
+   grid-*        lines of the timing grid over the waveform, translucent
+                 (#rrggbbaa), and the numbers above it */
 
 /* Cool charcoal with a sea-green accent. Also used if nothing sets a theme. */
 :root,
@@ -39,9 +40,9 @@
   --waveform: #8b9aa8;
   --waveform-playing: #2f9db3;
   --playhead: #ffffff;
-  --grid-bar: #66727d;
-  --grid-beat: #3b444d;
-  --grid-sub: #252c33;
+  --grid-bar: #eaf6fa75;
+  --grid-beat: #eaf6fa42;
+  --grid-sub: #eaf6fa21;
   --grid-label: #a3aeb8;
 }
 
@@ -73,9 +74,9 @@
   --waveform: #a89683;
   --waveform-playing: #c4691f;
   --playhead: #fffaf2;
-  --grid-bar: #7c6c5e;
-  --grid-beat: #483d34;
-  --grid-sub: #2d2520;
+  --grid-bar: #fff2de75;
+  --grid-beat: #fff2de42;
+  --grid-sub: #fff2de21;
   --grid-label: #bfae9c;
 }
 
@@ -107,9 +108,9 @@
   --waveform: #4a4a4a;
   --waveform-playing: #b84a00;
   --playhead: #000000;
-  --grid-bar: #6e6e6e;
-  --grid-beat: #a2a2a2;
-  --grid-sub: #b9b9b9;
+  --grid-bar: #00000085;
+  --grid-beat: #00000047;
+  --grid-sub: #00000021;
   --grid-label: #3a3a3a;
 }
 
@@ -141,8 +142,8 @@
   --waveform: #64757c;
   --waveform-playing: #0e8ba3;
   --playhead: #0b1214;
-  --grid-bar: #7f8b90;
-  --grid-beat: #bcc5c8;
-  --grid-sub: #dfe4e6;
+  --grid-bar: #0b1a2080;
+  --grid-beat: #0b1a2042;
+  --grid-sub: #0b1a201f;
   --grid-label: #4a575b;
 }

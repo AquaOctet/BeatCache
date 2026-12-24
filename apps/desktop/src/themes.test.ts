@@ -29,6 +29,15 @@ function contrast(a: string, b: string): number {
   return (high + 0.05) / (low + 0.05);
 }
 
+/** A #rrggbbaa colour as it looks on this background. */
+function over(colour: string, background: string): string {
+  if (!/^#[0-9a-f]{8}$/i.test(colour)) throw new Error(`not a #rrggbbaa colour: ${colour}`);
+  const part = (hex: string, i: number) => parseInt(hex.slice(i, i + 2), 16);
+  const alpha = part(colour, 7) / 255;
+  const mix = (i: number) => Math.round(part(colour, i) * alpha + part(background, i) * (1 - alpha));
+  return `#${[1, 3, 5].map((i) => mix(i).toString(16).padStart(2, "0")).join("")}`;
+}
+
 /** Where rows, and so most text and all badges, can stand. */
 const ROWS = ["--bg", "--panel", "--hover", "--selection"];
 /** Colours, the backgrounds they are used on, and the contrast they need. */
@@ -44,8 +53,8 @@ const PAIRS: [string[], string[], number][] = [
   [["--accent"], ["--meter", ...ROWS], 3],
   [["--waveform", "--waveform-playing"], ["--waveform-bg"], 3],
   [["--playhead"], ["--waveform-bg", "--waveform-playing"], 3],
-  [["--grid-bar"], ["--waveform-bg"], 3],
-  [["--grid-label"], ["--waveform-bg"], 4.5],
+  // The numbers stand in the strip above the waveform.
+  [["--grid-label"], ["--panel"], 4.5],
 ];
 
 describe("themes.css", () => {
@@ -77,13 +86,28 @@ describe("themes.css", () => {
     expect(low).toEqual([]);
   });
 
-  it.each(THEMES)("$name ranks the grid lines bar, beat, sub", ({ id }) => {
-    const [bar, beat, sub] = ["--grid-bar", "--grid-beat", "--grid-sub"].map((line) =>
-      contrast(block(id).get(line) ?? "", block(id).get("--waveform-bg") ?? ""),
-    );
-    expect(bar).toBeGreaterThan(beat);
-    expect(beat).toBeGreaterThan(sub);
-    expect(sub).toBeGreaterThan(1.2);
+  // The lines are translucent, so that they show on the waveform too and never
+  // cut it up.
+  it.each(THEMES)("$name grades the grid lines, on the waveform and beside it", ({ id }) => {
+    const theme = block(id);
+    const ratios = (on: string) => {
+      const background = theme.get(on) ?? "";
+      return ["--grid-bar", "--grid-beat", "--grid-sub"].map((line) => contrast(over(theme.get(line) ?? "", background), background));
+    };
+    for (const on of ["--waveform-bg", "--waveform", "--waveform-playing"]) {
+      const [bar, beat, sub] = ratios(on);
+      expect(bar / beat, on).toBeGreaterThan(1.15);
+      expect(beat / sub, on).toBeGreaterThan(1.1);
+      expect(sub, on).toBeGreaterThan(1.05);
+    }
+    expect(ratios("--waveform-bg")[0]).toBeGreaterThanOrEqual(3);
+    // What the lines leave of the waveform still stands out from its background.
+    for (const wave of ["--waveform", "--waveform-playing"]) {
+      for (const line of ["--grid-bar", "--grid-beat", "--grid-sub"]) {
+        const covered = over(theme.get(line) ?? "", theme.get(wave) ?? "");
+        expect(contrast(covered, theme.get("--waveform-bg") ?? ""), `${line} on ${wave}`).toBeGreaterThanOrEqual(3);
+      }
+    }
   });
 });
 
