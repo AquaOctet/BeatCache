@@ -688,10 +688,20 @@ fn load_original(path: &Path, start: &Start, repeat: bool) -> Result<(Loaded, Op
                 read = end;
             }
             let reopened = path.to_path_buf();
-            let from_start = move || Ok(Source::Original(PlaybackDecoder::open(&reopened)?));
+            let from_start = move || {
+                Ok(Source::Original(Box::new(PlaybackDecoder::open(
+                    &reopened,
+                )?)))
+            };
             let again = repeat.then(|| Box::new(from_start) as Reopen);
             let begin = (!begin.is_empty()).then_some(begin);
-            let (audio, pump) = stream(Source::Original(dec), channels, read, begin, again)?;
+            let (audio, pump) = stream(
+                Source::Original(Box::new(dec)),
+                channels,
+                read,
+                begin,
+                again,
+            )?;
             Ok((loaded(pass(total_frames), audio), Some(pump)))
         }
     }
@@ -752,7 +762,7 @@ impl Iterator for MemorySamples {
 }
 
 enum Source {
-    Original(PlaybackDecoder),
+    Original(Box<PlaybackDecoder>),
     Rendered(Box<LongRender>),
 }
 
