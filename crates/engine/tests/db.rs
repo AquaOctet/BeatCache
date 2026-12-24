@@ -439,6 +439,10 @@ fn upgrade_relists_samples_failed_by_fixed_decoder_bugs() {
         "decode error: malformed stream: riff: chunk length exceeds parent (list) chunk length",
         "decode error: malformed stream: wav: malformed fmt_pcm chunk",
         "unsupported audio format: wav: unsupported wave format",
+        "unsupported audio format: aifc: Compression type not implemented",
+        "decode error: malformed stream: mpa: invalid main_data offset",
+        "file is truncated: 92398 of 165712 frames decodable",
+        "no audio track found",
     ];
     let mut ids = Vec::new();
     for (i, reason) in reasons.iter().enumerate() {
@@ -468,13 +472,13 @@ fn upgrade_relists_samples_failed_by_fixed_decoder_bugs() {
 
     let lib = Library::open(&db_path).unwrap();
     let state = |id: SampleId| lib.get_sample(id).unwrap().unwrap();
-    for id in &ids[..3] {
+    for id in &ids[..7] {
         assert_eq!(state(*id).analysis_state, AnalysisState::Listed);
         assert_eq!(state(*id).failure_reason, None);
     }
-    // A genuinely unsupported file stays failed with its reason.
-    assert_eq!(state(ids[3]).analysis_state, AnalysisState::Failed);
-    assert_eq!(state(ids[3]).failure_reason.as_deref(), Some(reasons[3]));
+    // A file with another problem stays failed with its reason.
+    assert_eq!(state(ids[7]).analysis_state, AnalysisState::Failed);
+    assert_eq!(state(ids[7]).failure_reason.as_deref(), Some(reasons[7]));
 }
 
 #[test]

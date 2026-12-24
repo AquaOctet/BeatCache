@@ -22,6 +22,7 @@ const MIGRATIONS: &[Step] = &[
     Sql(include_str!("schema_v5_head_coverage.sql")), // when to retrain the category head
     Run(queries::discard_unusable_vectors),           // v0.1.0 could store NaN vectors
     Sql(include_str!("schema_v7_corrected_bpm.sql")), // the owner's tempo
+    Sql(include_str!("schema_v8_retry_decode_failures.sql")), // re-list fixed decode failures
 ];
 
 /// The schema version this build of the engine expects.

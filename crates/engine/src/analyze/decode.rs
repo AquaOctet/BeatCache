@@ -6,7 +6,7 @@
 //! [`PlaybackDecoder`] does the same for the preview player, in stereo.
 
 use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use rubato::{FftFixedIn, Resampler};
@@ -14,7 +14,7 @@ use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
@@ -199,6 +199,9 @@ struct FrameDecoder {
     mix: Mix,
     chunk: Vec<f32>,
     finished: bool,
+    /// Packets that could be decoded, and those that could not.
+    good: u64,
+    bad: u64,
 }
 
 enum Backend {
@@ -213,37 +216,62 @@ enum Backend {
 
 impl FrameDecoder {
     /// Opens `path` and prepares the first decodable audio track; `mix`
-    /// picks the output from the declared channel count. A WAV file symphonia refuses (bad chunk sizes, oversized `fmt ` chunks) is
-    /// retried with the tolerant raw reader; when that cannot read it
-    /// either, the original error is returned.
+    /// picks the output from the declared channel count. A WAV file that
+    /// symphonia refuses (bad chunk sizes, oversized `fmt ` chunks) or that
+    /// ends early goes to the tolerant raw reader, and MP3 inside a WAV to the
+    /// MP3 reader; when they cannot read it either, the original error is
+    /// returned.
     fn open(path: &Path, mut mix: impl FnMut(Option<usize>) -> Mix) -> Result<Self> {
-        match Self::open_symphonia(path, &mut mix) {
-            Ok(dec) => Ok(dec),
-            Err(e @ AnalyzeError::Io { .. }) => Err(e),
-            Err(e) => match RawWav::open(path) {
-                Some(raw) => Ok(Self {
-                    sample_rate: raw.sample_rate,
-                    channels: raw.channels,
-                    declared_frames: Some(raw.frames_left),
-                    mix: mix(Some(raw.channels)),
-                    backend: Backend::Raw(raw),
-                    frames_decoded: 0,
-                    chunk: Vec::new(),
-                    finished: false,
-                }),
-                None => Err(e),
-            },
-        }
-    }
-
-    fn open_symphonia(path: &Path, mix: impl FnOnce(Option<usize>) -> Mix) -> Result<Self> {
         let file = File::open(path).map_err(|source| AnalyzeError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let wav = WavData::find(path);
+        let cut = wav.as_ref().is_some_and(|wav| wav.declared > wav.len);
+        if let Some(raw) = wav.filter(|_| cut).and_then(RawWav::new) {
+            return Ok(Self::raw(raw, mix));
+        }
+        let extension = path.extension().and_then(|e| e.to_str());
+        let error = match Self::open_symphonia(Box::new(file), extension, &mut mix) {
+            Err(e) => e,
+            opened => return opened,
+        };
+        match WavData::find(path) {
+            Some(wav) if wav.tag == WAVE_FORMAT_MP3 => {
+                let mp3 = Section::new(wav.reader.into_inner(), wav.start, wav.len);
+                Self::open_symphonia(Box::new(mp3), Some("mp3"), mix).map_err(|_| error)
+            }
+            Some(wav) => RawWav::new(wav).map(|raw| Self::raw(raw, mix)).ok_or(error),
+            None if is_protected_by_ableton(path) => Err(AnalyzeError::Unsupported(
+                "protected sample from an Ableton Live Pack, which only Live can open".into(),
+            )),
+            None => Err(error),
+        }
+    }
+
+    fn raw(raw: RawWav, mut mix: impl FnMut(Option<usize>) -> Mix) -> Self {
+        Self {
+            sample_rate: raw.sample_rate,
+            channels: raw.channels,
+            declared_frames: Some(raw.frames_left),
+            mix: mix(Some(raw.channels)),
+            backend: Backend::Raw(raw),
+            frames_decoded: 0,
+            chunk: Vec::new(),
+            finished: false,
+            good: 0,
+            bad: 0,
+        }
+    }
+
+    fn open_symphonia(
+        source: Box<dyn MediaSource>,
+        extension: Option<&str>,
+        mix: impl FnOnce(Option<usize>) -> Mix,
+    ) -> Result<Self> {
+        let mss = MediaSourceStream::new(source, Default::default());
         let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if let Some(ext) = extension {
             hint.with_extension(ext);
         }
         let format_opts = FormatOptions {
@@ -282,6 +310,8 @@ impl FrameDecoder {
             mix: mix(channels),
             chunk: Vec::new(),
             finished: false,
+            good: 0,
+            bad: 0,
         })
     }
 
@@ -315,7 +345,7 @@ impl FrameDecoder {
                 Ok(p) => p,
                 Err(SymphoniaError::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
                     self.finished = true;
-                    self.check_truncation()?;
+                    self.check_end()?;
                     return Ok(None);
                 }
                 Err(SymphoniaError::ResetRequired) => {
@@ -332,11 +362,41 @@ impl FrameDecoder {
                 Ok(d) => d,
                 Err(SymphoniaError::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
                     self.finished = true;
-                    self.check_truncation()?;
+                    self.check_end()?;
                     return Ok(None);
+                }
+                // One damaged packet, often the first of an MP3 that was cut
+                // out of a longer one, is no reason to give up on the rest.
+                Err(e @ SymphoniaError::DecodeError(_)) => {
+                    self.bad += 1;
+                    // Not audio at all. The start may only look like it: the
+                    // decoder takes some kinds of silence for damage.
+                    if self.bad > MAX_BAD_START + self.good {
+                        return Err(map_symphonia(e));
+                    }
+                    // Silence in its place keeps everything after it on time.
+                    let base = decoder.codec_params().time_base;
+                    let secs = base.map_or(0.0, |base| {
+                        let time = base.calc_time(packet.dur());
+                        time.seconds as f64 + time.frac
+                    });
+                    let frames = (secs.min(1.0) * f64::from(self.sample_rate)).round() as usize;
+                    if frames == 0 {
+                        continue;
+                    }
+                    let width = if matches!(self.mix, Mix::PlayStereo) {
+                        2
+                    } else {
+                        1
+                    };
+                    self.chunk.clear();
+                    self.chunk.resize(frames * width, 0.0);
+                    self.frames_decoded += frames as u64;
+                    return Ok(Some(&self.chunk));
                 }
                 Err(e) => return Err(map_symphonia(e)),
             };
+            self.good += 1;
             let frames = decoded.frames();
             if frames == 0 {
                 continue;
@@ -355,7 +415,12 @@ impl FrameDecoder {
         }
     }
 
-    fn check_truncation(&self) -> Result<()> {
+    fn check_end(&self) -> Result<()> {
+        if self.bad > 10 + self.good / 10 {
+            let (bad, all) = (self.bad, self.bad + self.good);
+            let what = format!("{bad} of {all} parts of the file are damaged");
+            return Err(AnalyzeError::Decode(what));
+        }
         if let Some(declared) = self.declared_frames {
             // Lossy codecs pad and trim; only a clear shortfall counts as truncation.
             let tolerance = (declared / 50).max(4096);
@@ -369,6 +434,9 @@ impl FrameDecoder {
         Ok(())
     }
 }
+
+/// Damaged packets put up with before the first good one; about 13 s of MP3.
+const MAX_BAD_START: u64 = 500;
 
 /// Sample encodings the raw WAV reader understands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,9 +470,27 @@ struct RawWav {
 /// Frames converted per [`RawWav::read_chunk`] call.
 const RAW_CHUNK_FRAMES: usize = 4096;
 
-impl RawWav {
-    /// `None` when `path` is not an uncompressed WAV this reader can decode.
-    fn open(path: &Path) -> Option<Self> {
+/// The format tag of MP3 stored in a WAV file.
+const WAVE_FORMAT_MP3: u16 = 0x55;
+
+/// Where the audio of a RIFF/WAVE file is, and what its `fmt ` chunk says.
+struct WavData {
+    /// At the first byte of the audio.
+    reader: BufReader<File>,
+    tag: u16,
+    channels: usize,
+    sample_rate: u32,
+    block_align: usize,
+    bits: u16,
+    start: u64,
+    /// Bytes of audio that are there.
+    len: u64,
+    /// Bytes of audio the file claims to have.
+    declared: u64,
+}
+
+impl WavData {
+    fn find(path: &Path) -> Option<Self> {
         let file = File::open(path).ok()?;
         let file_len = file.metadata().ok()?.len();
         let mut reader = BufReader::new(file);
@@ -445,44 +531,22 @@ impl RawWav {
                 }
                 b"data" => {
                     let (tag, channels, sample_rate, block_align, bits) = fmt?;
-                    let encoding = match (tag, bits) {
-                        (1, 8) => RawEncoding::U8,
-                        (1, 16) => RawEncoding::I16,
-                        (1, 24) => RawEncoding::I24,
-                        (1, 32) => RawEncoding::I32,
-                        (3, 32) => RawEncoding::F32,
-                        (3, 64) => RawEncoding::F64,
-                        _ => return None,
-                    };
-                    let sample_bytes = usize::from(bits / 8);
-                    if channels == 0 || channels > 64 || sample_rate == 0 {
-                        return None;
-                    }
-                    let frame_bytes = if block_align >= channels * sample_bytes {
-                        block_align
-                    } else {
-                        channels * sample_bytes
-                    };
                     // A zero or overlong size means "to the end of the file".
                     let available = file_len.saturating_sub(pos);
-                    let data_len = if len == 0 {
-                        available
-                    } else {
-                        len.min(available)
-                    };
-                    let frames_left = data_len / frame_bytes as u64;
-                    if frames_left == 0 {
-                        return None;
-                    }
                     return Some(Self {
                         reader,
-                        encoding,
-                        sample_rate,
+                        tag,
                         channels,
-                        frame_bytes,
-                        frames_left,
-                        buf: Vec::new(),
-                        interleaved: Vec::new(),
+                        sample_rate,
+                        block_align,
+                        bits,
+                        start: pos,
+                        len: if len == 0 {
+                            available
+                        } else {
+                            len.min(available)
+                        },
+                        declared: len,
                     });
                 }
                 _ => {
@@ -495,6 +559,40 @@ impl RawWav {
                 }
             }
         }
+    }
+}
+
+impl RawWav {
+    /// `None` when this is not uncompressed audio this reader can decode.
+    fn new(wav: WavData) -> Option<Self> {
+        let encoding = match (wav.tag, wav.bits) {
+            (1, 8) => RawEncoding::U8,
+            (1, 16) => RawEncoding::I16,
+            (1, 24) => RawEncoding::I24,
+            (1, 32) => RawEncoding::I32,
+            (3, 32) => RawEncoding::F32,
+            (3, 64) => RawEncoding::F64,
+            _ => return None,
+        };
+        if wav.channels == 0 || wav.channels > 64 || wav.sample_rate == 0 {
+            return None;
+        }
+        let sample_bytes = usize::from(wav.bits / 8);
+        let frame_bytes = wav.block_align.max(wav.channels * sample_bytes);
+        let frames_left = wav.len / frame_bytes as u64;
+        if frames_left == 0 {
+            return None;
+        }
+        Some(Self {
+            reader: wav.reader,
+            encoding,
+            sample_rate: wav.sample_rate,
+            channels: wav.channels,
+            frame_bytes,
+            frames_left,
+            buf: Vec::new(),
+            interleaved: Vec::new(),
+        })
     }
 
     /// Fills `interleaved` with the next frames and returns how many; 0 at
@@ -538,6 +636,68 @@ impl RawWav {
         }
         Ok(frames)
     }
+}
+
+/// Part of a file, as if it were a file of its own.
+struct Section {
+    file: File,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl Section {
+    fn new(file: File, start: u64, len: u64) -> Self {
+        Self {
+            file,
+            start,
+            len,
+            pos: 0,
+        }
+    }
+}
+
+impl Read for Section {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.seek(SeekFrom::Start(self.start + self.pos))?;
+        let left = self.len.saturating_sub(self.pos);
+        let read = (&mut self.file).take(left).read(buf)?;
+        self.pos += read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for Section {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::Current(by) => self.pos.checked_add_signed(by),
+            SeekFrom::End(by) => self.len.checked_add_signed(by),
+        };
+        self.pos = pos.ok_or(ErrorKind::InvalidInput)?;
+        Ok(self.pos)
+    }
+}
+
+impl MediaSource for Section {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.len)
+    }
+}
+
+/// Whether this is an AIFF-C file in the encrypted format of Live Packs.
+fn is_protected_by_ableton(path: &Path) -> bool {
+    let mut head = Vec::new();
+    let read = File::open(path).and_then(|file| file.take(4096).read_to_end(&mut head));
+    let kind = |head: &[u8]| {
+        let at = head.windows(4).position(|name| name == b"COMM")?;
+        head.get(at + 26..at + 30).map(|kind| kind == b"able")
+    };
+    read.is_ok() && head.get(8..12) == Some(b"AIFC") && kind(&head) == Some(true)
 }
 
 fn map_symphonia(e: SymphoniaError) -> AnalyzeError {

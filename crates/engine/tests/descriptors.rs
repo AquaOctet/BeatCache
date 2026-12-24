@@ -2,7 +2,7 @@
 
 mod fixtures;
 
-use engine::analyze::{analyze_descriptors, decode_mono, AnalyzeError, Descriptors};
+use engine::analyze::{analyze_descriptors, decode_mono, AnalyzeError, Descriptors, MonoDecoder};
 use fixtures::{expected, fixtures, LOOPS};
 
 fn analyze(name: &str) -> Descriptors {
@@ -214,17 +214,17 @@ fn non_44k_source_is_resampled_for_descriptors() {
 }
 
 #[test]
-fn truncated_wav_is_an_error_not_a_panic() {
+fn a_wav_that_ends_early_is_analyzed_as_far_as_it_goes() {
     let path = fixtures().path("truncated.wav");
-    let res = std::panic::catch_unwind(|| analyze_descriptors(&path));
-    let res = res.expect("analyze_descriptors panicked on a truncated WAV");
-    match res {
-        Err(AnalyzeError::Truncated { .. }) | Err(AnalyzeError::Decode(_)) => {}
-        Err(other) => panic!("unexpected error kind: {other:?}"),
-        Ok(d) => panic!("truncated WAV analyzed successfully: {d:?}"),
-    }
-    let res = std::panic::catch_unwind(|| decode_mono(&path, None));
-    assert!(res.expect("decode_mono panicked").is_err());
+    let whole = analyze("tone_minus14.wav");
+    let part = analyze("truncated.wav");
+    let share = part.duration_secs / whole.duration_secs;
+    assert!((share - 0.4).abs() < 0.01, "{share}");
+    assert!((part.loudness_lufs.unwrap() - whole.loudness_lufs.unwrap()).abs() < 0.5);
+    // The waveform and the start point go by the declared length.
+    let declared = MonoDecoder::open(&path).unwrap().declared_frames().unwrap();
+    let frames = decode_mono(&path, None).unwrap().samples.len() as u64;
+    assert_eq!(declared, frames);
 }
 
 #[test]

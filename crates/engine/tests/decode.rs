@@ -170,3 +170,72 @@ fn resample_accepts_lengths_that_are_exact_chunk_multiples() {
         assert!(resample(&input, 48_000, 16_000).is_ok(), "len {len}");
     }
 }
+
+/// Silent MP3 frames, 128 kbit/s at 44.1 kHz in stereo, 1152 samples each.
+/// Those in `damaged` cannot be decoded: the first needs data from a frame
+/// before it, the others are mono.
+fn mp3(frames: usize, damaged: impl Fn(usize) -> bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..frames {
+        let mut frame = [0u8; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+        if damaged(i) && i > 0 {
+            frame[3] = 0xc0;
+        } else if damaged(i) {
+            // main_data_begin is 200 and the first part2_3_length 4000.
+            frame[4..8].copy_from_slice(&[0b0110_0100, 0, 0b0000_1111, 0b1010_0000]);
+        }
+        out.extend_from_slice(&frame);
+    }
+    out
+}
+
+fn secs(path: &Path) -> f64 {
+    decode_mono(path, None).expect("decodes").duration_secs
+}
+
+#[test]
+fn mp3_inside_a_wav_file_decodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mp3 = mp3(100, |_| false);
+    let plain = secs(&write(dir.path(), "plain.mp3", &mp3));
+    assert!((plain - 2.6).abs() < 0.1, "{plain}");
+    let mut wav = wav_bytes(0x55, 2, 44_100, 0, 14, &mp3, None);
+    // What follows the audio is not part of it.
+    wav.extend_from_slice(b"LIST\x04\x00\x00\x00INFO");
+    let inside = secs(&write(dir.path(), "mp3.wav", &wav));
+    assert!((inside - plain).abs() < 0.03, "{inside} instead of {plain}");
+    // One that ends early plays as far as it goes.
+    let part = secs(&write(dir.path(), "part.wav", &wav[..wav.len() / 2]));
+    assert!((part - plain / 2.0).abs() < 0.1, "{part}");
+}
+
+#[test]
+fn single_damaged_mp3_frames_become_silence() {
+    let dir = tempfile::tempdir().unwrap();
+    let whole = secs(&write(dir.path(), "whole.mp3", &mp3(100, |_| false)));
+    let bytes = mp3(100, |i| i == 0 || i == 50);
+    let some = secs(&write(dir.path(), "some.mp3", &bytes));
+    assert!((some - whole).abs() < 0.03, "{some} instead of {whole}");
+}
+
+#[test]
+fn an_mp3_that_is_mostly_damaged_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "noise.mp3", &mp3(100, |i| i % 2 == 0));
+    let error = decode_mono(&path, None).unwrap_err();
+    assert!(matches!(error, AnalyzeError::Decode(_)), "{error}");
+}
+
+#[test]
+fn a_protected_ableton_sample_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut aifc = b"FORM\0\0\0\x60AIFCFVER\0\0\0\x04\xa2\x80\x51\x40COMM\0\0\0\x26".to_vec();
+    aifc.extend_from_slice(
+        b"\0\x02\0\0\0\x10\0\x10\x40\x0e\xac\x44\0\0\0\0\0\0able\x0fAbleton Content",
+    );
+    aifc.extend_from_slice(b"SSND\0\0\0\x18\0\0\0\0\0\0\0\0aaaaaaaaaaaaaaaa");
+    let path = write(dir.path(), "live.aif", &aifc);
+    let error = decode_mono(&path, None).unwrap_err().to_string();
+    assert!(error.contains("Ableton Live Pack"), "{error}");
+}
