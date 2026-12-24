@@ -42,7 +42,7 @@ Embedding models under `crates/engine/models/*.onnx` are stored in git LFS.
 
 Prerequisites on both platforms:
 
-- Rust 1.88 or newer via [rustup](https://rustup.rs)
+- Rust via [rustup](https://rustup.rs), which picks the version in `rust-toolchain.toml`
 - Node 22 (for example via [nvm](https://github.com/nvm-sh/nvm))
 - [pnpm](https://pnpm.io) (`corepack enable` or `npm i -g pnpm`)
 - git LFS (`git lfs install`)

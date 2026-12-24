@@ -1,0 +1,4 @@
+# The same version as in scripts/linux/Dockerfile and .gitlab-ci.yml.
+[toolchain]
+channel = "1.89.0"
+components = ["rustfmt", "clippy"]
