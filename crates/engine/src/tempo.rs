@@ -114,15 +114,20 @@ fn numbers(text: &str) -> Vec<Number> {
 }
 
 /// The tempo that a dragged loop was given, from the end of its file name:
-/// `[128 BPM].wav`, or `[128 BPM] 2.wav` where that was taken.
+/// `[128 BPM].wav`, also after the endings that this app and others give a
+/// copy, as in `[128 BPM] 2.wav`, `[128 BPM]-1.wav` or `[128 BPM] copy (3).wav`.
 fn given(name: &str) -> Option<f64> {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-    let unnumbered = stem.trim_end_matches(|c: char| c.is_ascii_digit());
-    let marked = match unnumbered.strip_suffix(' ') {
-        Some(rest) if unnumbered.len() < stem.len() => rest,
-        _ => stem,
-    };
-    let (_, bpm) = marked.strip_suffix(" BPM]")?.rsplit_once('[')?;
+    let (marked, ending) = stem.rsplit_once(" BPM]")?;
+    let is_copy = ending
+        .to_ascii_lowercase()
+        .replacen("copy", "", 1)
+        .chars()
+        .all(|c| c.is_ascii_digit() || " -_()".contains(c));
+    if !is_copy {
+        return None;
+    }
+    let (_, bpm) = marked.rsplit_once('[')?;
     let [Number {
         start: 0,
         end,
@@ -219,6 +224,11 @@ mod tests {
             ("Break 130bpm [128 BPM].wav", 128.0),
             ("Break 130bpm [92.55 BPM].wav", 92.55),
             ("Break 130bpm [128 BPM] 2.wav", 128.0),
+            ("Break 130bpm [128 BPM]-1.wav", 128.0),
+            ("Break 130bpm [128 BPM]_1.wav", 128.0),
+            ("Break 130bpm [128 BPM] (1).wav", 128.0),
+            ("Break 130bpm [128 BPM] copy.wav", 128.0),
+            ("Break 130bpm [128 BPM] Copy 2.wav", 128.0),
             ("a 90 bpm/Break_130_BPM [128 BPM] 12.WAV", 128.0),
             // Dragged, and dragged again from where the DAW put it.
             ("Break 130bpm [128 BPM] [100 BPM].wav", 100.0),

@@ -1472,6 +1472,10 @@ describe("loops at the project's tempo", () => {
     expect(window.getSelection()?.rangeCount).toBe(0);
     release();
     expect(root).not.toHaveClass("dragging-out");
+    // The release after a native drag may never arrive.
+    dragOut(pressed);
+    fireEvent.pointerMove(window, { buttons: 0 });
+    expect(root).not.toHaveClass("dragging-out");
   });
 
   it("says when loops were left out or not ready", async () => {

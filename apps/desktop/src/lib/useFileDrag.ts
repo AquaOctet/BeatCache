@@ -50,6 +50,8 @@ export function useFileDrag(onDrag: OnDrag) {
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
+      // The native drag may have kept the release to itself.
+      if ((e.buttons & 1) === 0) markText(true);
       const p = pending.current;
       if (!p) return;
       if ((e.buttons & 1) === 0) {
