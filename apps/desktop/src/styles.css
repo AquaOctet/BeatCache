@@ -764,6 +764,17 @@ h3 {
 .tempo-source {
   white-space: pre;
 }
+.tempo-reset {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+}
+.tempo-reset:hover {
+  color: var(--accent);
+}
 .player-controls {
   display: flex;
   align-items: center;
@@ -874,9 +885,13 @@ h3 {
   }
   .player-controls {
     flex-basis: 100%;
+    flex-wrap: wrap;
   }
 }
-@container (max-width: 800px) {
+@container (max-width: 1080px) {
+  .quantize-controls .grid-select {
+    max-width: 66px;
+  }
   .player-controls {
     gap: 6px;
     font-size: 12px;

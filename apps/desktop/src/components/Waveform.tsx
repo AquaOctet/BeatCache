@@ -334,16 +334,11 @@ export default function Waveform({
               </span>
             )}
             <Info duration={duration} bars={bars} tempo={tempo} />
-            {note}
-          </span>
-        </div>
-        <div className="player-controls">
-          <span className="control-group timing-controls">
-            {/* Left of the others, which must not move under the pointer. */}
+            {/* Not among the controls, which must not move under the pointer. */}
             {tempo?.source === "you" && (
               <button
                 type="button"
-                className="mini"
+                className="tempo-reset"
                 aria-label="Reset tempo"
                 title="Back to the automatic tempo"
                 onClick={(e) => {
@@ -355,6 +350,11 @@ export default function Waveform({
                 Reset
               </button>
             )}
+            {note}
+          </span>
+        </div>
+        <div className="player-controls">
+          <span className="control-group timing-controls">
             <span className="tempo-buttons">
               {tempoButton("÷2", "Halve tempo", 0.5, halveRef)}
               <BpmField

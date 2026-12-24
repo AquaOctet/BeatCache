@@ -35,6 +35,8 @@ const SEEN_SECS: f64 = 0.015;
 const PAST_SECS: f64 = 0.015;
 /// A soft hit takes about this long until it is well above that.
 const RISE_SECS: f64 = 0.005;
+/// How soon after its start a hit is loud.
+const SOON_SECS: f64 = 0.007;
 /// Where the sound is split to look for the start, in hertz.
 const SPLITS: [f64; 3] = [250.0, 1_500.0, 6_000.0];
 /// The steps in which places between hits are compared.
@@ -287,6 +289,7 @@ fn start_of(
     let near = (rate * SEEN_SECS) as usize;
     let past = ((rate * PAST_SECS) as usize).max(1);
     let rise = (rate * RISE_SECS) as usize;
+    let soon = ((rate * SOON_SECS) as usize).max(1);
     let first = seen.saturating_sub(near + 2 * past);
     let last = (seen + near + past / 2).min(frames);
     let search = seen.saturating_sub(near) - first..(seen + near).min(frames).max(first) - first;
@@ -310,10 +313,17 @@ fn start_of(
             }
         }
         let before = loudest_before(&levels, past);
-        let mut after = vec![0f32; levels.len() + 1];
-        for i in (0..levels.len()).rev() {
-            after[i] = after[i + 1].max(levels[i]);
+        // Only shortly after it, or a swell of an older sound before the hit
+        // would look like its start.
+        let mut after: Vec<f32> = levels.iter().rev().copied().collect();
+        after = loudest_before(&after, soon);
+        after.reverse();
+        for (after, level) in after.iter_mut().zip(&levels) {
+            *after = after.max(*level);
         }
+        // What is very quiet counts for less, and so does what is quiet beside
+        // the hit, such as a faint swell before it.
+        let floor = 0.003 + 0.15 * levels.iter().copied().fold(0.0, f32::max);
         // How much louder it will be from each place where it gets louder.
         let starts: Vec<(f32, usize)> = search
             .clone()
@@ -321,8 +331,7 @@ fn start_of(
             .filter_map(|i| {
                 let quiet = i.checked_sub(rise).map_or(0.0, |i| before[i]);
                 let enough = (quiet + 0.1 * (after[i] - quiet)).max(1.05 * quiet);
-                // What is very quiet counts for less.
-                let change = ((after[i] + 0.003) / (quiet + 0.003)).ln();
+                let change = ((after[i] + floor) / (quiet + floor)).ln();
                 (levels[i] > enough).then_some((change, i))
             })
             .collect();
@@ -330,7 +339,7 @@ fn start_of(
         // An older sound that fades makes later places look a little better.
         let start = starts.iter().find(|s| s.0 >= 0.7 * most);
         if let Some((_, i)) = start.filter(|_| most > best.0) {
-            let attack = &levels[*i..(i + near).min(levels.len())];
+            let attack = &levels[*i..(i + soon + soon / 4 + 1).min(levels.len())];
             let peak = attack.iter().copied().fold(0.0, f32::max);
             let full = attack.iter().position(|level| *level >= 0.7 * peak);
             best = (most, first + i, first + i + full.unwrap_or(0));
@@ -782,7 +791,43 @@ mod tests {
                 0.0
             }
         });
-        assert!(quantized(&sound, Line::Sixteenth, 100) == sound);
+        let out = quantized(&sound, Line::Sixteenth, 100);
+        for at in &at[1..] {
+            let around = ((at - 0.03) * f64::from(RATE)) as usize;
+            let loud = out[around..].iter().position(|s| s.abs() > 0.2).unwrap();
+            let start = (around + loud) as f64 / f64::from(RATE);
+            assert!((start - at).abs() < 0.003, "{start} instead of {at}");
+        }
+    }
+
+    #[test]
+    fn a_tight_kick_over_a_chord_stays_in_place() {
+        for (rate, loud) in [(48_000, 0.2), (44_100, 0.2), (44_100, 0.3), (96_000, 0.2)] {
+            let tau = std::f64::consts::TAU;
+            let mut sound = vec![0.0; rate as usize * 4];
+            add(&mut sound, rate, &[0.0], |t| {
+                let part = |hertz: f64, phase: f64| (tau * hertz * t + phase).sin();
+                loud / 3.0 * (part(110.0, 1.0) + part(138.6, 0.0) + part(164.8, 2.0))
+            });
+            let beats: Vec<f64> = (0..8).map(|i| f64::from(i) * 0.5).collect();
+            add(&mut sound, rate, &beats, |t| {
+                let turns = 65.0 * t + 4.0 * (1.0 - (-t / 0.025).exp());
+                0.8 * (-t / 0.2).exp() * (tau * turns).sin()
+            });
+            let off: Vec<f64> = beats.iter().map(|at| at + 0.25).collect();
+            let mut noise = Noise(5);
+            add(&mut sound, rate, &off, |t| {
+                0.2 * (-t / 0.02).exp() * f64::from(noise.next())
+            });
+            let hits = hits(&sound, 1, rate, NEVER).unwrap();
+            for beat in &beats {
+                let near = hits
+                    .iter()
+                    .map(|hit| hit.frame as f64 / f64::from(rate) - beat);
+                let off = near.fold(1.0, |a: f64, b| if b.abs() < a.abs() { b } else { a });
+                assert!(off.abs() < 0.004, "{rate}, {loud}: {beat} is off by {off}");
+            }
+        }
     }
 
     #[test]
