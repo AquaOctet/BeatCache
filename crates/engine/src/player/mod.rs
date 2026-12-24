@@ -263,6 +263,11 @@ impl Player {
         }
     }
 
+    /// Ends [`prepare`](Self::prepare), as [`stop`](Self::stop) does.
+    pub fn cancel_prepare(&self) {
+        self.prepared.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// The rendered loops, which files are made from.
     pub fn renders(&self) -> &Renders {
         &self.renders
@@ -270,6 +275,7 @@ impl Player {
 
     /// Silences the current voice and cancels any load in flight.
     pub fn stop(&self) -> Result<()> {
+        self.cancel_prepare();
         let (reply, rx) = mpsc::channel();
         self.send(Command::Stop { reply })?;
         rx.recv().map_err(|_| PlayerError::Disconnected)
@@ -311,14 +317,22 @@ struct Position {
     next: Arc<AtomicU64>,
     channels: u64,
     pass: Pass,
+    repeat: bool,
 }
 
 impl Position {
+    /// Whether the last sample has been taken, though it may not have been
+    /// heard yet.
+    fn has_ended(&self) -> bool {
+        let frame = self.next.load(Ordering::Relaxed) / self.channels;
+        !self.repeat && self.pass.frames.is_some_and(|frames| frame >= frames)
+    }
+
     /// As a fraction of the file.
     fn fraction(&self) -> f64 {
         let frame = self.next.load(Ordering::Relaxed) / self.channels;
         let frame = match self.pass.frames {
-            Some(frames) if frames > 0 => frame % frames,
+            Some(frames) if frames > 0 && self.repeat => frame % frames,
             _ => frame,
         };
         self.pass.fraction(frame)
@@ -379,6 +393,7 @@ impl Loaded {
             next: Arc::clone(&next),
             channels,
             pass: self.pass,
+            repeat: self.repeat,
         };
         let (mode, samples, total_frames): (_, SampleIter, _) = match self.audio {
             Audio::Memory(samples, start) => {
@@ -452,7 +467,7 @@ fn audio_loop(
                         // What is about to start counts before what still plays.
                         let start = match (&loading, playing) {
                             (Some(l), _) if l.path == path => Some(l.start.clone()),
-                            (None, Some(p)) if p.path == path => {
+                            (None, Some(p)) if p.path == path && !p.position.has_ended() => {
                                 Some(Start::From(p.position.clone()))
                             }
                             _ => None,
@@ -491,7 +506,8 @@ fn audio_loop(
                 }
                 let start = loading.take().map(|l| l.start);
                 // It was to go on from a voice that has ended meanwhile.
-                if matches!(start, Some(Start::From(_))) && !output.is_playing() {
+                let ended = |from: &Position| !output.is_playing() || from.has_ended();
+                if matches!(&start, Some(Start::From(from)) if ended(from)) {
                     let _ = reply.send(Ok(None));
                     continue;
                 }

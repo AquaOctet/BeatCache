@@ -41,6 +41,11 @@ const CHUNK: usize = 4096;
 /// Most frames of the other end of a loop that the resampler sees before the
 /// first one.
 const MAX_LEAD: usize = 1024;
+/// Frames among which a start in the middle looks for one to feed from.
+const START_CHOICE: u64 = 4096;
+/// Frame n of the resampler's output lies at (n + 1) / ratio - EARLY in its
+/// input.
+const EARLY: f64 = 1.0 - 1.0 / STEPS as f64;
 
 /// Bytes of rendered loops kept in memory.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -196,6 +201,9 @@ impl Render {
 struct Resampling {
     /// `None` when the speed stays the same.
     inner: Option<SincFixedIn<f32>>,
+    ratio: f64,
+    /// How far behind its exact place each frame of the result is.
+    shift: f64,
     channels: usize,
     input: Vec<Vec<f32>>,
     output: Vec<Vec<f32>>,
@@ -221,6 +229,8 @@ impl Resampling {
         };
         let mut new = Self {
             inner: None,
+            ratio: plan.ratio,
+            shift: 0.0,
             channels,
             input: Vec::new(),
             output: Vec::new(),
@@ -247,23 +257,44 @@ impl Resampling {
             channels,
         )
         .map_err(|e| AnalyzeError::Decode(format!("resampler: {e}")))?;
-        // Frame n of the resampler's output lies at (n + 1) / ratio - EARLY in
-        // its input. Of the possible leads this takes the one after which a
-        // frame falls almost exactly on the start of the loop.
-        const EARLY: f64 = 1.0 - 1.0 / STEPS as f64;
+        // Of the possible leads this takes the one after which a frame falls
+        // almost exactly on the start of the loop.
         let frames_before = |lead: usize| (lead as f64 + EARLY) * plan.ratio;
-        let miss = |lead: &usize| {
-            let frames = frames_before(*lead);
-            (frames - frames.round()).abs()
-        };
+        let miss = |lead: &usize| from_whole(frames_before(*lead));
         new.lead = (TAPS..=MAX_LEAD)
             .min_by(|a, b| miss(a).total_cmp(&miss(b)))
             .unwrap_or(TAPS);
-        new.skip = (frames_before(new.lead).round() as u64).saturating_sub(1);
+        let before = frames_before(new.lead);
+        new.shift = before.round() - before;
+        new.skip = (before.round() as u64).saturating_sub(1);
         new.input = vec![Vec::with_capacity(CHUNK); channels];
         new.output = inner.output_buffer_allocate(true);
         new.inner = Some(inner);
         Ok(new)
+    }
+
+    /// Prepares a start at frame `first` of the file, or a little after it
+    /// when the file has been read up to `read` already. Gives the frame to
+    /// feed from: the one after which the result has the same frames as from
+    /// the beginning, not some between them.
+    fn start_at(&mut self, first: u64, read: u64) -> u64 {
+        if self.inner.is_none() {
+            let from = first.max(read);
+            self.at = from.min(self.frames);
+            return from;
+        }
+        let before = START_CHOICE + self.lead as u64;
+        let low = first.saturating_sub(before).max(read);
+        let first = first.max(low + before);
+        // The frame of the result just before the first one put out.
+        let previous = |from: u64| (from as f64 - EARLY) * self.ratio - self.shift;
+        let from = (low..=low + START_CHOICE)
+            .min_by(|a, b| from_whole(previous(*a)).total_cmp(&from_whole(previous(*b))))
+            .unwrap_or(low);
+        let at = (first as f64 * self.ratio).round();
+        self.skip = (at - previous(from).round()) as u64 - 1;
+        self.at = (at as u64).min(self.frames);
+        from
     }
 
     fn is_done(&self) -> bool {
@@ -337,6 +368,10 @@ impl Resampling {
         }
         Ok(())
     }
+}
+
+fn from_whole(x: f64) -> f64 {
+    (x - x.round()).abs()
 }
 
 /// Renders one channel of a loop held in memory. Its end leads into its start,
@@ -485,9 +520,9 @@ impl LongRender {
         let mut resampling = Resampling::new(&plan, long.frames, long.sample_rate, width)?;
         let mut dec = PlaybackDecoder::open(&long.path)?;
         let mut chunk = Vec::new();
-        let lead = resampling.lead as u64;
+        let before = resampling.lead as u64 + START_CHOICE;
         let first = || (start() * long.frames as f64) as u64;
-        if first() <= lead {
+        if first() <= before {
             if plan.cut {
                 resampling.feed(&vec![0.0; resampling.lead * width], &mut chunk)?;
             } else {
@@ -499,21 +534,22 @@ impl LongRender {
             resampling.at = at;
         } else {
             let mut read = 0;
+            let mut from = None;
             resampling.at = plan.frames;
             while let Some(frames) = dec.next_chunk()? {
                 if is_cancelled() {
                     return Err(PlayerError::Cancelled);
                 }
-                let from = first().saturating_sub(lead);
-                let count = (frames.len() / width) as u64;
-                if read + count > from {
-                    let from = from.max(read);
+                let end = read + (frames.len() / width) as u64;
+                if from.is_none() && end > first().saturating_sub(before) {
+                    from = Some(resampling.start_at(first(), read));
+                }
+                if let Some(from) = from.filter(|from| *from < end) {
                     let rest = &frames[(from - read) as usize * width..];
-                    resampling.at = ((from + lead) as f64 * plan.ratio) as u64;
                     resampling.feed(rest, &mut chunk)?;
                     break;
                 }
-                read += count;
+                read = end;
             }
         }
         Ok(Self {

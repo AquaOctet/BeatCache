@@ -347,6 +347,78 @@ fn long_loops_are_streamed_and_repeat_without_a_gap() {
 }
 
 #[test]
+fn a_long_loop_started_in_the_middle_has_the_frames_of_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.wav");
+    let frames = bars(16.0, 120.0);
+    write_wav(&path, 1, frames, |i, _| {
+        0.5 * (i as f32 % 44.1 / 44.1 * std::f32::consts::TAU).sin()
+    });
+    for project in [125.0, 113.7, 97.31, 120.0] {
+        let (player, probe) = null_player();
+        let repitch = Repitch::new(120.0, project).unwrap();
+        let file = drag(&player, &dir.path().join("Out"), &path, repitch);
+        let (_, samples) = read_wav(&file);
+        for start in [0.0, 0.001, 0.1234, 0.5, 0.876, 0.999] {
+            let started = player.play_as(&path, start, heard(120.0, project, true));
+            let at = started.unwrap().unwrap().at;
+            let case = format!("{start} at {project}");
+            assert!((at - start).abs() < 1e-5, "{case}: {at}");
+            let first = (at * samples.len() as f64).round() as usize;
+            let off = probe
+                .pull(1500)
+                .iter()
+                .zip(samples.iter().cycle().skip(first))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(off < 1e-4, "{case}: off by {off}");
+        }
+    }
+}
+
+#[test]
+fn a_change_after_the_end_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let short = dir.path().join("loop.wav");
+    let longer = dir.path().join("cut.wav");
+    write_wav(&short, 2, bars(1.0, 120.0), hits(120.0));
+    write_wav(&longer, 2, bars(1.0, 120.0) + 400, hits(120.0));
+    for path in [&short, &longer] {
+        for before in [Heard::default(), heard(120.0, 100.0, false)] {
+            // The null output still counts as playing, like a device that has
+            // taken the last samples but not played them yet.
+            let (player, probe) = null_player();
+            player.play_as(path, 0.5, before).unwrap();
+            probe.pull(usize::MAX);
+            for repeat in [true, false] {
+                let change = player.change(path, heard(120.0, 110.0, repeat));
+                assert_eq!(change.unwrap(), None);
+            }
+            assert_eq!(probe.snapshot().plays.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn preparing_ends_when_it_is_not_needed_any_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.wav");
+    write_wav(&path, 2, bars(60.0, 120.0), |_, _| 0.1);
+    let repitch = Repitch::new(120.0, 125.0).unwrap();
+    let ends: [fn(&Player); 2] = [|p| p.stop().unwrap(), Player::cancel_prepare];
+    for end in ends {
+        let (player, _) = null_player();
+        std::thread::scope(|scope| {
+            let work = scope.spawn(|| player.prepare(&path, &repitch));
+            std::thread::sleep(Duration::from_millis(20));
+            end(&player);
+            work.join().unwrap().unwrap();
+        });
+        assert_eq!(player.renders().bytes(), 0, "it ran to the end");
+    }
+}
+
+#[test]
 fn a_change_goes_on_from_the_same_musical_position() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("loop.wav");
