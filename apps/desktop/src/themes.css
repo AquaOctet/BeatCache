@@ -80,38 +80,178 @@
   --grid-label: #bfae9c;
 }
 
-/* Mid grey like many DAWs: black ink, yellow selection. */
-:root[data-theme="grey"] {
-  color-scheme: light;
-  --bg: #b9b9b9;
-  --panel: #a9a9a9;
-  --raised: #c8c8c8;
-  --field: #d6d6d6;
-  --notice: #d3c9a8;
-  --hover: #c4c4c4;
-  --selection: #ecd07f;
-  --meter: #d0d0d0;
-  --border: #8a8a8a;
-  --control-border: #4f4f4f;
-  --fg: #111111;
-  --muted: #2f2f2f;
-  --accent: #262626;
-  --on-accent: #ffcf5c;
-  --focus: #0a3a6b;
-  --danger: #7a0f0f;
-  --warning: #523300;
-  --ok: #0f4420;
-  --badge-uncertain: #4b1a78;
-  --badge-missing: #363636;
-  --badge-loop: #1b3d57;
-  --waveform-bg: #cfcfcf;
-  --waveform: #4a4a4a;
-  --waveform-playing: #b84a00;
-  --playhead: #000000;
-  --grid-bar: #00000085;
-  --grid-beat: #00000047;
-  --grid-sub: #00000021;
-  --grid-label: #3a3a3a;
+/* Dusk: greyed purple, lavender accent, soft contrast for long evenings. */
+:root[data-theme="violet"] {
+  color-scheme: dark;
+  --bg: #1f1c28;
+  --panel: #272332;
+  --raised: #353044;
+  --field: #191621;
+  --notice: #392f4e;
+  --hover: #2c2839;
+  --selection: #453a66;
+  --meter: #443d57;
+  --border: #3b354b;
+  --control-border: #978db0;
+  --fg: #e6e1ee;
+  --muted: #b3a9c4;
+  --accent: #c0a8f5;
+  --on-accent: #1c1230;
+  --focus: #e3d6ff;
+  --danger: #ff9a9a;
+  --warning: #e3bf73;
+  --ok: #9ccf9f;
+  --badge-uncertain: #f0a8d0;
+  --badge-missing: #b5adc3;
+  --badge-loop: #a9bfe6;
+  --waveform-bg: #16131d;
+  --waveform: #9187a6;
+  --waveform-playing: #8565cf;
+  --playhead: #ffffff;
+  --grid-bar: #f0eaff75;
+  --grid-beat: #f0eaff42;
+  --grid-sub: #f0eaff21;
+  --grid-label: #b3a9c4;
+}
+
+/* After the VS Code theme Radical, Copyright 2018 Dan Hedgecock, ISC licence:
+   see THIRD-PARTY-NOTICES.md. Almost black purple-blue, hot pink, mint and
+   yellow. Differs where the original is too faint to read here: text is
+   lighter, and text on pink is dark. */
+:root[data-theme="radical"] {
+  color-scheme: dark;
+  --bg: #141322;
+  --panel: #12111f;
+  --raised: #1a1b46;
+  --field: #1c1a30;
+  --notice: #2a2350;
+  --hover: #231b3d;
+  --selection: #3e1b35;
+  --meter: #242560;
+  --border: #242560;
+  --control-border: #7c84b8;
+  --fg: #b4dae9;
+  --muted: #90b0b3;
+  --accent: #ff428e;
+  --on-accent: #141322;
+  --focus: #a8ffef;
+  --danger: #fd7052;
+  --warning: #ffd000;
+  --ok: #a3ff57;
+  --badge-uncertain: #d9a3e0;
+  --badge-missing: #94b4c4;
+  --badge-loop: #a8ffef;
+  --waveform-bg: #100f1a;
+  --waveform: #7d77ff;
+  --waveform-playing: #e02585;
+  --playhead: #eafefa;
+  --grid-bar: #d0fff475;
+  --grid-beat: #d0fff442;
+  --grid-sub: #d0fff421;
+  --grid-label: #90b0b3;
+}
+
+/* Night blue: deep navy and a clear sky-blue accent, for dark rooms. */
+:root[data-theme="night"] {
+  color-scheme: dark;
+  --bg: #0c1628;
+  --panel: #111e35;
+  --raised: #1e2f4e;
+  --field: #091120;
+  --notice: #1b3152;
+  --hover: #182844;
+  --selection: #1f4175;
+  --meter: #2a3f63;
+  --border: #253858;
+  --control-border: #7b95c0;
+  --fg: #dfe8f5;
+  --muted: #9fb3d0;
+  --accent: #86b9ff;
+  --on-accent: #06152b;
+  --focus: #ffd98a;
+  --danger: #ff9696;
+  --warning: #edc065;
+  --ok: #84d3a4;
+  --badge-uncertain: #cbb5f8;
+  --badge-missing: #a8b8cf;
+  --badge-loop: #8fd0e6;
+  --waveform-bg: #070e1b;
+  --waveform: #7f95b8;
+  --waveform-playing: #3576e0;
+  --playhead: #ffffff;
+  --grid-bar: #e4eeff75;
+  --grid-beat: #e4eeff42;
+  --grid-sub: #e4eeff21;
+  --grid-label: #9fb3d0;
+}
+
+/* Forest: moss-dark green with a leaf-green accent; easy on tired eyes. */
+:root[data-theme="forest"] {
+  color-scheme: dark;
+  --bg: #141c15;
+  --panel: #1a241b;
+  --raised: #27352a;
+  --field: #101711;
+  --notice: #2b3a22;
+  --hover: #212d22;
+  --selection: #2b4a28;
+  --meter: #344536;
+  --border: #2d3b2f;
+  --control-border: #829e8b;
+  --fg: #e3ebdf;
+  --muted: #a6b8a3;
+  --accent: #9fdc74;
+  --on-accent: #0e1c08;
+  --focus: #ddf5b0;
+  --danger: #ff9a86;
+  --warning: #ecc562;
+  --ok: #8bd6a6;
+  --badge-uncertain: #d6b7ee;
+  --badge-missing: #abb9a9;
+  --badge-loop: #93cfcb;
+  --waveform-bg: #0e140f;
+  --waveform: #879c86;
+  --waveform-playing: #48953a;
+  --playhead: #fbfff8;
+  --grid-bar: #effbe975;
+  --grid-beat: #effbe942;
+  --grid-sub: #effbe921;
+  --grid-label: #a6b8a3;
+}
+
+/* True black with white lines and yellow marks, for the best legibility. The
+   test asks for 7:1 for all its text. */
+:root[data-theme="contrast"] {
+  color-scheme: dark;
+  --bg: #000000;
+  --panel: #000000;
+  --raised: #1a1a1a;
+  --field: #000000;
+  --notice: #2b2300;
+  --hover: #262626;
+  --selection: #00357a;
+  --meter: #3d3d3d;
+  --border: #8f8f8f;
+  --control-border: #d0d0d0;
+  --fg: #ffffff;
+  --muted: #d9d9d9;
+  --accent: #ffe14a;
+  --on-accent: #000000;
+  --focus: #ffffff;
+  --danger: #ffb8b0;
+  --warning: #ffcb6b;
+  --ok: #8ff0ad;
+  --badge-uncertain: #e6ccff;
+  --badge-missing: #d9d9d9;
+  --badge-loop: #a6e3ff;
+  --waveform-bg: #000000;
+  --waveform: #b8b8b8;
+  --waveform-playing: #b55d00;
+  --playhead: #ffffff;
+  --grid-bar: #ffffff8c;
+  --grid-beat: #ffffff57;
+  --grid-sub: #ffffff2e;
+  --grid-label: #ffffff;
 }
 
 /* Paper white with a deep teal accent, for bright rooms. */
@@ -146,4 +286,72 @@
   --grid-beat: #0b1a2042;
   --grid-sub: #0b1a201f;
   --grid-label: #4a575b;
+}
+
+/* Warm paper with sepia ink and a rust accent; gentler than white by day. */
+:root[data-theme="paper"] {
+  color-scheme: light;
+  --bg: #f6eedd;
+  --panel: #ebe0ca;
+  --raised: #fbf6ea;
+  --field: #fdf9ef;
+  --notice: #f2dfb8;
+  --hover: #ece1cb;
+  --selection: #ecca94;
+  --meter: #d5c5a6;
+  --border: #cdbd9e;
+  --control-border: #7c6a50;
+  --fg: #2b2015;
+  --muted: #5a4936;
+  --accent: #86390b;
+  --on-accent: #fff8ea;
+  --focus: #1d4a86;
+  --danger: #98103f;
+  --warning: #654300;
+  --ok: #2c5320;
+  --badge-uncertain: #653085;
+  --badge-missing: #5a4936;
+  --badge-loop: #27506a;
+  --waveform-bg: #fbf5e7;
+  --waveform: #7f6c55;
+  --waveform-playing: #c4531a;
+  --playhead: #1a0f06;
+  --grid-bar: #2b1a0a80;
+  --grid-beat: #2b1a0a42;
+  --grid-sub: #2b1a0a1f;
+  --grid-label: #5a4936;
+}
+
+/* Mid grey like many DAWs: black ink, yellow selection. */
+:root[data-theme="grey"] {
+  color-scheme: light;
+  --bg: #b9b9b9;
+  --panel: #a9a9a9;
+  --raised: #c8c8c8;
+  --field: #d6d6d6;
+  --notice: #d3c9a8;
+  --hover: #c4c4c4;
+  --selection: #ecd07f;
+  --meter: #d0d0d0;
+  --border: #8a8a8a;
+  --control-border: #4f4f4f;
+  --fg: #111111;
+  --muted: #2f2f2f;
+  --accent: #262626;
+  --on-accent: #ffcf5c;
+  --focus: #0a3a6b;
+  --danger: #7a0f0f;
+  --warning: #523300;
+  --ok: #0f4420;
+  --badge-uncertain: #4b1a78;
+  --badge-missing: #363636;
+  --badge-loop: #1b3d57;
+  --waveform-bg: #cfcfcf;
+  --waveform: #4a4a4a;
+  --waveform-playing: #b84a00;
+  --playhead: #000000;
+  --grid-bar: #00000085;
+  --grid-beat: #00000047;
+  --grid-sub: #00000021;
+  --grid-label: #3a3a3a;
 }

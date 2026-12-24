@@ -86,6 +86,19 @@ describe("themes.css", () => {
     expect(low).toEqual([]);
   });
 
+  it("High contrast has at least 7:1 for text and 4.5:1 for the rest, area borders included", () => {
+    const theme = block("contrast");
+    const pairs: typeof PAIRS = [...PAIRS, [["--border"], ["--bg", "--panel"], 3]];
+    const low = pairs.flatMap(([colours, backgrounds, min]) =>
+      colours.flatMap((colour) =>
+        backgrounds
+          .map((on) => ({ colour, on, ratio: contrast(theme.get(colour) ?? "", theme.get(on) ?? "") }))
+          .filter(({ ratio }) => ratio < (min === 4.5 ? 7 : 4.5)),
+      ),
+    );
+    expect(low).toEqual([]);
+  });
+
   // The lines are translucent, so that they show on the waveform too and never
   // cut it up.
   it.each(THEMES)("$name grades the grid lines, on the waveform and beside it", ({ id }) => {
