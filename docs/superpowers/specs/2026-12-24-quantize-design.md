@@ -41,6 +41,10 @@ Soft sounds may show wrong hits.
   Stretch, whose 120 ms blocks would smear the hits.
 - A hit within 3 ms of its line stays: that is the accuracy of finding it. So a
   tight loop comes out unchanged.
+- A soft attack takes some milliseconds. It is on time when any part of it, from
+  its start until it is nearly at full level, is on the line.
+- When a late first hit moves to the start, the end of the loop fades into the
+  sound that was cut off, so that repeating it does not click.
 - A hit more than 40% of the way to the next line belongs to a finer pattern,
   such as sixteenths under a 1/8 grid. It keeps its place between the others.
 - Between two hits the length changes at most to half or double.
