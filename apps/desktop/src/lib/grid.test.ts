@@ -64,6 +64,25 @@ describe("gridLines", () => {
     expect(gridLines(4.25, 120, 4, 800)).toHaveLength(9);
   });
 
+  // The engine takes such files for whole bars.
+  describe.each([16, 32])("%i bars with a tail", (bars) => {
+    describe.each([1.003, 1.008, 1])("times %d", (longer) => {
+      const duration = bars * 2 * longer;
+      it.each([4, 16, 64, "auto"] as const)("has no line and no snap target after them at %s", (choice) => {
+        for (const width of [200, 900, 100_000]) {
+          const end = 1 / longer;
+          const lines = gridLines(duration, 120, choice, width);
+          expect(lines.at(-1)?.at).toBeLessThan(end - 1e-6);
+          const last = snap(1, duration, 120, choice, width);
+          expect(last).toBeLessThan(end - 1e-6);
+          expect(last).toBeGreaterThanOrEqual((lines.at(-1)?.at ?? 1) - 1e-9);
+        }
+        const all = choice === "auto" ? 64 : choice;
+        expect(gridLines(duration, 120, choice, 100_000)).toHaveLength(bars * all);
+      });
+    });
+  });
+
   it("stays bounded for an hour at 1/64", () => {
     for (const width of [1, 50, 333, 800, 2000]) {
       const lines = gridLines(3600, 174, 64, width);
@@ -121,6 +140,13 @@ describe("snap", () => {
   it("uses what Auto draws", () => {
     // 1/8 at this width.
     expect(snap(0.07, 4, 120, "auto", 200)).toBe(0.0625);
+  });
+
+  it("uses only the bars Auto draws in a long file", () => {
+    // 100 bars, every 2nd drawn.
+    const drawn = gridLines(200, 120, "auto", 800).map((l) => l.at);
+    expect(snap(0.0101, 200, 120, "auto", 800)).toBeCloseTo(0.02);
+    for (let x = 0; x <= 1; x += 0.0137) expect(drawn).toContain(snap(x, 200, 120, "auto", 800));
   });
 
   it("never returns the end", () => {

@@ -28,13 +28,23 @@ export function barsOf(duration: number, bpm: number): number | null {
   return isPositive(duration) && isPositive(bpm) && isPositive(bars) ? bars : null;
 }
 
+/** The whole number of bars this is within 1% of, which is what the engine
+ * takes a loop for; else the same number. */
+export function wholeBars(bars: number): number {
+  const whole = Math.round(bars);
+  return Math.abs(bars - whole) <= whole * 0.01 ? whole : bars;
+}
+
 /** Lines that start a step. A last step that is only a sliver, because the
- * file is a hair longer than its bars, is the end of the loop and gets none. */
+ * file is a hair longer than its steps, gets none. */
 function lineCount(steps: number): number {
   const count = Math.ceil(steps);
   const last = steps - (count - 1);
   return count > 1 && last < Math.min(0.5, steps * 0.01) ? count - 1 : count;
 }
+
+/** Lines at `perBar` a bar, none in what is left after whole bars. */
+const barLineCount = (bars: number, perBar: number) => lineCount(Math.min(bars, wholeBars(bars)) * perBar);
 
 /** Finest value whose lines are at least `gap` pixels apart, or 1/1. */
 function finest(bars: number, width: number, gap: number): Division {
@@ -56,7 +66,7 @@ export function gridLines(duration: number, bpm: number, choice: GridChoice, wid
   const step = division === 1 ? barStep(bars, width, choice === "auto" ? AUTO_GAP : MIN_GAP) : 1;
   const labelStep = barStep(bars, width, BAR_LABEL_GAP);
   const steps = (bars * division) / step;
-  return Array.from({ length: lineCount(steps) }, (_, i): GridLine => {
+  return Array.from({ length: barLineCount(bars, division / step) }, (_, i): GridLine => {
     const at = i / steps;
     if (i % division !== 0) return { at, kind: (i * 4) % division === 0 ? "beat" : "sub" };
     const bar = (i / division) * step;
@@ -79,10 +89,12 @@ export function timeLines(duration: number, width: number): GridLine[] {
   }));
 }
 
-/** The nearest line of the chosen value, drawn or not; never the end. */
+/** The nearest line of the chosen value, drawn or not, or of those Auto draws;
+ * never the end. */
 export function snap(fraction: number, duration: number, bpm: number, choice: GridChoice, width: number): number {
   const bars = barsOf(duration, bpm);
   if (bars === null || !isPositive(width)) return fraction;
-  const steps = bars * (choice === "auto" ? finest(bars, width, AUTO_GAP) : choice);
-  return Math.min(Math.round(fraction * steps), lineCount(steps) - 1) / steps;
+  let perBar: number = choice === "auto" ? finest(bars, width, AUTO_GAP) : choice;
+  if (choice === "auto" && perBar === 1) perBar = 1 / barStep(bars, width, AUTO_GAP);
+  return Math.min(Math.round(fraction * bars * perBar), barLineCount(bars, perBar) - 1) / (bars * perBar);
 }
