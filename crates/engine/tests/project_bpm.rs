@@ -410,8 +410,11 @@ fn preparing_ends_when_it_is_not_needed_any_more() {
         let (player, _) = null_player();
         std::thread::scope(|scope| {
             let work = scope.spawn(|| player.prepare(&path, &repitch));
-            std::thread::sleep(Duration::from_millis(20));
-            end(&player);
+            // Again and again, because the first may come before it has begun.
+            while !work.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+                end(&player);
+            }
             work.join().unwrap().unwrap();
         });
         assert_eq!(player.renders().bytes(), 0, "it ran to the end");

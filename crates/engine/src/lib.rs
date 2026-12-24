@@ -1,4 +1,4 @@
-//! Sample organizer engine.
+//! BeatCache engine.
 //!
 //! A pure Rust library that owns the sample library: scanning, analysis,
 //! search, and playback. The Tauri desktop app in `apps/desktop` is its first

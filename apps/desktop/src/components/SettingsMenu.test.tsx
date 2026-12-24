@@ -1,7 +1,7 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import UpdateMenu from "./UpdateMenu";
+import SettingsMenu from "./SettingsMenu";
 
 const HOUR = 3_600_000;
 const START = 1_800_000_000_000;
@@ -22,7 +22,7 @@ const click = async (name: string | RegExp) => {
 };
 /** Starts the app and lets the first check happen, if there is one. */
 const start = async (packaged = true) => {
-  const app = render(<UpdateMenu packaged={packaged} />);
+  const app = render(<SettingsMenu packaged={packaged} />);
   await wait(0); // the version arrives
   await wait(10_000);
   return app;
@@ -58,9 +58,9 @@ afterEach(() => {
 
 describe("the automatic check", () => {
   it("comes after the interface, and sends nothing but the question", async () => {
-    render(<UpdateMenu packaged />);
+    render(<SettingsMenu packaged />);
     await wait(0);
-    expect(screen.getByRole("button", { name: /v0\.1\.1/ })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Settings" })).toBeVisible();
     expect(get).not.toHaveBeenCalled();
     await wait(10_000);
     expect(get).toHaveBeenCalledTimes(1);
@@ -129,7 +129,7 @@ describe("the automatic check", () => {
     await wait(5 * HOUR);
     expect(get).toHaveBeenCalledTimes(1);
     expect(note()).toBeNull();
-    await click(/v0\.1\.1/);
+    await click("Settings");
     expect(screen.queryByText(/could not|no usable/i)).toBeNull();
     first.unmount();
     releases("v0.2.0");
@@ -145,9 +145,9 @@ describe("the automatic check", () => {
   });
 
   it("can be turned off, also for later starts", async () => {
-    const first = render(<UpdateMenu packaged />);
+    const first = render(<SettingsMenu packaged />);
     await wait(0);
-    await click(/v0\.1\.1/);
+    await click("Settings");
     const box = screen.getByRole("checkbox", { name: "Check for updates automatically" });
     expect(box).toBeChecked();
     fireEvent.click(box);
@@ -155,7 +155,7 @@ describe("the automatic check", () => {
     first.unmount();
     await start();
     expect(get).not.toHaveBeenCalled();
-    await click(/v0\.1\.1/);
+    await click("Settings");
     fireEvent.click(screen.getByRole("checkbox"));
     await wait(10_000);
     expect(get).toHaveBeenCalledTimes(1);
@@ -165,7 +165,7 @@ describe("the automatic check", () => {
 describe("Check now", () => {
   const checkNow = async () => {
     await start(false);
-    await click(/v0\.1\.1/);
+    await click("Settings");
     await click("Check now");
   };
 
@@ -225,13 +225,13 @@ describe("the note", () => {
     const first = await start();
     await click("Dismiss v0.2.0");
     expect(note()).toBeNull();
-    expect(screen.getByRole("button", { name: /v0\.1\.1/ })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Settings" })).toHaveFocus();
     first.unmount();
     releases("v0.3.0");
     const second = await start();
     expect(note()).toBeNull();
     // It can still be found by hand.
-    await click(/v0\.1\.1/);
+    await click("Settings");
     expect(screen.getByText("v0.2.0 is available")).toBeVisible();
     second.unmount();
     vi.setSystemTime(START + 48 * HOUR);
@@ -249,7 +249,7 @@ describe("the note", () => {
 
   it("is announced politely", async () => {
     releases("v0.2.0");
-    render(<UpdateMenu packaged />);
+    render(<SettingsMenu packaged />);
     await wait(0);
     const region = screen.getByRole("status");
     expect(region).toBeEmptyDOMElement();
@@ -269,11 +269,11 @@ describe("the note", () => {
 describe("the popover", () => {
   it("says what is sent, and closes with Escape", async () => {
     await start(false);
-    const button = screen.getByRole("button", { name: /v0\.1\.1/ });
+    const button = screen.getByRole("button", { name: "Settings" });
     expect(button).toHaveAttribute("aria-expanded", "false");
-    await click(/v0\.1\.1/);
+    await click("Settings");
     expect(button).toHaveAttribute("aria-expanded", "true");
-    const dialog = screen.getByRole("dialog", { name: "Updates" });
+    const dialog = screen.getByRole("dialog", { name: "Settings" });
     expect(dialog).toHaveFocus();
     expect(dialog).toHaveTextContent(
       "Asks GitLab for the newest version. Nothing about you or your samples is sent.",
@@ -285,10 +285,10 @@ describe("the popover", () => {
 
   it("closes on a click elsewhere, and leaves the focus there", async () => {
     await start(false);
-    await click(/v0\.1\.1/);
+    await click("Settings");
     fireEvent.pointerDown(document.body);
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(screen.getByRole("button", { name: /v0\.1\.1/ })).not.toHaveFocus();
+    expect(screen.getByRole("button", { name: "Settings" })).not.toHaveFocus();
   });
 });
 
@@ -321,9 +321,11 @@ describe("the storage", () => {
   });
 });
 
-it("shows nothing when the app's version is unknown", async () => {
-  version = undefined;
-  const { container } = await start();
-  expect(container).toBeEmptyDOMElement();
+it("leaves out the updates when the app's version is unknown, not the other settings", async () => {
+  version = "";
+  render(<SettingsMenu packaged>Theme</SettingsMenu>);
+  await wait(10_000);
   expect(get).not.toHaveBeenCalled();
+  await click("Settings");
+  expect(screen.getByRole("dialog")).toHaveTextContent(/^Theme$/);
 });

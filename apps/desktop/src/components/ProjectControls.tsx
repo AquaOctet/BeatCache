@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { SampleRow } from "../lib/api";
 import { short } from "../lib/grid";
+import Icon from "./Icon";
 import {
   changesTempo,
   describeChange,
@@ -42,9 +43,7 @@ function BpmInput({ bpm, onChange }: { bpm: number; onChange: (bpm: number) => v
   const range = `${MIN_PROJECT_BPM} to ${MAX_PROJECT_BPM}`;
   return (
     <label className="project-bpm" title={`The tempo of your song, ${range} BPM`}>
-      <span>
-        <span className="project-word">Project </span>BPM
-      </span>
+      <span>Project BPM</span>
       {/* Not a number field: that loses "128." while "128.5" is typed. */}
       <input
         type="text"
@@ -77,51 +76,60 @@ export interface ProjectControlsProps {
   sample: SampleRow | null;
 }
 
-export default function ProjectControls({ project, onChange, sample }: ProjectControlsProps) {
+/** What the project's tempo does to the sample in the player. */
+export function TempoChange({ project, sample }: Pick<ProjectControlsProps, "project" | "sample">) {
   const tempo = loopTempo(sample, project);
-  const told = tempo && describeChange(tempo);
+  if (tempo) {
+    const { change, counted, title } = describeChange(tempo);
+    return (
+      <span className="tempo-change" title={`${change} BPM${counted}. ${title}`}>
+        {change}
+        <span className="tempo-unit"> BPM</span>
+        {counted}
+      </span>
+    );
+  }
+  if (!sample || !changesTempo(project)) return null;
   return (
-    <div className="project-controls" role="group" aria-label="Project tempo">
-      <BpmInput bpm={project.bpm} onChange={(bpm) => onChange({ bpm })} />
-      <label className="toggle" title="Play and drag loops at the project BPM">
+    <span className="tempo-change" title="Plays as it is. Only loops with a BPM change">
+      Plays as it is
+    </span>
+  );
+}
+
+export default function ProjectControls({ project, onChange }: Omit<ProjectControlsProps, "sample">) {
+  return (
+    <>
+      <label className={`control-group loop-toggle${project.repeat ? " on" : ""}`} title="Repeat loops until you stop them">
+        <input type="checkbox" checked={project.repeat} onChange={(e) => onChange({ repeat: e.target.checked })} />
+        <Icon name="loop" />
+        Loop
+      </label>
+      <div className="control-group project-controls" role="group" aria-label="Project tempo">
+        <BpmInput bpm={project.bpm} onChange={(bpm) => onChange({ bpm })} />
         <input
           type="checkbox"
+          className="switch"
           aria-label="Project BPM on"
+          title="Play and drag loops at the project BPM"
           checked={project.on}
           onChange={(e) => onChange({ on: e.target.checked })}
         />
-        On
-      </label>
-      <span className="modes" role="group" aria-label="Mode">
-        {MODES.map(({ id, name }) => (
-          <button
-            key={id}
-            type="button"
-            className={`mini${project.on && project.mode === id ? " active" : ""}`}
-            aria-pressed={project.mode === id}
-            disabled={!project.on}
-            onClick={() => onChange({ mode: id })}
-          >
-            {name}
-          </button>
-        ))}
-      </span>
-      <label className="toggle" title="Repeat loops until you stop them">
-        <input type="checkbox" checked={project.repeat} onChange={(e) => onChange({ repeat: e.target.checked })} />
-        Loop
-      </label>
-      {told && (
-        <span className="tempo-change" title={`${told.change} BPM${told.counted}. ${told.title}`}>
-          {told.change}
-          <span className="tempo-unit"> BPM</span>
-          {told.counted}
+        <span className="segments" role="group" aria-label="Mode">
+          {MODES.map(({ id, name }) => (
+            <button
+              key={id}
+              type="button"
+              className={project.on && project.mode === id ? "active" : undefined}
+              aria-pressed={project.mode === id}
+              disabled={!project.on}
+              onClick={() => onChange({ mode: id })}
+            >
+              {name}
+            </button>
+          ))}
         </span>
-      )}
-      {!tempo && sample && changesTempo(project) && (
-        <span className="tempo-change" title="Plays as it is. Only loops with a BPM change">
-          Plays as it is
-        </span>
-      )}
-    </div>
+      </div>
+    </>
   );
 }

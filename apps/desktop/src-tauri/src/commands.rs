@@ -632,6 +632,50 @@ pub async fn scope_summary(
     .await
 }
 
+/// Sounds of one folder in the library-wide ranking. Without a limit, one
+/// pack of alike sounds can fill the whole list.
+const PER_FOLDER: usize = 5;
+/// How many times more sounds are ranked than shown, to choose from.
+const SPREAD_FROM: usize = 8;
+/// The most neighbors sqlite-vec returns.
+const MAX_RANKED: usize = 4096;
+
+fn folder_of(rel_path: &str) -> &str {
+    rel_path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// The nearest `k` with at most [`PER_FOLDER`] from one folder, or more when
+/// there are not enough folders. Keeps the order.
+fn spread<T, F: Eq + std::hash::Hash>(
+    ranked: Vec<T>,
+    k: usize,
+    folder: impl Fn(&T) -> F,
+) -> Vec<T> {
+    let mut seen: HashMap<F, usize> = HashMap::new();
+    let within: Vec<bool> = ranked
+        .iter()
+        .map(|hit| {
+            let count = seen.entry(folder(hit)).or_default();
+            *count += 1;
+            *count <= PER_FOLDER
+        })
+        .collect();
+    let mut others = k.saturating_sub(within.iter().filter(|w| **w).count());
+    ranked
+        .into_iter()
+        .zip(within)
+        .filter(|(_, within)| {
+            *within || {
+                let fits = others > 0;
+                others = others.saturating_sub(1);
+                fits
+            }
+        })
+        .map(|(hit, _)| hit)
+        .take(k)
+        .collect()
+}
+
 /// Similar sounds (R14). `None` when the reference has no vector yet (AE10).
 #[tauri::command]
 pub async fn similar(
@@ -641,9 +685,14 @@ pub async fn similar(
     k: usize,
 ) -> Result<Option<SimilarDto>, String> {
     blocking(&state, move |s| {
+        let scope = scope.to_scope();
+        let ranked = match scope {
+            Scope::Library => k.saturating_mul(SPREAD_FROM).min(MAX_RANKED),
+            Scope::Folder { .. } => k,
+        };
         let Some(res) = s
             .library
-            .similar(SampleId(reference), &scope.to_scope(), k)
+            .similar(SampleId(reference), &scope, ranked)
             .map_err(err)?
         else {
             return Ok(None);
@@ -673,6 +722,11 @@ pub async fn similar(
             neighbors.push(SimilarRowDto {
                 row: sample_row(sample, p),
                 distance: hit.distance,
+            });
+        }
+        if scope == Scope::Library {
+            neighbors = spread(neighbors, k, |n: &SimilarRowDto| {
+                (n.row.root_id, folder_of(&n.row.rel_path).to_owned())
             });
         }
         Ok(Some(SimilarDto {
@@ -1329,5 +1383,27 @@ mod tests {
         assert_eq!(ui_state(AnalysisState::Embedded), "waiting");
         assert_eq!(ui_state(AnalysisState::Categorized), "analyzed");
         assert_eq!(ui_state(AnalysisState::Missing), "missing");
+    }
+
+    #[test]
+    fn one_folder_does_not_fill_the_library_ranking() {
+        let hits = |spec: &[(char, usize)]| -> Vec<(char, usize)> {
+            spec.iter()
+                .flat_map(|&(f, n)| (0..n).map(move |i| (f, i)))
+                .collect()
+        };
+        let folder = |hit: &(char, usize)| hit.0;
+        assert_eq!(
+            spread(hits(&[('a', 40), ('b', 9), ('c', 9)]), 12, folder),
+            hits(&[('a', 5), ('b', 5), ('c', 2)])
+        );
+        // Too few folders: the nearest others fill the list.
+        assert_eq!(
+            spread(hits(&[('a', 40), ('b', 1)]), 12, folder),
+            hits(&[('a', 11), ('b', 1)])
+        );
+        assert_eq!(spread(hits(&[('a', 3)]), 12, folder), hits(&[('a', 3)]));
+        assert_eq!(folder_of("Pack/Kicks/one.wav"), "Pack/Kicks");
+        assert_eq!(folder_of("one.wav"), "");
     }
 }

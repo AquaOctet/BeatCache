@@ -5,10 +5,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { homeDir } from "@tauri-apps/api/path";
 import { message, open } from "@tauri-apps/plugin-dialog";
+import Icon from "./Icon";
 import { api, type FolderNode, type Root, type Scope } from "../lib/api";
 
 export interface FolderTreeProps {
   roots: Root[];
+  /** Samples in each root, once known. */
+  counts?: Map<number, number>;
   scope: Scope;
   /** Bumped by the app whenever the scanner reports changes. */
   refreshTick: number;
@@ -110,7 +113,7 @@ function FolderBranch({
           <li key={n.path}>
             <div
               className={`tree-row folder${active ? " active" : ""}`}
-              style={{ paddingLeft: 8 + depth * 14 }}
+              style={{ paddingLeft: 4 + depth * 14 }}
               role="treeitem"
               aria-selected={active}
               aria-expanded={isOpen}
@@ -128,7 +131,7 @@ function FolderBranch({
                   })
                 }
               >
-                {isOpen ? "▾" : "▸"}
+                <Icon name={isOpen ? "down" : "right"} size={14} />
               </button>
               <span className="tree-label" onClick={() => onSelectScope({ root, folder: n.path })}>
                 {n.name}
@@ -154,6 +157,7 @@ function FolderBranch({
 
 export default function FolderTree({
   roots,
+  counts,
   scope,
   refreshTick,
   onSelectScope,
@@ -195,11 +199,9 @@ export default function FolderTree({
   return (
     <nav className="folder-tree" aria-label="Library">
       <div className="tree-header">
-        <span className={`tree-label all${scope.root === null ? " active" : ""}`} onClick={() => onSelectScope({ root: null, folder: null })}>
-          All roots
-        </span>
-        <button type="button" onClick={pickRoot} disabled={busy} title="Add a root folder">
-          + Add root
+        <h2>Folders</h2>
+        <button type="button" className="quiet icon-button" onClick={pickRoot} disabled={busy} aria-label="Add folder" title="Add a folder with samples">
+          <Icon name="plus" />
         </button>
       </div>
       {error && <div className="banner error">{error}</div>}
@@ -210,10 +212,20 @@ export default function FolderTree({
             : `${offline.length} folders are offline. Their samples are hidden until they are back; nothing was deleted. If you emptied one on purpose, you can remove it.`}
         </div>
       )}
-      {roots.length === 0 && <div className="empty">Add a root folder to start indexing.</div>}
+      {roots.length === 0 && <div className="empty">Add a folder with samples to start.</div>}
       <ul className="root-list" role="tree">
+        {roots.length > 1 && (
+          <li>
+            <div className={`tree-row all${scope.root === null ? " active" : ""}`} role="treeitem" aria-selected={scope.root === null}>
+              <span className="tree-label" onClick={() => onSelectScope({ root: null, folder: null })}>
+                All folders
+              </span>
+            </div>
+          </li>
+        )}
         {roots.map((r) => {
-          const active = scope.root === r.id && scope.folder === null;
+          const everything = scope.root === null && roots.length === 1;
+          const active = (scope.root === r.id || everything) && scope.folder === null;
           const name = r.path.replace(/\/+$/, "").split("/").pop() || r.path;
           return (
             <li key={r.id} className={`root root-${r.state}`}>
@@ -222,6 +234,9 @@ export default function FolderTree({
                   {name}
                 </span>
                 {r.state === "offline" && <span className="badge badge-offline">offline</span>}
+                {r.state !== "offline" && counts?.has(r.id) && (
+                  <span className="counts root-count">{counts.get(r.id)?.toLocaleString("en-US")}</span>
+                )}
                 <span className="root-actions">
                   <button type="button" className="mini" title="Rescan this root" onClick={() => onRescanRoot(r.id)}>
                     rescan

@@ -7,7 +7,7 @@ const project: Project = { bpm: 120, on: true, mode: "repitch", repeat: false };
 const onChange = vi.fn();
 const field = () => screen.getByRole("spinbutton", { name: "Project BPM" }) as HTMLInputElement;
 const type = (value: string) => fireEvent.change(field(), { target: { value } });
-const show = (p = project) => render(<ProjectControls project={p} onChange={onChange} sample={null} />);
+const show = (p = project) => render(<ProjectControls project={p} onChange={onChange} />);
 
 beforeEach(() => {
   vi.useFakeTimers();

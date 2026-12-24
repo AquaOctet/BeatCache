@@ -15,7 +15,7 @@ use unicode_normalization::UnicodeNormalization;
 use super::render::{Cancel, LongRender, Render, Renders, Repitch};
 use super::{PlayerError, Result};
 
-const FOLDER: &str = "Sample Organizer Loops";
+const FOLDER: &str = "BeatCache Loops";
 
 /// Loops rendered at the same time.
 const WORKERS: usize = 4;
@@ -23,7 +23,7 @@ const WORKERS: usize = 4;
 /// Bytes a WAV file can hold, with some room for its header.
 const MAX_WAV_BYTES: u64 = u32::MAX as u64 - 1024;
 
-/// Where rendered loops go: `Sample Organizer Loops` in the user's music folder.
+/// Where rendered loops go: `BeatCache Loops` in the user's music folder.
 /// `None` for a user without a home folder.
 pub fn default_folder() -> Option<PathBuf> {
     let dirs = directories::UserDirs::new()?;
@@ -311,17 +311,17 @@ mod tests {
     fn the_folder_has_a_name_of_its_own() {
         // Without one the user may have made for their samples.
         let folder = default_folder().unwrap();
-        assert_eq!(folder.file_name().unwrap(), "Sample Organizer Loops");
+        assert_eq!(folder.file_name().unwrap(), "BeatCache Loops");
     }
 
     #[test]
     fn write_errors_are_plain() {
         let message = |kind: ErrorKind| {
-            cannot_write(Path::new("/m/Sample Organizer Loops"), &kind.into()).to_string()
+            cannot_write(Path::new("/m/BeatCache Loops"), &kind.into()).to_string()
         };
         assert_eq!(
             message(ErrorKind::StorageFull),
-            "the disk is full, so nothing more fits in /m/Sample Organizer Loops"
+            "the disk is full, so nothing more fits in /m/BeatCache Loops"
         );
         assert!(message(ErrorKind::PermissionDenied).starts_with("no permission"));
     }

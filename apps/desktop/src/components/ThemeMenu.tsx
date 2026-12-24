@@ -9,7 +9,7 @@ export default function ThemeMenu() {
   const choice = useThemeChoice();
   return (
     <label className="theme-menu">
-      Theme
+      <span>Theme</span>
       <select value={choice} onChange={(e) => chooseTheme(e.target.value as ThemeChoice)}>
         <option value="system">System</option>
         {GROUPS.map(({ scheme, label }) => (

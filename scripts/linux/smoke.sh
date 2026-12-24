@@ -26,7 +26,7 @@ sleep 1
 openbox >/dev/null 2>&1 &
 db=/root/.local/share/sampleorganizer/library.db
 start() {
-  sample-organizer >/tmp/app.log 2>&1 &
+  beatcache >/tmp/app.log 2>&1 &
   app=$!
 }
 fail() {
@@ -53,12 +53,12 @@ python3 /s/drop_target.py >/tmp/drops &
 start
 wait_for 60 "samples were not analyzed" \
   query "select count(*) from samples where analysis_state in ('embedded', 'categorized')" 3
-win=$(xdotool search --name '^Sample Organizer$' | tail -1)
+win=$(xdotool search --name '^BeatCache$' | tail -1)
 xdotool windowmove "$win" 0 0 sleep 3
 
 # Twice round, because a missed button release loses every second drag.
-# The three rows' heights; they move when the filter bar grows a line.
-for y in 264 292 320 264 292 320; do
+# The three rows' heights; they move when what is above the list grows a line.
+for y in 236 274 312 236 274 312; do
   xdotool mousemove 300 "$y" sleep 0.3 mousedown 1 sleep 0.3
   for x in 310 325 340 600 1000 1300 1400; do xdotool mousemove "$x" 260 sleep 0.15; done
   xdotool mouseup 1 sleep 1.5

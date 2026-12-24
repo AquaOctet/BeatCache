@@ -947,18 +947,18 @@ fn a_failed_sample_without_a_file_becomes_missing_at_the_next_scan() {
 #[test]
 fn the_apps_own_folder_is_never_listed() {
     let f = fixture();
-    let own = f.root_dir.join("Music").join("Sample Organizer Loops");
+    let own = f.root_dir.join("Music").join("BeatCache Loops");
     f.lib.skip_folder(own.clone());
     let root = f.lib.add_root(&f.root_dir).unwrap();
     write_file(&f.root_dir, "Music/mine.wav", b"mine");
-    write_file(&f.root_dir, "Sample Organizer Loops/pack.wav", b"pack");
-    write_file(&f.root_dir, "Music/Sample Organizer/own.wav", b"own");
+    write_file(&f.root_dir, "BeatCache Loops/pack.wav", b"pack");
+    write_file(&f.root_dir, "Music/BeatCache/own.wav", b"own");
     write_file(&own, "loop [128 BPM].wav", b"loop");
     write_file(&own, "Moved here/loop.wav", b"another");
     let expected = [
+        "BeatCache Loops/pack.wav",
+        "Music/BeatCache/own.wav",
         "Music/mine.wav",
-        "Music/Sample Organizer/own.wav",
-        "Sample Organizer Loops/pack.wav",
     ];
 
     reconcile_root(&f.lib, root).unwrap();
@@ -966,9 +966,9 @@ fn the_apps_own_folder_is_never_listed() {
     // As events ask for them: the folder above, the folder, and files in it.
     for path in [
         "Music",
-        "Music/Sample Organizer Loops",
-        "music/sample organizer loops/loop [128 BPM].wav",
-        "Music/Sample Organizer Loops/Moved here",
+        "Music/BeatCache Loops",
+        "music/beatcache loops/loop [128 BPM].wav",
+        "Music/BeatCache Loops/Moved here",
     ] {
         reconcile_path(&f.lib, root, &RelPath::new(path), &mut |_| {}).unwrap();
         assert_eq!(rel_paths(&f.lib, root), expected, "{path}");
@@ -998,9 +998,9 @@ fn the_apps_own_folder_is_recognized_through_a_link() {
     let link = f._tmp.path().join("Link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
     // Not there yet when it is named.
-    f.lib.skip_folder(link.join("Sample Organizer Loops"));
+    f.lib.skip_folder(link.join("BeatCache Loops"));
     let root = f.lib.add_root(&f.root_dir).unwrap();
-    write_file(&real, "Sample Organizer Loops/loop.wav", b"loop");
+    write_file(&real, "BeatCache Loops/loop.wav", b"loop");
     write_file(&real, "mine.wav", b"mine");
     reconcile_root(&f.lib, root).unwrap();
     assert_eq!(rel_paths(&f.lib, root), ["Real/mine.wav"]);
@@ -1012,7 +1012,7 @@ fn the_apps_own_folder_is_recognized_when_it_is_a_link() {
     let f = fixture();
     let real = f.root_dir.join("Elsewhere/Loops");
     fs::create_dir_all(&real).unwrap();
-    let own = f.root_dir.join("Music/Sample Organizer Loops");
+    let own = f.root_dir.join("Music/BeatCache Loops");
     fs::create_dir_all(own.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&real, &own).unwrap();
     f.lib.skip_folder(own.clone());
@@ -1024,7 +1024,7 @@ fn the_apps_own_folder_is_recognized_when_it_is_a_link() {
     for path in [
         "Elsewhere",
         "Elsewhere/Loops/loop.wav",
-        "Music/Sample Organizer Loops/loop.wav",
+        "Music/BeatCache Loops/loop.wav",
     ] {
         reconcile_path(&f.lib, root, &RelPath::new(path), &mut |_| {}).unwrap();
         assert_eq!(rel_paths(&f.lib, root), ["Elsewhere/mine.wav"], "{path}");
@@ -1036,7 +1036,7 @@ fn the_apps_own_folder_is_recognized_when_it_is_a_link() {
 #[test]
 fn files_written_to_the_apps_own_folder_are_not_picked_up() {
     let f = fixture();
-    let own = f.root_dir.join("Sample Organizer Loops");
+    let own = f.root_dir.join("BeatCache Loops");
     f.lib.skip_folder(own.clone());
     let root = f.lib.add_root(&f.root_dir).unwrap();
     let (watcher, _events) = Watcher::start(Arc::clone(&f.lib)).unwrap();
