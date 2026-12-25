@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Makes a release from this Mac. Everything heavy runs here, because GitLab
-# runner minutes cost money; the pushed tag only starts one small GitLab job
-# that turns the uploaded files into a release page.
+# Makes a release from this Mac. Nothing runs on GitLab, because its runner
+# minutes cost money.
 #
 #   scripts/release.sh build     runs the checks and builds all installers into
 #                                dist-release/; of these, only the Linux .deb
 #                                and .rpm files are smoke-tested (installed on
 #                                Ubuntu and Fedora, and started)
-#   scripts/release.sh publish   uploads them and pushes the tag v<version>
+#   scripts/release.sh publish   uploads them, pushes the tag v<version> and
+#                                makes the release page; if it fails after the
+#                                tag was pushed, run it again
 #   scripts/release.sh publish-downloads
 #                                afterwards, puts the same files and the release
 #                                notes into the public downloads project, where
@@ -20,11 +21,14 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-project=void-realm-solutions%2Faudio-organzer
+project=86433557 # void-realm-solutions/audio-organzer, which is private
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 tag=v$version
 out=dist-release
 name=beatcache_$version
+installers=("${name}_macos_arm64.dmg"
+  "${name}_linux_amd64.deb" "${name}_linux_amd64.rpm" "${name}_linux_amd64.AppImage"
+  "${name}_linux_arm64.deb" "${name}_linux_arm64.rpm" "${name}_linux_arm64.AppImage")
 notes=docs/releases/$tag.md
 # The public project, which holds installers and release notes and nothing else.
 # The app asks it for new versions, see apps/desktop/src/lib/updates.ts.
@@ -134,21 +138,70 @@ upload() { # project, file
     "projects/$1/packages/generic/beatcache/$version/$(basename "$2")" >/dev/null
 }
 
-publish() {
-  preflight
-  [ "$(cat "$out/commit" 2>/dev/null)" = "$(git rev-parse HEAD)" ] ||
-    die "$out/ was not built from this commit; run: scripts/release.sh build"
+tag_commit() { # the commit of the tag on origin; prints nothing without a tag
+  local tagged
+  tagged=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}") ||
+    die "could not ask origin for $tag"
+  # The last line has the commit; the one before it is the tag's own object.
+  tagged=${tagged##*$'\n'}
+  echo "${tagged%%$'\t'*}"
+}
+
+check_build() { # stops unless $out/ holds every installer, undamaged
+  local file
+  [ "$(wc -l <"$out/SHA256SUMS")" -eq ${#installers[@]} ] ||
+    die "SHA256SUMS does not list ${#installers[@]} files"
+  for file in "${installers[@]}"; do
+    grep -q "^[0-9a-f]\{64\}  $file\$" "$out/SHA256SUMS" || die "SHA256SUMS does not list $file"
+  done
   (cd "$out" && shasum -a 256 --check SHA256SUMS)
+}
+
+release_page() { # project; one request, so that tag, notes and links appear together
+  printf '%s\n' "${installers[@]}" SHA256SUMS | jq -nR --arg tag "$tag" --arg name "BeatCache $version" \
+    --rawfile description "$notes" \
+    --arg url "https://gitlab.com/api/v4/projects/$1/packages/generic/beatcache/$version" \
+    '{tag_name: $tag, ref: "main", $name, $description,
+      assets: {links: [inputs | {name: ., url: "\($url)/\(.)", link_type: "package"}]}}' |
+    glab api --method POST --input - --header "Content-Type: application/json" \
+      "projects/$1/releases" >/dev/null
+}
+
+upload_and_tag() {
+  preflight
+  [ "$(cat "$out/commit")" = "$(git rev-parse HEAD)" ] ||
+    die "$out/ was not built from this commit; run: scripts/release.sh build"
   [ "$(glab api "projects/$project/packages?package_name=beatcache&package_version=$version" | jq length)" = 0 ] ||
     die "package $version was already uploaded; delete it in GitLab to start over"
   local file
-  for file in "$out/$name"_* "$out/SHA256SUMS"; do
-    upload "$project" "$file"
+  for file in "${installers[@]}" SHA256SUMS; do
+    upload "$project" "$out/$file"
   done
   git tag -a "$tag" -m "BeatCache $version"
-  # Not with ci.skip: this pipeline is the point of the tag.
   git push origin "refs/tags/$tag"
-  echo "tag $tag pushed; its pipeline publishes the release"
+  echo "tag $tag pushed"
+}
+
+publish() {
+  local commit tagged file
+  commit=$(cat "$out/commit" 2>/dev/null) || die "$out/ holds no finished build of $version"
+  check_build
+  tagged=$(tag_commit)
+  if [ -z "$tagged" ]; then
+    upload_and_tag
+  else
+    [ "$tagged" = "$commit" ] || die "$out/ was built from $commit, but $tag is $tagged"
+    echo "$tag is already on origin; only the release page is left"
+  fi
+  # What GitLab has now, not what was sent.
+  for file in "${installers[@]}" SHA256SUMS; do
+    glab api "projects/$project/packages/generic/beatcache/$version/$file" >"$out/download" ||
+      die "could not download $file again to check it; run this again"
+    cmp -s "$out/$file" "$out/download" || die "the uploaded $file is not the one in $out/"
+  done
+  rm "$out/download"
+  release_page "$project" || die "could not make the release page of $tag; run this again, unless it is already there"
+  echo "released $tag in the private project; next: scripts/release.sh publish-downloads"
 }
 
 fetch_public() { # path in the downloads project, target; prints the HTTP status
@@ -213,23 +266,12 @@ EOF
 
 publish_downloads() {
   local commit tagged code branches file
-  local files=("${name}_macos_arm64.dmg"
-    "${name}_linux_amd64.deb" "${name}_linux_amd64.rpm" "${name}_linux_amd64.AppImage"
-    "${name}_linux_arm64.deb" "${name}_linux_arm64.rpm" "${name}_linux_arm64.AppImage")
 
   commit=$(cat "$out/commit" 2>/dev/null) || die "$out/ holds no finished build of $version"
-  tagged=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}") ||
-    die "could not ask origin for $tag"
+  tagged=$(tag_commit)
   [ -n "$tagged" ] || die "$tag is not on origin; run: scripts/release.sh publish"
-  # The last line has the commit; the one before it is the tag's own object.
-  tagged=${tagged##*$'\n'}
-  tagged=${tagged%%$'\t'*}
   [ "$tagged" = "$commit" ] || die "$out/ was built from $commit, but $tag is $tagged"
-  [ "$(wc -l <"$out/SHA256SUMS")" -eq ${#files[@]} ] || die "SHA256SUMS does not list ${#files[@]} files"
-  for file in "${files[@]}"; do
-    grep -q "^[0-9a-f]\{64\}  $file\$" "$out/SHA256SUMS" || die "SHA256SUMS does not list $file"
-  done
-  (cd "$out" && shasum -a 256 --check SHA256SUMS)
+  check_build
   check_notes
 
   code=$(fetch_public "" "$out/download")
@@ -248,8 +290,7 @@ publish_downloads() {
     die "your real email address would become public. In GitLab, under Edit profile, set \
 \"Commit email\" to \"Use a private email\", then run this again"
 
-  files+=(SHA256SUMS)
-  for file in "${files[@]}"; do
+  for file in "${installers[@]}" SHA256SUMS; do
     if is_public "$file"; then
       echo "already there: $file"
       continue
@@ -268,13 +309,8 @@ publish_downloads() {
         "projects/$downloads/repository/files/README.md" >/dev/null
   fi
 
-  # Last, and in one request: tag, notes and links appear together.
-  printf '%s\n' "${files[@]}" | jq -nR --arg tag "$tag" --arg name "BeatCache $version" \
-    --rawfile description "$notes" --arg url "$downloads_api/packages/generic/beatcache/$version" \
-    '{tag_name: $tag, ref: "main", $name, $description,
-      assets: {links: [inputs | {name: ., url: "\($url)/\(.)", link_type: "package"}]}}' |
-    glab api --method POST --input - --header "Content-Type: application/json" \
-      "projects/$downloads/releases" >/dev/null
+  # Last, when everything it links to is there.
+  release_page "$downloads"
   code=$(fetch_public "/releases/$tag" "$out/download")
   rm -f "$out/download"
   [ "$code" = 200 ] || die "$tag was released, but cannot be seen without signing in (HTTP status $code)"
@@ -286,7 +322,7 @@ build) build ;;
 publish) publish ;;
 publish-downloads) publish_downloads ;;
 *)
-  sed -n '2,19p' "$0"
+  sed -n '2,20p' "$0"
   exit 2
   ;;
 esac
