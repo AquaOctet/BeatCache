@@ -37,6 +37,7 @@
     ],
     "resources": {
       "../../../crates/engine/models/mn10_as.onnx": "models/mn10_as.onnx",
+      "../../../LICENSE": "LICENSE",
       "../../../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md"
     },
     "icon": [
