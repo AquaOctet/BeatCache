@@ -82,3 +82,7 @@ BeatCache is a Rust engine with a Tauri 2 and React app on top. How to build,
 check and release it is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Work by
 others that it includes is listed in
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+## License
+
+BeatCache is open source under the [MIT License](LICENSE).
