@@ -90,16 +90,19 @@ on ours. On x86-64 it works.
 
 ### Releases
 
-A release is checked and built on this Mac, and published by a small GitLab
-pipeline that starts when its version tag is pushed. Raise the version in
+A release is checked, built and published from this Mac, without any GitLab
+pipeline. Raise the version in
 `Cargo.toml` and `tauri.conf.json`, write `docs/releases/v<version>.md`, merge
 to `main`, and then:
 
 ```sh
 scripts/release.sh build           # run the checks, build every installer
-scripts/release.sh publish         # upload them and push the tag
+scripts/release.sh publish         # upload them, push the tag, make the release page
 scripts/release.sh publish-downloads  # offer them to users
 ```
+
+If `publish` fails after it has pushed the tag, run it again: it then only
+compares the uploaded files with the built ones and makes the release page.
 
 `publish-downloads` copies the installers, `SHA256SUMS` and the release notes of
 a published version into the public downloads project, which is where the app

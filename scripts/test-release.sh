@@ -189,8 +189,22 @@ case "$*" in
   fail_if user
   jq -n --arg commit_email "${EMAIL:-1-me@users.noreply.gitlab.com}" '{$commit_email}'
   ;;
-"api projects/"*"/packages?"*) echo "[]" ;;
-"api --method PUT --input "*) echo "upload $5" >>"$STATE/published" ;;
+"api projects/86433557/packages?"*) echo "[]" ;;
+"api --method PUT --input "*" projects/86433557/packages/generic/beatcache/9.9.9/"*)
+  echo "upload $5" >>"$STATE/published"
+  cp "$5" "$STATE/private/"
+  ;;
+"api projects/86433557/packages/generic/beatcache/9.9.9/"*)
+  fail_if private-download
+  [ "${DAMAGE:-}" != "private ${!#}" ] || echo damaged
+  cat "$STATE/private/${2##*/}"
+  ;;
+"api --method POST --input - --header Content-Type: application/json projects/86433557/releases")
+  fail_if private-release
+  # The page needs its tag, and is made once.
+  [ -e "$STATE/tag" ] && [ ! -e "$STATE/private-release.json" ] || exit 1
+  cat >"$STATE/private-release.json"
+  ;;
 *) unexpected "$@" ;;
 esac
 EOF
@@ -235,7 +249,7 @@ EOF
 fresh() { # a new checkout, holding installers left over from an earlier build
   rm -rf "$work" "$state"
   mkdir -p "$work/scripts" "$work/docs/releases" "$work/apps/desktop/src-tauri" \
-    "$work/crates/engine/models" "$work/dist-linux" "$work/src" "$state/public/files"
+    "$work/crates/engine/models" "$work/dist-linux" "$work/src" "$state/public/files" "$state/private"
   cp "$repo/scripts/release.sh" "$repo/scripts/linux.sh" "$work/scripts/"
   chmod +x "$work/scripts/"*.sh
   printf '[workspace.package]\nversion = "9.9.9"\n' >"$work/Cargo.toml"
@@ -298,6 +312,50 @@ check "lists seven installers" [ "$(wc -l <"$work/dist-release/SHA256SUMS")" -eq
 release publish
 check "publish succeeds" succeeded
 check "pushes the tag" says "tag v9.9.9 pushed"
+page=$state/private-release.json
+check "makes the release page with the notes" \
+  [ "$(jq -r '.tag_name, .name, .description' "$page")" = "$(printf 'v9.9.9\nBeatCache 9.9.9\nnotes')" ]
+check "links to the eight files in the private project" \
+  [ "$(jq '[.assets.links[] | select(.url == "https://gitlab.com/api/v4/projects/86433557/packages/generic/beatcache/9.9.9/" + .name)] | length' "$page")" = 8 ]
+check "leaves no download behind" [ ! -e "$work/dist-release/download" ]
+cp "$page" "$state/before"
+cp "$state/published" "$state/published-before"
+release publish
+check "a second run fails" failed
+check "and changes nothing" cmp -s "$state/before" "$page"
+check "and uploads nothing" cmp -s "$state/published-before" "$state/published"
+
+for step in private-download private-release; do
+  echo "publish fails after the tag was pushed: $step"
+  fresh
+  release build
+  FAIL=$step release publish
+  check "publish fails" failed
+  check "no page is made" [ ! -e "$page" ]
+  cp "$state/published" "$state/published-before"
+  echo newer >"$state/origin" # main may have moved on since
+  release publish
+  check "the next run succeeds" succeeded
+  check "makes the page" [ -e "$page" ]
+  check "uploads and tags nothing twice" cmp -s "$state/published-before" "$state/published"
+done
+
+echo "an uploaded file differs"
+fresh
+release build
+DAMAGE="private projects/86433557/packages/generic/beatcache/9.9.9/beatcache_9.9.9_macos_arm64.dmg" release publish
+check "publish fails" failed
+check "says which" says "beatcache_9.9.9_macos_arm64.dmg is not the one"
+check "no page is made" [ ! -e "$page" ]
+
+echo "the tag is another commit"
+fresh
+release build
+printf 'tag-object\trefs/tags/v9.9.9\nother\trefs/tags/v9.9.9^{}\n' >"$state/tag"
+release publish
+check "publish fails" failed
+check "nothing is uploaded or tagged" nothing_published
+check "no page is made" [ ! -e "$page" ]
 
 echo "publish with a damaged installer"
 fresh
