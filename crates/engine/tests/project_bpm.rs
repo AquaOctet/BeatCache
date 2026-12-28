@@ -638,7 +638,9 @@ fn a_cancelled_or_failed_drag_leaves_no_partial_file() {
     let nowhere = dir.path().join("No Drive").join("Music").join("Out");
     let error = render_files(player.renders(), &nowhere, &loops, &|| false).unwrap_err();
     let error = error.to_string();
-    assert!(error.contains("No Drive/Music does not exist"), "{error}");
+    let missing = Path::new("No Drive").join("Music");
+    let expected = format!("{} does not exist", missing.display());
+    assert!(error.contains(&expected), "{error}");
     assert!(!dir.path().join("No Drive").exists());
 }
 

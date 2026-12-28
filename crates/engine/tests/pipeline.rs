@@ -1041,7 +1041,12 @@ impl Drive {
     }
 
     fn unplug(&self) {
-        fs::rename(&self.fx.root_dir, self.away()).unwrap();
+        // Windows renames no folder while a file in it is open, as one often is
+        // during the analysis.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Err(e) = fs::rename(&self.fx.root_dir, self.away()) {
+            assert!(cfg!(windows) && Instant::now() < deadline, "{e}");
+        }
     }
 
     fn replug(&self) {

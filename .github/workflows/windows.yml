@@ -38,6 +38,11 @@ jobs:
           $app = Start-Process "$dir\beatcache.exe" -PassThru
           Start-Sleep 20
           if ($app.HasExited) { throw "the app stopped with code $($app.ExitCode)" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $picture = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $picture.Size)
+          $picture.Save("$PWD\target\release\bundle\nsis\started.png")
           $library = Get-ChildItem $env:APPDATA, $env:LOCALAPPDATA -Recurse -Filter library.db -ErrorAction SilentlyContinue
           if (-not $library) { throw 'the app made no library' }
           Stop-Process -Id $app.Id
@@ -49,7 +54,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows-installer
-          path: target/release/bundle/nsis/*-setup.exe
+          path: |
+            target/release/bundle/nsis/*-setup.exe
+            target/release/bundle/nsis/started.png
           if-no-files-found: error
       # After the upload, so that a failing test still leaves an installer to try.
       - run: cargo test --workspace --locked --no-fail-fast
