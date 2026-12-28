@@ -1041,7 +1041,12 @@ impl Drive {
     }
 
     fn unplug(&self) {
-        fs::rename(&self.fx.root_dir, self.away()).unwrap();
+        // Windows renames no folder while a file in it is open, as one often is
+        // during the analysis.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Err(e) = fs::rename(&self.fx.root_dir, self.away()) {
+            assert!(cfg!(windows) && Instant::now() < deadline, "{e}");
+        }
     }
 
     fn replug(&self) {
@@ -1140,6 +1145,7 @@ fn unplugging_a_drive_while_it_is_analyzed_fails_nothing() {
     drive.unplug();
 
     // Nobody told the scanner; the pipeline runs into it by itself.
+    drive.await_state(RootState::Offline);
     drive.await_idle();
     let counts = state_counts(&drive.fx.lib);
     assert_eq!(counts.get(&AnalysisState::Failed), None, "{counts:?}");

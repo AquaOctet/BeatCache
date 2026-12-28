@@ -311,7 +311,12 @@ mod tests {
         assert_eq!(name("a/Break 130bpm.wav", 128.0), "Break 130bpm [128 BPM]");
         assert_eq!(name("Break.v2.aif", 92.55), "Break.v2 [92.55 BPM]");
         assert_eq!(name("x.wav", 128.0 + 1e-9), "x [128 BPM]");
-        assert_eq!(name("a:b\\c?\n<d>.wav", 90.0), "a_b_c___d_ [90 BPM]");
+        // To Windows, what comes before the backslash is a folder.
+        let (source, safe) = match cfg!(windows) {
+            true => ("c?\n<d>|.wav", "c___d__ [90 BPM]"),
+            false => ("a:b\\c?\n<d>.wav", "a_b_c___d_ [90 BPM]"),
+        };
+        assert_eq!(name(source, 90.0), safe);
         let stretched = TempoChange::stretch(130.0, 128.0).unwrap();
         assert_eq!(
             file_name(Path::new("Break.wav"), &stretched),

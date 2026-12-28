@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Makes a release from this Mac. Nothing runs on GitLab, because its runner
-# minutes cost money.
+# minutes cost money. Only the Windows installer comes from elsewhere: GitHub
+# builds it for free on the public mirror, see .github/workflows/windows.yml.
 #
 #   scripts/release.sh build     runs the checks and builds all installers into
 #                                dist-release/; of these, only the Linux .deb
 #                                and .rpm files are smoke-tested (installed on
-#                                Ubuntu and Fedora, and started)
+#                                Ubuntu and Fedora, and started). Needs a
+#                                successful Windows build of the same files
 #   scripts/release.sh publish   uploads them, pushes the tag v<version> and
 #                                makes the release page; if it fails after the
 #                                tag was pushed, run it again
@@ -26,7 +28,7 @@ version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Carg
 tag=v$version
 out=dist-release
 name=beatcache_$version
-installers=("${name}_macos_arm64.dmg"
+installers=("${name}_macos_arm64.dmg" "${name}_windows_amd64.exe"
   "${name}_linux_amd64.deb" "${name}_linux_amd64.rpm" "${name}_linux_amd64.AppImage"
   "${name}_linux_arm64.deb" "${name}_linux_arm64.rpm" "${name}_linux_arm64.AppImage")
 notes=docs/releases/$tag.md
@@ -35,6 +37,7 @@ notes=docs/releases/$tag.md
 downloads=90696613
 downloads_path=void-realm-solutions/beatcache-downloads
 downloads_api=https://gitlab.com/api/v4/projects/$downloads
+github=AquaOctet/BeatCache
 
 die() {
   echo "release: $*" >&2
@@ -73,6 +76,27 @@ macos() {
   fi
   codesign --verify --deep --strict "$CARGO_TARGET_DIR"/release/bundle/macos/*.app
   cp "$CARGO_TARGET_DIR"/release/bundle/dmg/*.dmg "$out/${name}_macos_arm64.dmg"
+}
+
+windows() {
+  local tree runs run sha found=
+  # The commits on GitHub have other IDs, as they show another email address.
+  # What they hold is the same.
+  tree=$(git rev-parse 'HEAD^{tree}')
+  runs=$(gh run list --repo "$github" --workflow windows.yml --status success --limit 20 \
+    --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"')
+  while read -r run sha; do
+    [ -n "$run" ] || continue
+    if [ "$(gh api "repos/$github/git/commits/$sha" --jq .tree.sha </dev/null)" = "$tree" ]; then
+      found=$run
+      break
+    fi
+  done <<<"$runs"
+  [ -n "$found" ] || die "GitHub has no successful Windows build of these files; push the \
+copy without your email address to a branch windows-$version on $github, and wait for its build"
+  gh run download "$found" --repo "$github" --name windows-installer --dir "$out/windows"
+  cp "$out/windows/BeatCache_${version}_x64-setup.exe" "$out/${name}_windows_amd64.exe"
+  rm -r "$out/windows"
 }
 
 linux() { # Docker's name for the processor, then the AppImage's and the .rpm's
@@ -115,6 +139,8 @@ build() {
   rm -rf "$out"
   mkdir "$out"
   : >"$out/started"
+  # First, because it fails at once when there is no such build.
+  step windows windows
   step macos macos
   step linux-check env ARCH=arm64 scripts/linux.sh check
   step linux-arm64 linux arm64 aarch64 aarch64
@@ -322,7 +348,7 @@ build) build ;;
 publish) publish ;;
 publish-downloads) publish_downloads ;;
 *)
-  sed -n '2,20p' "$0"
+  sed -n '2,22p' "$0"
   exit 2
   ;;
 esac

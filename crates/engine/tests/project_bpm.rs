@@ -511,12 +511,15 @@ fn only_the_latest_request_is_heard() {
     let (player, probe) = null_player();
     let slow = |project: f64| {
         let (player, path) = (player.clone(), path.clone());
+        let (started, running) = std::sync::mpsc::channel();
         let done = std::thread::spawn(move || {
+            started.send(()).unwrap();
             player
                 .play_as(&path, 0.5, heard(130.0, project, true))
                 .unwrap()
         });
-        std::thread::sleep(Duration::from_millis(5));
+        running.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
         done
     };
     // A tempo typed quickly; the last one is changed while it is rendered.
@@ -638,7 +641,9 @@ fn a_cancelled_or_failed_drag_leaves_no_partial_file() {
     let nowhere = dir.path().join("No Drive").join("Music").join("Out");
     let error = render_files(player.renders(), &nowhere, &loops, &|| false).unwrap_err();
     let error = error.to_string();
-    assert!(error.contains("No Drive/Music does not exist"), "{error}");
+    let missing = Path::new("No Drive").join("Music");
+    let expected = format!("{} does not exist", missing.display());
+    assert!(error.contains(&expected), "{error}");
     assert!(!dir.path().join("No Drive").exists());
 }
 

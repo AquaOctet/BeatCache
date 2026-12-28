@@ -61,12 +61,12 @@ struct WatchedRoot {
     folder: Option<FolderId>,
 }
 
-/// Device and inode of a folder: another drive mounted at the same path, or
+/// Device and inode of a folder, or what Windows has instead: another drive mounted at the same path, or
 /// the bare mount point after unmounting, differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FolderId {
     device: u64,
-    inode: u64,
+    inode: u128,
 }
 
 impl FolderId {
@@ -76,13 +76,28 @@ impl FolderId {
         let md = std::fs::metadata(path).ok()?;
         Some(Self {
             device: md.dev(),
-            inode: md.ino(),
+            inode: md.ino().into(),
         })
     }
 
-    #[cfg(not(unix))]
-    fn of(_: &Path) -> Option<Self> {
-        None
+    #[cfg(windows)]
+    fn of(path: &Path) -> Option<Self> {
+        use file_id::FileId;
+        let (device, inode) = match file_id::get_file_id(path).ok()? {
+            FileId::Inode {
+                device_id,
+                inode_number,
+            } => (device_id, inode_number.into()),
+            FileId::LowRes {
+                volume_serial_number,
+                file_index,
+            } => (volume_serial_number.into(), file_index.into()),
+            FileId::HighRes {
+                volume_serial_number,
+                file_id,
+            } => (volume_serial_number, file_id),
+        };
+        Some(Self { device, inode })
     }
 }
 
