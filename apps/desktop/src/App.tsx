@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import {
   api,
   emptyFilter,
+  absolutePath,
   keyPath,
   MAX_DRAG_FILES,
   rowKey,
@@ -936,6 +937,8 @@ export default function App() {
           playback={playback !== null && playback.sampleId === currentId ? playback : null}
           onPlay={(_, start) => current && play(current, start)}
           onStop={stop}
+          path={current && absolutePath(rootsMap, current)}
+          onDrag={onDrag}
           onCorrectBpm={onCorrectBpm}
           showHits={quantizeOf(current, project) !== null && quantizeOf(current, project) !== "long"}
           note={<SampleChange project={project} sample={current} />}

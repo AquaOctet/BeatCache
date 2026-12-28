@@ -23,6 +23,8 @@
 //! - Libraries from v0.1.0 have no loudness for clips under 400 ms. A
 //!   backfill thread measures those of each root the scanner reports
 //!   available; nothing else about them is analyzed again.
+//! - Libraries from before v0.5.0 have no tones. The same thread adds them,
+//!   on a few threads of its own.
 //! - [`Pipeline::prioritize`] pushes one sample to the front of every lane
 //!   it still has to pass through ("analyze now", AE10).
 //! - Progress is emitted per root at most once per
@@ -47,6 +49,7 @@ use super::descriptors::{analyze_descriptors, measure_loudness};
 use super::embedding::{default_model_path, Embedder, Embedding, MAX_BATCH, WINDOW_SECS};
 use super::queue::{Queue, Stage, Work};
 use super::taxonomy::Category;
+use super::tone::Tone;
 use super::train::TrainConfig;
 use super::AnalyzeError;
 use crate::db::{self, AnalysisState, Library, ObserveOutcome, Root, RootId, RootState, SampleId};
@@ -589,9 +592,9 @@ fn embed_loop(sh: &Shared, mut model: impl EmbedModel) {
             .filter(|e| e.len() == clips.len());
         for (i, id) in ids.into_iter().enumerate() {
             let next = contained(sh, id, Stage::Embedding, || match &embeddings {
-                Some(e) => commit_embedding(sh, id, &e[i].features),
+                Some(e) => commit_embedding(sh, id, &e[i].features, &clips[i]),
                 None => match model.embed_batch(&clips[i..=i]) {
-                    Ok(e) if !e.is_empty() => commit_embedding(sh, id, &e[0].features),
+                    Ok(e) if !e.is_empty() => commit_embedding(sh, id, &e[0].features, &clips[i]),
                     Ok(_) => {
                         fail(sh, id, "embedding model returned no output");
                         None
@@ -663,10 +666,49 @@ fn backfill_loop(sh: &Shared, roots: Receiver<Option<RootId>>) {
             }
             Err(e) => eprintln!("[engine] loudness backfill failed: {e}"),
         }
+        if let Err(e) = backfill_tones(sh, root) {
+            eprintln!("[engine] tone backfill failed: {e}");
+        }
         if sh.queue.is_cancelled() {
             break;
         }
     }
+}
+
+/// Files read at once by [`backfill_tones`], which leaves the rest of the
+/// computer to the user.
+const TONE_THREADS: usize = 4;
+/// Tones written per transaction by [`backfill_tones`].
+const TONE_BATCH: usize = 400;
+
+/// Adds the tones that samples of `root` lack. Files that cannot be read stay
+/// without one until the next start.
+fn backfill_tones(sh: &Shared, root: RootId) -> db::Result<()> {
+    let threads = default_workers().clamp(1, TONE_THREADS);
+    let read = |(id, rel_path): &(SampleId, String)| {
+        if sh.queue.is_cancelled() {
+            return None;
+        }
+        let path = sh.lib.full_path(root, rel_path).ok()?;
+        let tone = || Tone::of(&decode_mono(&path, Some(WINDOW_SECS))?);
+        let tone = catch_unwind(AssertUnwindSafe(tone)).ok()?.ok()?;
+        Some((*id, tone))
+    };
+    for batch in sh.lib.samples_without_tone(root)?.chunks(TONE_BATCH) {
+        let tones = std::thread::scope(|scope| {
+            let parts: Vec<_> = batch
+                .chunks(batch.len().div_ceil(threads))
+                .map(|part| scope.spawn(move || part.iter().filter_map(read).collect::<Vec<_>>()))
+                .collect();
+            let done = parts.into_iter().filter_map(|part| part.join().ok());
+            done.flatten().collect::<Vec<_>>()
+        });
+        sh.lib.store_tones(&tones)?;
+        if sh.queue.is_cancelled() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Measures the short clips of `root` that have no loudness and returns how
@@ -873,9 +915,15 @@ fn describe(sh: &Shared, id: SampleId) -> Option<Stage> {
     }
 }
 
-fn commit_embedding(sh: &Shared, id: SampleId, features: &[f32]) -> Option<Stage> {
+fn commit_embedding(sh: &Shared, id: SampleId, features: &[f32], clip: &Mono) -> Option<Stage> {
     match sh.lib.commit_vector(id, features) {
         Ok(true) => {
+            // Without one it is ranked less well, and the next start adds it.
+            if let Ok(tone) = Tone::of(clip) {
+                if let Err(e) = sh.lib.store_tones(&[(id, tone)]) {
+                    eprintln!("[engine] cannot store a tone: {e}");
+                }
+            }
             sh.embedded_since_attempt.fetch_add(1, Ordering::AcqRel);
             if current_head(sh).is_none() {
                 let _ = sh.trainer_wake.send(());

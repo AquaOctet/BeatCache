@@ -544,6 +544,8 @@ fn nan_vectors_of_an_earlier_version_are_repaired_without_a_retrain() {
         pipeline.is_idle() && head_is_current(&fx.lib, 42)
     }));
     pipeline.stop();
+    let without_tone = fx.lib.samples_without_tone(fx.root).unwrap();
+    assert_eq!(without_tone, [], "stored with the vectors");
     let [sound, damaged] = ["Misc/a.wav", "Misc/b.wav"].map(|r| sample_at(&fx.lib, fx.root, r));
     let good = sample_at(&fx.lib, fx.root, "Kicks/kick_000.wav");
     let gone = sample_at(&fx.lib, fx.root, "Kicks/kick_004.wav");
@@ -1499,6 +1501,13 @@ fn missing_loudness_of_short_clips_is_filled_in_without_analyzing_again() {
             == expected),
         "{:?}, expected {expected:?}",
         stored(&drive.fx.lib)
+    );
+    // Nor did they have tones, which even a silent file gets.
+    let without_tone = || drive.fx.lib.samples_without_tone(drive.fx.root).unwrap();
+    assert!(
+        wait_for(Duration::from_secs(20), || without_tone().is_empty()),
+        "{:?}",
+        without_tone()
     );
     for id in &ids {
         let s = drive.fx.lib.get_sample(*id).unwrap().unwrap();

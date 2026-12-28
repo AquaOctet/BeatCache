@@ -3,6 +3,7 @@
 //! behind its mutex.
 
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use rusqlite::functions::FunctionFlags;
@@ -12,6 +13,7 @@ use super::{
     AnalysisState, Descriptors, Error, Neighbor, Observation, ObserveOutcome, PathEntry, Result,
     Root, RootId, RootState, Sample, SampleEntry, SampleId, StoredPath, VECTOR_DIM,
 };
+use crate::analyze::tone::{common_embedding, Tone};
 use crate::hash::ContentHash;
 use crate::path::{fold_key, normalize_absolute, RelPath};
 use crate::progress::RootProgress;
@@ -733,6 +735,7 @@ pub fn store_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Resu
         "INSERT INTO vec_samples (rowid, embedding) VALUES (?1, ?2)",
         params![id.0, vector_bytes(vector)],
     )?;
+    note_common(&tx, id, vector)?;
     tx.commit()?;
     Ok(())
 }
@@ -1020,9 +1023,73 @@ pub fn search(
     })
 }
 
-/// KNN from `reference`'s stored vector, pre-filtered (before the k cut) to
+/// How many of the nearest vectors are ranked by everything else. Ten times as
+/// many find nothing better and take longer.
+const SIMILAR_CANDIDATES: i64 = 400;
+/// What counts besides the vector, each measured against names of samples in
+/// a library of 139,000: twice as much or half as much is hardly different.
+const TONE_WEIGHT: f32 = 0.35;
+/// For a length e times as long.
+const LENGTH_WEIGHT: f32 = 0.05;
+/// For a loop beside a one-shot.
+const LOOP_WEIGHT: f32 = 0.1;
+/// Taken for samples whose tone is not known yet.
+const TYPICAL_LIKENESS: f32 = 0.4;
+
+/// What the similarity ranking knows about a sample besides its vector.
+struct Sounding {
+    duration: f64,
+    is_loop: bool,
+    tone: Option<Tone>,
+    /// How much of the vector is what all sounds have in common.
+    common: f32,
+}
+
+/// The columns [`Sounding::from_row`] reads, of `samples s` and `tones t`.
+const SOUNDING_COLUMNS: &str = "s.duration, s.is_loop, t.tone, t.common";
+
+impl Sounding {
+    fn from_row(r: &Row, first: usize) -> rusqlite::Result<Self> {
+        let tone: Option<Vec<u8>> = r.get(first + 2)?;
+        Ok(Self {
+            duration: r.get::<_, Option<f64>>(first)?.unwrap_or(0.0),
+            is_loop: r.get::<_, Option<bool>>(first + 1)? == Some(true),
+            tone: tone.and_then(|t| Tone::from_bytes(&t)),
+            common: r.get::<_, f64>(first + 3)? as f32,
+        })
+    }
+
+    /// From the distance between the two unit vectors and everything else.
+    fn distance(&self, other: &Self, vectors: f32) -> f32 {
+        // The angle between the vectors without their common part.
+        let shared = typical_common();
+        let own = |s: &Self| (1.0 - 2.0 * s.common + shared).max(1e-4);
+        let product = 1.0 - vectors * vectors / 2.0 - self.common - other.common + shared;
+        let likeness = product / (own(self) * own(other)).sqrt();
+        let tones = match (&self.tone, &other.tone) {
+            (Some(a), Some(b)) => a.likeness(b),
+            _ => TYPICAL_LIKENESS,
+        };
+        // Below 50 ms no one hears a difference.
+        let length = |s: &Self| s.duration.max(0.05).ln() as f32;
+        let lengths = (length(self) - length(other)).abs().min(3.0);
+        let loops = f32::from(u8::from(self.is_loop != other.is_loop));
+        1.0 - likeness + TONE_WEIGHT * (1.0 - tones) + LENGTH_WEIGHT * lengths + LOOP_WEIGHT * loops
+    }
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+fn typical_common() -> f32 {
+    static TYPICAL: LazyLock<f32> = LazyLock::new(|| dot(common_embedding(), common_embedding()));
+    *TYPICAL
+}
+
+/// KNN from `reference`'s stored vector, pre-filtered (before the cut) to
 /// present, non-missing samples in `scope` other than the reference, in
-/// available roots.
+/// available roots; then the best `k` by [`Sounding::distance`].
 /// `None` when the reference has no (usable) vector.
 pub fn similar(
     conn: &Connection,
@@ -1051,26 +1118,44 @@ pub fn similar(
 
     let mut neighbors = Vec::new();
     if k > 0 {
+        let sounding = conn.query_row(
+            &format!(
+                "SELECT {SOUNDING_COLUMNS} FROM samples s \
+                 JOIN tones t ON t.sample_id = s.id WHERE s.id = ?1"
+            ),
+            [reference.0],
+            |r| Sounding::from_row(r, 0),
+        )?;
         let sql = format!(
-            "SELECT rowid, distance FROM vec_samples \
-             WHERE embedding MATCH ? AND k = ? AND rowid IN ({in_scope}) ORDER BY distance"
+            "WITH near AS MATERIALIZED (SELECT rowid AS id, distance FROM vec_samples \
+             WHERE embedding MATCH ? AND k = ? AND rowid IN ({in_scope})) \
+             SELECT near.id, near.distance, {SOUNDING_COLUMNS} FROM near \
+             JOIN samples s ON s.id = near.id JOIN tones t ON t.sample_id = near.id"
         );
-        let mut values = vec![Value::Blob(vector_bytes(&query)), Value::Integer(k as i64)];
+        let mut values = vec![
+            Value::Blob(vector_bytes(&query)),
+            Value::Integer(SIMILAR_CANDIDATES),
+        ];
         values.extend(w.values);
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
             // No distance to a vector that is not finite.
-            let distance: Option<f64> = r.get(1)?;
-            Ok(distance.map(|d| (SampleId(r.get_unwrap(0)), d as f32)))
+            let Some(vectors) = r.get::<_, Option<f64>>(1)? else {
+                return Ok(None);
+            };
+            Ok(Some(SimilarHit {
+                sample_id: SampleId(r.get(0)?),
+                distance: sounding.distance(&Sounding::from_row(r, 2)?, vectors as f32),
+            }))
         })?;
         for hit in rows {
-            if let Some((sample_id, distance)) = hit? {
-                neighbors.push(SimilarHit {
-                    sample_id,
-                    distance,
-                });
-            }
+            neighbors.extend(hit?);
         }
+        neighbors.sort_by(|a, b| {
+            let by_id = || a.sample_id.0.cmp(&b.sample_id.0);
+            a.distance.total_cmp(&b.distance).then_with(by_id)
+        });
+        neighbors.truncate(k);
     }
     Ok(Some(SimilarResult {
         neighbors,
@@ -1447,6 +1532,7 @@ pub fn commit_vector(conn: &mut Connection, id: SampleId, vector: &[f32]) -> Res
         "INSERT INTO vec_samples (rowid, embedding) VALUES (?1, ?2)",
         params![id.0, vector_bytes(vector)],
     )?;
+    note_common(&tx, id, vector)?;
     tx.commit()?;
     Ok(true)
 }
@@ -1640,6 +1726,56 @@ pub fn fill_loudness(conn: &mut Connection, measured: &[(SampleId, f64)]) -> Res
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Samples in `root` with a vector but no tone, each with one of its present
+/// paths.
+pub fn samples_without_tone(conn: &Connection, root: RootId) -> Result<Vec<(SampleId, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, MIN(p.rel_path) FROM samples s JOIN paths p ON p.sample_id = s.id \
+         WHERE s.analysis_state IN ('embedded', 'categorized') \
+           AND s.id IN (SELECT sample_id FROM tones WHERE tone IS NULL) \
+           AND p.root_id = ?1 AND p.present = 1 \
+         GROUP BY s.id ORDER BY s.id",
+    )?;
+    let rows = stmt.query_map([root.0], |r| Ok((SampleId(r.get(0)?), r.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Stores tones in one transaction, for the samples that have a vector.
+pub fn store_tones(conn: &mut Connection, tones: &[(SampleId, Tone)]) -> Result<()> {
+    let tx = conn.transaction()?;
+    for (id, tone) in tones {
+        tx.prepare_cached("UPDATE tones SET tone = ?2 WHERE sample_id = ?1")?
+            .execute(params![id.0, tone.to_bytes()])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Notes how much of a new vector is common to all sounds. Its tone follows.
+fn note_common(conn: &Connection, id: SampleId, vector: &[f32]) -> Result<()> {
+    let common = f64::from(dot(vector, common_embedding()));
+    // SQLite has no NaN.
+    let common = if common.is_nan() { 0.0 } else { common };
+    conn.prepare_cached("INSERT OR REPLACE INTO tones (sample_id, common) VALUES (?1, ?2)")?
+        .execute(params![id.0, common])?;
+    Ok(())
+}
+
+/// Migration to schema version 9.
+pub fn add_tones(conn: &Connection) -> Result<()> {
+    conn.execute_batch(include_str!("schema_v9_tones.sql"))?;
+    for_each_vector(conn, |id, vector| {
+        // A vector can have outlived its sample.
+        let exists = conn
+            .prepare_cached("SELECT 1 FROM samples WHERE id = ?1")?
+            .exists([id.0])?;
+        if exists {
+            note_common(conn, id, &vector)?;
+        }
+        Ok(true)
+    })
 }
 
 /// Deletes the stored head and what it predicted, as if none had been trained:

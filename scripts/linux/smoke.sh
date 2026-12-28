@@ -66,7 +66,7 @@ fi
 # One name with a space, one with '#', one with '%' and a decomposed umlaut.
 python3 - <<'PY'
 import math, os, struct, wave
-for name, hz in [("a kick.wav", 60), ("bass C#.wav", 69), ("c 100% wu\u0308t.wav", 440)]:
+for name, hz in [("a kick.wav", 60), ("bass C#.wav", 69), ("c 100% wu\u0308t 100bpm.wav", 440)]:
     os.makedirs("/root/Samples", exist_ok=True)
     w = wave.open(f"/root/Samples/{name}", "wb")
     w.setparams((1, 2, 44100, 0, "NONE", ""))
@@ -112,16 +112,23 @@ wait_for 60 "samples were not analyzed" \
 win=$(xdotool search --name '^BeatCache$' | tail -1)
 xdotool windowmove "$win" 0 0 sleep 3
 
+drag_from() { # x, y
+  xdotool mousemove "$1" "$2" sleep 0.3 mousedown 1 sleep 0.3
+  for step in 10 25 40; do xdotool mousemove $(($1 + step)) "$2" sleep 0.15; done
+  for x in 600 1000 1300 1400; do xdotool mousemove "$x" 260 sleep 0.15; done
+  xdotool mouseup 1 sleep 1.5
+}
 # Twice round, because a missed button release loses every second drag.
 # The three rows' heights; they move when what is above the list grows a line.
-for y in 236 274 312 236 274 312; do
-  xdotool mousemove 300 "$y" sleep 0.3 mousedown 1 sleep 0.3
-  for x in 310 325 340 600 1000 1300 1400; do xdotool mousemove "$x" 260 sleep 0.15; done
-  xdotool mouseup 1 sleep 1.5
-done
+for y in 236 274 312 236 274 312; do drag_from 300 "$y"; done
 kill -0 "$app" || fail "app died"
 [ "$(sort /tmp/drops | uniq -c | grep -cE '^ +2 ok ')" = 3 ] && [ "$(wc -l </tmp/drops)" -eq 6 ] ||
   fail "expected each of the 3 files dropped twice"
+
+# The player holds the last one: out of the waveform, and by the name.
+drag_from 300 735
+drag_from 120 587
+[ "$(tail -n +7 /tmp/drops | grep -c '^ok .*100bpm\.wav$')" = 2 ] || fail "expected the player's sample twice more"
 cat /tmp/drops
 
 kill "$app"; wait "$app" || true

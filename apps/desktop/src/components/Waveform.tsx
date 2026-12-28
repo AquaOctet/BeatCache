@@ -1,7 +1,8 @@
 // Waveform (R17): peaks drawn on a canvas for the focused sample, with play
 // and stop controls. Clicking the waveform plays from that point, and a
-// playhead follows the playback. Over it lies a beat grid, or a scale in
-// seconds when the sample has no tempo.
+// playhead follows the playback. Dragging the waveform or the name takes the
+// sample into another program, as it is played. Over it lies a beat grid, or a
+// scale in seconds when the sample has no tempo.
 
 import {
   memo,
@@ -28,6 +29,7 @@ import {
   type GridLine,
 } from "../lib/grid";
 import { useActiveTheme } from "../lib/theme";
+import { useFileDrag, type OnDrag } from "../lib/useFileDrag";
 import { useStored } from "../lib/useStored";
 import BpmField from "./BpmField";
 import Icon from "./Icon";
@@ -54,6 +56,9 @@ export interface WaveformProps {
   /** `start` is a fraction of the sample's length in 0..1. */
   onPlay: (sampleId: number, start?: number) => void;
   onStop: () => void;
+  /** Where the sample is on disk; without it, it cannot be dragged. */
+  path?: string | null;
+  onDrag?: OnDrag;
   /** Null goes back to the automatic tempo. */
   onCorrectBpm?: (sampleId: number, bpm: number | null) => void;
   /** Marks the hits that Quantize moves. */
@@ -77,6 +82,8 @@ const MIN_BPM = 20;
 const MAX_BPM = 500;
 
 const SOURCES = { you: "set by you", name: "from name", folder: "from folder", length: "from length" };
+
+const noDrag: OnDrag = () => Promise.resolve();
 
 /** A tempo read back from the library can differ in its last digits. */
 const isSameBpm = (a: number, b: number) => Math.abs(a - b) <= 1e-6 * b;
@@ -146,6 +153,8 @@ export default function Waveform({
   playback = null,
   onPlay,
   onStop,
+  path = null,
+  onDrag = noDrag,
   onCorrectBpm,
   showHits = false,
   note,
@@ -275,8 +284,15 @@ export default function Waveform({
     return () => cancelAnimationFrame(frame);
   }, [playStart, playAt, playing, speed, repeatAt]);
 
+  const { arm: armDrag } = useFileDrag(onDrag);
+  const grab = (e: PointerEvent<HTMLElement>) => {
+    if (e.button !== 0 || path === null || (e.target as HTMLElement).closest("button")) return;
+    armDrag(e, () => [path]);
+  };
+
   const seek = (e: PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || !sample) return;
+    grab(e);
     const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;
     const fraction = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
@@ -323,8 +339,9 @@ export default function Waveform({
         >
           <Icon name={playing ? "stop" : "play"} size={20} />
         </button>
-        <div className="player-title">
-          <span className="waveform-name" title={sample?.relPath ?? ""}>
+        <div className={`player-title${path === null ? "" : " draggable"}`} onPointerDown={grab}>
+          <span className="waveform-name" title={sample ? `${sample.relPath}\nDrag it into your DAW` : ""}>
+            {path !== null && <Icon name="grip" />}
             {sample ? sample.name : "Select a sample to preview"}
           </span>
           <span className="player-facts">
@@ -401,7 +418,7 @@ export default function Waveform({
         className={`waveform-track${sample ? " seekable" : ""}`}
         style={{ paddingTop: RULER }}
         onPointerDown={seek}
-        title={sample ? "Click to play from here" : undefined}
+        title={sample ? "Click to play from here, drag to take the sample into your DAW" : undefined}
         data-testid="waveform-track"
       >
         <canvas ref={canvasRef} className="waveform-canvas" />

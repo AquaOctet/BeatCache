@@ -12,7 +12,7 @@ use engine::analyze::category::{self, CONFIDENCE_FLOOR};
 use engine::analyze::taxonomy::Category;
 use engine::db::{AnalysisState, Library, PathEntry, RootId, RootState, Sample, SampleId};
 use engine::player::{Heard, Line, Mode, Quantize, Started, TempoChange};
-use engine::search::{self, Filter, Scope, Sort, SortKey};
+use engine::search::{self, Filter, Scope, Sort, SortKey, MAX_SIMILAR_DISTANCE};
 use engine::tempo::{self, Tempo, TempoSource};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
@@ -633,12 +633,11 @@ pub async fn scope_summary(
 }
 
 /// Sounds of one folder in the library-wide ranking. Without a limit, one
-/// pack of alike sounds can fill the whole list.
-const PER_FOLDER: usize = 5;
+/// pack of alike sounds can fill the whole list; with a low one, sounds that
+/// are less alike take the place of better ones.
+const PER_FOLDER: usize = 15;
 /// How many times more sounds are ranked than shown, to choose from.
 const SPREAD_FROM: usize = 8;
-/// The most neighbors sqlite-vec returns.
-const MAX_RANKED: usize = 4096;
 
 fn folder_of(rel_path: &str) -> &str {
     rel_path.rsplit_once('/').map_or("", |(folder, _)| folder)
@@ -687,7 +686,7 @@ pub async fn similar(
     blocking(&state, move |s| {
         let scope = scope.to_scope();
         let ranked = match scope {
-            Scope::Library => k.saturating_mul(SPREAD_FROM).min(MAX_RANKED),
+            Scope::Library => k.saturating_mul(SPREAD_FROM),
             Scope::Folder { .. } => k,
         };
         let Some(res) = s
@@ -713,6 +712,10 @@ pub async fn similar(
         }
         let mut neighbors = Vec::with_capacity(res.neighbors.len());
         for hit in res.neighbors {
+            // Nearest first; a small folder has nothing close to offer.
+            if hit.distance > MAX_SIMILAR_DISTANCE {
+                break;
+            }
             let Some(sample) = samples.get(&hit.sample_id) else {
                 continue;
             };
@@ -1473,13 +1476,13 @@ mod tests {
         };
         let folder = |hit: &(char, usize)| hit.0;
         assert_eq!(
-            spread(hits(&[('a', 40), ('b', 9), ('c', 9)]), 12, folder),
-            hits(&[('a', 5), ('b', 5), ('c', 2)])
+            spread(hits(&[('a', 40), ('b', 9), ('c', 9)]), 26, folder),
+            hits(&[('a', PER_FOLDER), ('b', 9), ('c', 2)])
         );
         // Too few folders: the nearest others fill the list.
         assert_eq!(
-            spread(hits(&[('a', 40), ('b', 1)]), 12, folder),
-            hits(&[('a', 11), ('b', 1)])
+            spread(hits(&[('a', 40), ('b', 1)]), 26, folder),
+            hits(&[('a', 25), ('b', 1)])
         );
         assert_eq!(spread(hits(&[('a', 3)]), 12, folder), hits(&[('a', 3)]));
         assert_eq!(folder_of("Pack/Kicks/one.wav"), "Pack/Kicks");

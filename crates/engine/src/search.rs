@@ -9,7 +9,8 @@
 //! for `AnalysisState::Missing`. Paths in offline roots are always hidden and
 //! come back with the root (AE9). Similarity pre-filters the vec0 KNN with a
 //! `rowid IN (subquery)` on the scope *before* the k cut (KTD5), excludes the
-//! reference, and reports how many in-scope samples have no vector yet.
+//! reference, ranks the nearest by tone and length too, and reports how many
+//! in-scope samples have no vector yet.
 
 use std::collections::HashSet;
 
@@ -162,7 +163,12 @@ pub struct Page {
     pub total: usize,
 }
 
-/// One similarity hit; `distance` is the vec0 L2 distance (smaller is closer).
+/// Beyond this distance hardly one sound in five is of the same kind as the
+/// reference; half are at 0.35.
+pub const MAX_SIMILAR_DISTANCE: f32 = 0.7;
+
+/// One similarity hit; the smaller `distance` is, the closer: 0 for the same
+/// sound, about 1.3 for unrelated ones.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SimilarHit {
     pub sample_id: SampleId,

@@ -748,6 +748,15 @@ h3 {
   font-size: 15px;
   font-weight: 600;
 }
+.waveform-name .icon {
+  display: inline-block;
+  margin: 0 4px -3px -4px;
+  color: var(--muted);
+}
+.player-title.draggable {
+  user-select: none;
+  cursor: grab;
+}
 /* Has its line also without a sample, so that nothing jumps. */
 .player-facts {
   min-height: 1.4em;
