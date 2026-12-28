@@ -1,0 +1,55 @@
+# Tests the engine on Windows and builds the Windows installer, on the public
+# mirror: GitHub's runners cost nothing there. Everything else is built on the
+# owner's Mac, see scripts/release.sh. Started by hand, or by a push to a
+# branch named windows-*.
+name: Windows installer
+on:
+  workflow_dispatch:
+  push:
+    branches: ["windows-*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          lfs: true # the embedding model
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install -g pnpm@10.15.1
+      - run: pnpm --dir apps/desktop install --frozen-lockfile
+      - name: Build the installer
+        run: pnpm --dir apps/desktop tauri build --bundles nsis
+      - name: Install it, start it, remove it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = @(Get-ChildItem target/release/bundle/nsis/*-setup.exe)
+          if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count)" }
+          Start-Process $setup[0].FullName -ArgumentList '/S' -Wait
+          $dir = "$env:LOCALAPPDATA\BeatCache"
+          if (-not (Test-Path "$dir\models\mn10_as.onnx")) { throw 'the model was not installed' }
+          $app = Start-Process "$dir\beatcache.exe" -PassThru
+          Start-Sleep 20
+          if ($app.HasExited) { throw "the app stopped with code $($app.ExitCode)" }
+          $library = Get-ChildItem $env:APPDATA, $env:LOCALAPPDATA -Recurse -Filter library.db -ErrorAction SilentlyContinue
+          if (-not $library) { throw 'the app made no library' }
+          Stop-Process -Id $app.Id
+          Start-Sleep 2
+          Start-Process "$dir\uninstall.exe" -ArgumentList '/S' -Wait
+          Start-Sleep 5
+          if (Test-Path "$dir\beatcache.exe") { throw 'uninstalling left the app' }
+          if (-not (Test-Path $library[0].FullName)) { throw 'uninstalling removed the library' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+      # After the upload, so that a failing test still leaves an installer to try.
+      - run: cargo test --workspace --locked --no-fail-fast
