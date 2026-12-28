@@ -20,6 +20,7 @@
 //! same renders become the [files] a drag carries.
 
 pub mod files;
+mod levels;
 pub mod output;
 pub mod peaks;
 mod quantize;
@@ -33,6 +34,7 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::analyze::{AnalyzeError, PlaybackDecoder};
+use levels::Levels;
 
 pub use output::{
     AudioOutput, NullOutput, NullProbe, NullSnapshot, PlayedVoice, RetryOutput, RodioOutput,
@@ -158,6 +160,7 @@ pub struct Player {
     tx: Sender<Command>,
     peaks: PeaksCache,
     renders: Renders,
+    levels: Levels,
     /// Counts the calls of [`Player::prepare`].
     prepared: Arc<AtomicU64>,
 }
@@ -195,6 +198,8 @@ impl Player {
         let thread_tx = tx.clone();
         let renders = Renders::default();
         let thread_renders = renders.clone();
+        let levels = Levels::default();
+        let thread_levels = levels.clone();
         thread::Builder::new()
             .name("engine-audio".into())
             .spawn(move || {
@@ -206,7 +211,7 @@ impl Player {
                     }
                 };
                 let _ = ready_tx.send(Ok(()));
-                audio_loop(output, rx, thread_tx, thread_renders);
+                audio_loop(output, rx, thread_tx, thread_renders, thread_levels);
             })
             .map_err(|e| PlayerError::Output(format!("spawn audio thread: {e}")))?;
         ready_rx.recv().map_err(|_| PlayerError::Disconnected)??;
@@ -214,6 +219,7 @@ impl Player {
             tx,
             peaks: PeaksCache::new(PEAKS_CACHE_CAPACITY),
             renders,
+            levels,
             prepared: Arc::default(),
         })
     }
@@ -285,6 +291,18 @@ impl Player {
         let (reply, rx) = mpsc::channel();
         self.send(Command::Stop { reply })?;
         rx.recv().map_err(|_| PlayerError::Disconnected)
+    }
+
+    /// How loud everything is played, from now on and at once: a factor in
+    /// `0..=1`, 1 at first. Files made from samples are not affected.
+    pub fn set_volume(&self, volume: f32) {
+        self.levels.set_volume(volume);
+    }
+
+    /// The highest peaks, left and right, that were played since the last
+    /// call. The volume does not count; 1 is full scale.
+    pub fn take_peaks(&self) -> [f32; 2] {
+        self.levels.take_peaks()
     }
 
     /// Asks the audio thread what it is playing.
@@ -392,7 +410,7 @@ enum Audio {
 }
 
 impl Loaded {
-    fn into_voice(self) -> (Voice, Playing, Started) {
+    fn into_voice(self, levels: &Levels) -> (Voice, Playing, Started) {
         let channels = u64::from(self.channels);
         let next = Arc::new(AtomicU64::new(0));
         let position = Position {
@@ -442,7 +460,7 @@ impl Loaded {
             sample_rate: self.sample_rate,
             channels: self.channels,
             total_frames,
-            samples,
+            samples: levels.apply(samples, self.channels),
         };
         (voice, playing, started)
     }
@@ -453,6 +471,7 @@ fn audio_loop(
     rx: Receiver<Command>,
     tx: Sender<Command>,
     renders: Renders,
+    levels: Levels,
 ) {
     // Shared with the loaders, so that a superseded one can give up.
     let generation = Arc::new(AtomicU64::new(0));
@@ -518,7 +537,7 @@ fn audio_loop(
                     continue;
                 }
                 let result = voice.and_then(|loaded| {
-                    let (voice, playing, started) = loaded.into_voice();
+                    let (voice, playing, started) = loaded.into_voice(&levels);
                     output.play(voice)?;
                     current = Some(playing);
                     Ok(Some(started))

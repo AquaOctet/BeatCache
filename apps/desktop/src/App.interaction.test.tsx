@@ -67,6 +67,8 @@ beforeEach(() => {
     peaks: () => [],
     hits: () => [0, 0.26, 0.5],
     player_state: () => ({ playing: "x" }),
+    set_volume: () => null,
+    take_peaks: () => [0, 0],
     start_drag: ({ paths }) => ({ count: paths.length, skipped: [] }),
     subscribe_progress: ({ channel }) => {
       emit = (ev) => act(() => channel.onmessage(ev));
@@ -882,7 +884,9 @@ describe("progress with offline folders", () => {
     render(<App />);
     await screen.findByText("Drums");
     emit({ kind: "progress", roots, predictions: 0 });
-    expect(document.querySelector(".progress-summary .meter + span")).toHaveTextContent(new RegExp(`^${text}$`));
+    expect(document.querySelector(".progress-summary > span")).toHaveTextContent(new RegExp(`^${text}$`));
+    // The bar is only there while something is being analyzed.
+    expect(screen.queryByLabelText("Analysis progress") !== null).toBe(text.startsWith("Analyzing"));
   });
 
   it("notices when only the offline counts change", async () => {
@@ -1555,7 +1559,7 @@ describe("loops at the project's tempo", () => {
     click(await row("c.wav"));
     await act(async () => answer());
     setBpm("115");
-    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
     await act(async () => answer());
     setBpm("120");
     await settle();
@@ -1650,5 +1654,72 @@ describe("loops at the project's tempo", () => {
     answers.start_drag = () => ({ count: 0, skipped: [], unreadable: [], unfinished: true });
     dragOut(await row("c.wav"));
     expect(await screen.findByText(/were not ready when you let go/)).toBeTruthy();
+  });
+});
+
+describe("the space key", () => {
+  const row = async (name: string) => (await screen.findByText(name)).closest("[role=row]") as Element;
+  const click = (at: Element) => fireEvent.pointerDown(at, { button: 0 });
+  const space = (at: Element = document.body, init = {}) => fireEvent.keyDown(at, { key: " ", ...init });
+  const button = (name: string) => screen.getByRole("button", { name });
+
+  beforeEach(() => {
+    listing = [{ ...sample(1, "a.wav"), duration: 100 }, sample(2, "b.wav")];
+    answers.play = () => null;
+    answers.stop = () => null;
+  });
+
+  it("pauses, and goes on from there", async () => {
+    render(<App />);
+    click(await row("a.wav"));
+    await act(() => new Promise((done) => setTimeout(done, 300)));
+    // Not twice for a key that is held down.
+    space();
+    space(document.body, { repeat: true });
+    expect(callsOf("stop")).toHaveLength(1);
+    expect(button("Play")).toBeEnabled();
+    await act(() => new Promise((done) => setTimeout(done, 100)));
+    space();
+    const [first, second] = callsOf("play");
+    expect(first).toMatchObject({ sample: 1, start: 0 });
+    expect(second.sample).toBe(1);
+    expect(second.start).toBeGreaterThanOrEqual(0.003);
+    expect(second.start).toBeLessThan(0.02);
+    // The button does the same.
+    fireEvent.click(button("Pause"));
+    fireEvent.click(button("Play"));
+    expect(callsOf("play")[2].start).toBeGreaterThanOrEqual(second.start);
+    // Another sample, and the same one clicked again, start at the beginning.
+    space();
+    click(await row("b.wav"));
+    click(await row("a.wav"));
+    expect(callsOf("play").slice(3).map((c) => [c.sample, c.start])).toEqual([[2, 0], [1, 0]]);
+  });
+
+  it("plays a sample that has ended again", async () => {
+    listing[1] = { ...listing[1], duration: 0.05 };
+    render(<App />);
+    click(await row("b.wav"));
+    await act(() => new Promise((done) => setTimeout(done, 100)));
+    space();
+    expect(callsOf("stop")).toEqual([]);
+    expect(callsOf("play").map((c) => c.start)).toEqual([0, 0]);
+  });
+
+  it("is left alone where it types, and on a button reached with Tab", async () => {
+    render(<App />);
+    click(await row("a.wav"));
+    const search = screen.getByRole("searchbox", { name: "Text search" });
+    expect(space(search)).toBe(true);
+    const mute = button("Mute");
+    fireEvent.keyDown(mute, { key: "Tab" });
+    expect(space(mute)).toBe(true);
+    expect(callsOf("stop")).toEqual([]);
+    // After a click the button only happens to have the focus.
+    fireEvent.pointerDown(mute);
+    expect(space(mute)).toBe(false);
+    expect(callsOf("stop")).toHaveLength(1);
+    expect(space(screen.getByRole("slider", { name: "Volume" }))).toBe(false);
+    expect(callsOf("play")).toHaveLength(2);
   });
 });

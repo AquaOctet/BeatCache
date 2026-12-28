@@ -353,6 +353,10 @@ export const api = {
   prepareLoop: (sample: number, tempo: LoopTempo) => invoke<void>("prepare_loop", { sample, tempo }),
   cancelPrepare: () => invoke<void>("cancel_prepare"),
   stop: () => invoke<void>("stop"),
+  /** A factor in 0..1. */
+  setVolume: (volume: number) => invoke<void>("set_volume", { volume }),
+  /** The highest peaks, left and right, since the last call; 1 is full scale. */
+  takePeaks: () => invoke<[number, number]>("take_peaks"),
   playerState: () => invoke<{ playing: string | null }>("player_state"),
   /** Where the hits start that Quantize moves, as fractions of the length. */
   hits: (sample: number) => invoke<number[]>("hits", { sample }),

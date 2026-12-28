@@ -28,6 +28,7 @@ import {
 import { dragAs, heardAs, loopTempo, quantizeOf, useProject } from "./lib/project";
 import { EXTRA_COLUMNS, parseColumns, type ExtraColumn } from "./lib/columns";
 import { useAppVersion } from "./lib/useAppVersion";
+import { useSpaceKey } from "./lib/useSpaceKey";
 import { useStored } from "./lib/useStored";
 import type { OnDrag } from "./lib/useFileDrag";
 import { useTempoChoices } from "./lib/useTempoChoices";
@@ -36,7 +37,7 @@ import FilterMenu from "./components/FilterMenu";
 import { ActiveFilters, CategoryChips } from "./components/FilterBar";
 import Icon from "./components/Icon";
 import SampleList from "./components/SampleList";
-import Waveform, { type Playback } from "./components/Waveform";
+import Waveform, { headAt, type Playback } from "./components/Waveform";
 import ProjectControls, { SampleChange } from "./components/ProjectControls";
 import SimilarPanel from "./components/SimilarPanel";
 import ProgressBar from "./components/ProgressBar";
@@ -514,6 +515,20 @@ export default function App() {
     api.stop().catch(() => {});
   }, []);
 
+  /** Pauses what plays, or plays the shown sample from where it was paused. */
+  const playPause = useCallback(() => {
+    if (!playingRow) {
+      if (current) play(current, playback?.sampleId === current.sampleId ? playback.start : 0);
+      return;
+    }
+    const head = playback ? headAt(playback, playingRow.duration) : 0;
+    // It has ended, which the app has not heard about yet.
+    if (head >= 1) return play(playingRow);
+    stop();
+    setPlayback({ sampleId: playingRow.sampleId, start: head, at: performance.now(), speed: 0 });
+  }, [playingRow, playback, current, play, stop]);
+  useSpaceKey(playPause);
+
   // Another tempo, mode or Loop applies to what is playing, without a restart.
   useEffect(() => {
     if (!playingRow) return;
@@ -936,7 +951,7 @@ export default function App() {
           playing={playingId !== null && playingId === currentId}
           playback={playback !== null && playback.sampleId === currentId ? playback : null}
           onPlay={(_, start) => current && play(current, start)}
-          onStop={stop}
+          onPause={playPause}
           path={current && absolutePath(rootsMap, current)}
           onDrag={onDrag}
           onCorrectBpm={onCorrectBpm}

@@ -807,6 +807,68 @@ h3 {
   padding: 0;
   background: none;
 }
+.output-controls {
+  flex: none;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.mute {
+  display: grid;
+  place-items: center;
+  padding: 2px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+}
+.mute[aria-pressed="true"] {
+  color: var(--danger);
+}
+.volume {
+  width: 90px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.level {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.level-bars {
+  display: grid;
+  gap: 2px;
+}
+.level-bar {
+  width: 90px;
+  height: 5px;
+  border-radius: 2px;
+  background: var(--meter);
+  overflow: hidden;
+}
+.level-cover {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transform: scaleX(0);
+  transform-origin: left;
+}
+/* As wide as their longest text, so that nothing moves while it plays. */
+.level-peak,
+.loudness {
+  min-width: 58px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.loudness {
+  min-width: 76px;
+}
+.level-peak.over {
+  color: var(--danger);
+}
 .tempo-buttons {
   display: inline-flex;
   gap: 4px;
@@ -885,12 +947,13 @@ h3 {
   background: var(--on-accent);
 }
 /* The controls get a line of their own. */
-@container (max-width: 1500px) {
+@container (max-width: 1900px) {
   .player-row {
     flex-wrap: wrap;
   }
   .player-title {
-    flex-basis: calc(100% - 60px);
+    flex-basis: 0;
+    min-width: min(200px, 30%);
   }
   .player-controls {
     flex-basis: 100%;

@@ -35,7 +35,7 @@ function track() {
 describe("Waveform", () => {
   it("plays from the clicked position as a fraction of the sample", () => {
     const onPlay = vi.fn();
-    render(<Waveform sample={sample} playing={false} onPlay={onPlay} onStop={() => {}} />);
+    render(<Waveform sample={sample} playing={false} onPlay={onPlay} onPause={() => {}} />);
     fireEvent.pointerDown(track(), { button: 0, clientX: 300 });
     expect(onPlay).toHaveBeenCalledWith(7, 0.5);
     // Clicks outside the track clamp to its ends.
@@ -43,12 +43,12 @@ describe("Waveform", () => {
     expect(onPlay).toHaveBeenLastCalledWith(7, 1);
     // The play button still starts from the beginning.
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
-    expect(onPlay).toHaveBeenLastCalledWith(7);
+    expect(onPlay).toHaveBeenLastCalledWith(7, undefined);
   });
 
   it("ignores clicks when no sample is focused", () => {
     const onPlay = vi.fn();
-    render(<Waveform sample={null} playing={false} onPlay={onPlay} onStop={() => {}} />);
+    render(<Waveform sample={null} playing={false} onPlay={onPlay} onPause={() => {}} />);
     fireEvent.pointerDown(track(), { button: 0, clientX: 300 });
     expect(onPlay).not.toHaveBeenCalled();
   });
@@ -60,7 +60,7 @@ describe("Waveform", () => {
         playing={false}
         playback={{ start: 0.25, at: performance.now() }}
         onPlay={() => {}}
-        onStop={() => {}}
+        onPause={() => {}}
       />,
     );
     const head = container.querySelector(".waveform-playhead") as HTMLElement;
@@ -107,7 +107,7 @@ describe("timing grid", () => {
   });
 
   const show = (row: SampleRow | null, props = {}) => {
-    const all = { playing: false, onPlay: vi.fn(), onStop: vi.fn(), onCorrectBpm: vi.fn(), ...props };
+    const all = { playing: false, onPlay: vi.fn(), onPause: vi.fn(), onCorrectBpm: vi.fn(), ...props };
     const view = render(<Waveform sample={row} {...all} />);
     return { ...all, ...view, change: (next: SampleRow) => view.rerender(<Waveform sample={next} {...all} />) };
   };

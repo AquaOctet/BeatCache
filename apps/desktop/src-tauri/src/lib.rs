@@ -131,6 +131,8 @@ pub fn run() {
             commands::cancel_prepare,
             commands::stop,
             commands::player_state,
+            commands::set_volume,
+            commands::take_peaks,
             commands::peaks,
             commands::hits,
             commands::categories,
