@@ -60,6 +60,8 @@ about an unknown publisher. Click **More info**, then **Run anyway**.
 2. Start browsing right away. Categories and similar sounds fill in while
    BeatCache works through the folder, which can take a while for a big library.
 3. Click a sound to hear it, and drag it into your DAW when you like it.
+   **Space** pauses it and plays on. The volume in the player is for listening
+   only and changes no file.
 
 To work at your song's tempo, set **Project BPM** in the player and switch it
 on. The WAV files made this way are kept in a folder called `BeatCache Loops` in

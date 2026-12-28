@@ -43,7 +43,7 @@ describe("Waveform colours", () => {
     );
     const sample = { sampleId: 1, rootId: 1, relPath: "a.wav", name: "a.wav", duration: 60 } as SampleRow;
     render(
-      <Waveform sample={sample} playing playback={{ start: 0, at: performance.now() }} onPlay={() => {}} onStop={() => {}} />,
+      <Waveform sample={sample} playing playback={{ start: 0, at: performance.now() }} onPlay={() => {}} onPause={() => {}} />,
     );
     await vi.waitFor(() => expect(fills).toEqual(["dark --waveform-playing"]));
     const reads = read.mock.calls.length;

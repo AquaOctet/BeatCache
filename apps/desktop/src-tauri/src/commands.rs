@@ -976,6 +976,18 @@ pub async fn stop(state: AppStateRef<'_>) -> Result<(), String> {
     blocking(&state, |s| s.player.stop().map_err(err)).await
 }
 
+/// A factor in 0..1.
+#[tauri::command]
+pub fn set_volume(state: AppStateRef<'_>, volume: f32) {
+    state.player.set_volume(volume);
+}
+
+/// The highest peaks, left and right, since the last call; 1 is full scale.
+#[tauri::command]
+pub fn take_peaks(state: AppStateRef<'_>) -> [f32; 2] {
+    state.player.take_peaks()
+}
+
 #[tauri::command]
 pub async fn player_state(state: AppStateRef<'_>) -> Result<PlayerStateDto, String> {
     blocking(&state, |s| {

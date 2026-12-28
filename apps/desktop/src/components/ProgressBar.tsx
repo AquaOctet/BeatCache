@@ -69,9 +69,11 @@ export default function ProgressBar({ progress, roots, messages, onNextMessage, 
   return (
     <footer className="progress-bar" role="status" aria-live="polite">
       <div className="progress-summary">
-        <div className="meter" aria-label="Analysis progress">
-          <div className="meter-fill" style={{ width: `${pct}%` }} />
-        </div>
+        {totals.waiting > 0 && (
+          <div className="meter" aria-label="Analysis progress">
+            <div className="meter-fill" style={{ width: `${pct}%` }} />
+          </div>
+        )}
         <span>{summaryText(progress, totals)}</span>
         {totals.failed > 0 && (
           <button type="button" className="mini danger" onClick={() => setShowFailed((s) => !s)} aria-expanded={showFailed}>

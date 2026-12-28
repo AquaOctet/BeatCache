@@ -1,5 +1,5 @@
 // Waveform (R17): peaks drawn on a canvas for the focused sample, with play
-// and stop controls. Clicking the waveform plays from that point, and a
+// and pause controls. Clicking the waveform plays from that point, and a
 // playhead follows the playback. Dragging the waveform or the name takes the
 // sample into another program, as it is played. Over it lies a beat grid, or a
 // scale in seconds when the sample has no tempo.
@@ -33,6 +33,7 @@ import { useFileDrag, type OnDrag } from "../lib/useFileDrag";
 import { useStored } from "../lib/useStored";
 import BpmField from "./BpmField";
 import Icon from "./Icon";
+import OutputControls from "./OutputControls";
 
 /** What the playhead follows. */
 export interface Playback {
@@ -46,6 +47,13 @@ export interface Playback {
   repeatAt?: number;
 }
 
+/** Where the playhead is now, as a fraction of a sample of `duration` seconds. */
+export function headAt({ start, at, speed, repeatAt }: Playback, duration: number | null): number {
+  const perSecond = speed ?? (duration && duration > 0 ? 1 / duration : 0);
+  const now = start + ((performance.now() - at) / 1000) * perSecond;
+  return Math.min(1, Math.max(0, repeatAt ? now % repeatAt : now));
+}
+
 export interface WaveformProps {
   sample: SampleRow | null;
   /** False while the sample's folder is offline; its return loads the peaks
@@ -55,7 +63,7 @@ export interface WaveformProps {
   playback?: Playback | null;
   /** `start` is a fraction of the sample's length in 0..1. */
   onPlay: (sampleId: number, start?: number) => void;
-  onStop: () => void;
+  onPause: () => void;
   /** Where the sample is on disk; without it, it cannot be dragged. */
   path?: string | null;
   onDrag?: OnDrag;
@@ -152,7 +160,7 @@ export default function Waveform({
   playing,
   playback = null,
   onPlay,
-  onStop,
+  onPause,
   path = null,
   onDrag = noDrag,
   onCorrectBpm,
@@ -270,10 +278,8 @@ export default function Waveform({
     }
     head.style.display = "block";
     const place = () => {
-      const elapsed = (performance.now() - playAt) / 1000;
-      let at = playStart + elapsed * speed;
-      if (repeatAt) at %= repeatAt;
-      head.style.left = `${Math.min(1, Math.max(0, at)) * 100}%`;
+      const at = headAt({ start: playStart, at: playAt, speed, ...(repeatAt !== null && { repeatAt }) }, duration);
+      head.style.left = `${at * 100}%`;
       return at < 1 || repeatAt !== null;
     };
     place();
@@ -282,7 +288,7 @@ export default function Waveform({
       if (place()) frame = requestAnimationFrame(tick);
     });
     return () => cancelAnimationFrame(frame);
-  }, [playStart, playAt, playing, speed, repeatAt]);
+  }, [playStart, playAt, playing, speed, repeatAt, duration]);
 
   const { arm: armDrag } = useFileDrag(onDrag);
   const grab = (e: PointerEvent<HTMLElement>) => {
@@ -334,10 +340,11 @@ export default function Waveform({
           type="button"
           className="play-button"
           disabled={sample === null}
-          onClick={() => (playing ? onStop() : sample && onPlay(sample.sampleId))}
-          aria-label={playing ? "Stop" : "Play"}
+          onClick={() => (playing ? onPause() : sample && onPlay(sample.sampleId, playback?.start))}
+          aria-label={playing ? "Pause" : "Play"}
+          title={playing ? "Pause (Space)" : "Play (Space)"}
         >
-          <Icon name={playing ? "stop" : "play"} size={20} />
+          <Icon name={playing ? "pause" : "play"} size={20} />
         </button>
         <div className={`player-title${path === null ? "" : " draggable"}`} onPointerDown={grab}>
           <span className="waveform-name" title={sample ? `${sample.relPath}\nDrag it into your DAW` : ""}>
@@ -370,6 +377,7 @@ export default function Waveform({
             {note}
           </span>
         </div>
+        <OutputControls playing={playing} sampleId={sampleId} loudness={sample?.loudnessLufs ?? null} />
         <div className="player-controls">
           <span className="control-group timing-controls">
             <span className="tempo-buttons">

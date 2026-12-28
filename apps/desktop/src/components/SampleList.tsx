@@ -261,9 +261,6 @@ export default function SampleList(props: SampleListProps) {
       const base = focusedIndex >= 0 ? focusedIndex : delta > 0 ? left - 1 : left;
       const next = Math.min(rows.length - 1, Math.max(0, base + delta));
       navigate(next, e.shiftKey ? "range" : "single");
-    } else if (e.key === " ") {
-      e.preventDefault();
-      onStop();
     } else if (e.key === "Home") {
       e.preventDefault();
       navigate(0, "single");
