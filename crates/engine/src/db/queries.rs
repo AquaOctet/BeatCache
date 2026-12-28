@@ -1055,7 +1055,10 @@ impl Sounding {
             duration: r.get::<_, Option<f64>>(first)?.unwrap_or(0.0),
             is_loop: r.get::<_, Option<bool>>(first + 1)? == Some(true),
             tone: tone.and_then(|t| Tone::from_bytes(&t)),
-            common: r.get::<_, f64>(first + 3)? as f32,
+            // Versions before 0.5.0 can add samples without one.
+            common: r
+                .get::<_, Option<f64>>(first + 3)?
+                .map_or_else(typical_common, |c| c as f32),
         })
     }
 
@@ -1121,7 +1124,7 @@ pub fn similar(
         let sounding = conn.query_row(
             &format!(
                 "SELECT {SOUNDING_COLUMNS} FROM samples s \
-                 JOIN tones t ON t.sample_id = s.id WHERE s.id = ?1"
+                 LEFT JOIN tones t ON t.sample_id = s.id WHERE s.id = ?1"
             ),
             [reference.0],
             |r| Sounding::from_row(r, 0),
@@ -1130,7 +1133,7 @@ pub fn similar(
             "WITH near AS MATERIALIZED (SELECT rowid AS id, distance FROM vec_samples \
              WHERE embedding MATCH ? AND k = ? AND rowid IN ({in_scope})) \
              SELECT near.id, near.distance, {SOUNDING_COLUMNS} FROM near \
-             JOIN samples s ON s.id = near.id JOIN tones t ON t.sample_id = near.id"
+             JOIN samples s ON s.id = near.id LEFT JOIN tones t ON t.sample_id = near.id"
         );
         let mut values = vec![
             Value::Blob(vector_bytes(&query)),
@@ -1734,7 +1737,7 @@ pub fn samples_without_tone(conn: &Connection, root: RootId) -> Result<Vec<(Samp
     let mut stmt = conn.prepare(
         "SELECT s.id, MIN(p.rel_path) FROM samples s JOIN paths p ON p.sample_id = s.id \
          WHERE s.analysis_state IN ('embedded', 'categorized') \
-           AND s.id IN (SELECT sample_id FROM tones WHERE tone IS NULL) \
+           AND s.id NOT IN (SELECT sample_id FROM tones WHERE tone IS NOT NULL) \
            AND p.root_id = ?1 AND p.present = 1 \
          GROUP BY s.id ORDER BY s.id",
     )?;
@@ -1746,6 +1749,15 @@ pub fn samples_without_tone(conn: &Connection, root: RootId) -> Result<Vec<(Samp
 pub fn store_tones(conn: &mut Connection, tones: &[(SampleId, Tone)]) -> Result<()> {
     let tx = conn.transaction()?;
     for (id, tone) in tones {
+        let known = tx
+            .prepare_cached("SELECT 1 FROM tones WHERE sample_id = ?1")?
+            .exists([id.0])?;
+        if !known {
+            let Some(vector) = get_vector(&tx, *id)? else {
+                continue;
+            };
+            note_common(&tx, *id, &vector)?;
+        }
         tx.prepare_cached("UPDATE tones SET tone = ?2 WHERE sample_id = ?1")?
             .execute(params![id.0, tone.to_bytes()])?;
     }

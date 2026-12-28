@@ -1,5 +1,5 @@
--- Schema version 9: what ranks similar sounds besides the vector. Every sample
--- with a vector has a row.
+-- Schema version 9: what ranks similar sounds besides the vector. Samples with
+-- a vector have a row, unless an older version has added them since.
 CREATE TABLE IF NOT EXISTS tones (
     sample_id INTEGER PRIMARY KEY REFERENCES samples(id) ON DELETE CASCADE,
     -- How much of the vector is what all sounds have in common.

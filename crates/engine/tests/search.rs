@@ -404,6 +404,35 @@ fn similarity_prefers_the_same_tone_length_and_kind_among_equal_vectors() {
     assert_eq!(f.lib.samples_without_tone(root).unwrap(), []);
 }
 
+/// 0.4.0 opens a newer library too, and stores vectors without a row in `tones`.
+#[test]
+fn sounds_added_by_an_older_version_are_found_and_get_their_tone() {
+    let f = fixture();
+    let root = f.root("Hits");
+    let (a, b) = (f.add(root, "a.wav", "a"), f.add(root, "b.wav", "b"));
+    for id in [a, b] {
+        f.lib.store_vector(id, &unit(0, 1.0)).unwrap();
+        f.lib
+            .set_analysis_state(id, AnalysisState::Embedded, None)
+            .unwrap();
+    }
+    let db = rusqlite::Connection::open(f._tmp.path().join("appdata/library.db")).unwrap();
+    db.execute("DELETE FROM tones", []).unwrap();
+
+    let found = f.lib.similar(a, &Scope::Library, 10).unwrap().unwrap();
+    assert_eq!(found.neighbors.len(), 1);
+    let without: Vec<_> = f.lib.samples_without_tone(root).unwrap();
+    assert_eq!(without.iter().map(|s| s.0).collect::<Vec<_>>(), [a, b]);
+    let silence = Mono {
+        sample_rate: 32_000,
+        duration_secs: 0.0,
+        samples: vec![],
+    };
+    let tone = Tone::of(&silence).unwrap();
+    f.lib.store_tones(&[(a, tone), (b, tone)]).unwrap();
+    assert_eq!(f.lib.samples_without_tone(root).unwrap(), []);
+}
+
 #[test]
 fn similarity_in_a_folder_scope_returns_nothing_from_other_folders() {
     let f = fixture();
