@@ -1145,6 +1145,7 @@ fn unplugging_a_drive_while_it_is_analyzed_fails_nothing() {
     drive.unplug();
 
     // Nobody told the scanner; the pipeline runs into it by itself.
+    drive.await_state(RootState::Offline);
     drive.await_idle();
     let counts = state_counts(&drive.fx.lib);
     assert_eq!(counts.get(&AnalysisState::Failed), None, "{counts:?}");

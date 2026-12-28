@@ -1,8 +1,8 @@
 # Developing BeatCache
 
 BeatCache is a reusable Rust engine (`crates/engine`) with a Tauri 2 desktop app
-(`apps/desktop`) as its first client. It targets macOS and Linux. Windows is
-parked: the code still builds there, but nobody is testing it.
+(`apps/desktop`) as its first client. It targets macOS, Linux and Windows.
+The Windows installer is built and tested by GitHub, see below.
 
 ## Layout
 
@@ -93,7 +93,7 @@ on ours. On x86-64 it works.
 A release is checked, built and published from this Mac, without any GitLab
 pipeline. Raise the version in
 `Cargo.toml` and `tauri.conf.json`, write `docs/releases/v<version>.md`, merge
-to `main`, and then:
+to `main`, let GitHub build the Windows installer (next section), and then:
 
 ```sh
 scripts/release.sh build           # run the checks, build every installer
@@ -117,6 +117,18 @@ The macOS app is checked for a valid signature but not started, and neither are
 the AppImages, so try those by hand. Leave the checkout alone while it runs: it
 refuses to finish if the commit or the files changed. `scripts/test-release.sh`
 tests the release script itself, with stand-ins for the build tools.
+
+### Windows
+
+`.github/workflows/windows.yml` runs on the public GitHub mirror, where it costs
+nothing. It builds the installer, installs it, starts the app, takes a
+screenshot, removes it again and runs the Rust tests. It starts for every push
+to a branch named `windows-*`. Push only a copy without personal email addresses
+there, and push to GitLab first.
+
+`scripts/release.sh build` takes the installer from a successful run that had
+exactly the same files as the commit being released, and stops when there is
+none. The installer is not signed.
 
 ### Downloads and the update check
 

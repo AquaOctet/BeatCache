@@ -4,7 +4,7 @@
 #
 # The real release.sh and linux.sh run in a temporary directory that is not a
 # git repository. PATH holds only a few harmless tools and stubs for cargo,
-# pnpm, codesign, curl, docker, git, glab and uname, so no real one of those can be
+# gh, pnpm, codesign, curl, docker, git, glab and uname, so no real one of those can be
 # reached. run.sh runs with its container paths moved into the same directory. A stub fails the test run on any call it does not expect.
 #
 #   scripts/test-release.sh            runs release.sh with /bin/bash (3.2 on macOS)
@@ -75,6 +75,23 @@ case "$*" in
 esac
 EOF
 
+stub gh <<'EOF'
+case "$*" in
+"run list --repo AquaOctet/BeatCache --workflow windows.yml --status success --limit 20 "*) printf '2 newer\n1 same\n' ;;
+"api repos/AquaOctet/BeatCache/git/commits/newer --jq .tree.sha") echo another ;;
+"api repos/AquaOctet/BeatCache/git/commits/same --jq .tree.sha")
+  [ -z "${NO_WINDOWS:-}" ] || { echo another; exit; }
+  echo tree
+  ;;
+"run download 1 --repo AquaOctet/BeatCache --name windows-installer --dir "*)
+  fail_if windows-download
+  mkdir -p "${!#}"
+  echo exe >"${!#}/BeatCache_9.9.9_x64-setup.exe"
+  ;;
+*) unexpected "$@" ;;
+esac
+EOF
+
 stub docker <<'EOF'
 case "$1" in
 build) exit 0 ;;
@@ -130,6 +147,7 @@ case "$*" in
 "status --porcelain") cat "$STATE/dirty" ;;
 "fetch -q origin main --tags") ;;
 "rev-parse HEAD") cat "$STATE/head" ;;
+"rev-parse HEAD^{tree}") echo tree ;;
 "rev-parse origin/main") cat "$STATE/origin" ;;
 "ls-remote --tags origin refs/tags/v9.9.9")
   [ "${FAIL:-}" != ls-remote ] || exit 128
@@ -244,7 +262,7 @@ else
 fi
 EOF
 
-(cd "$bin" && chmod +x cargo codesign curl docker git glab pnpm shasum uname)
+(cd "$bin" && chmod +x cargo codesign curl docker gh git glab pnpm shasum uname)
 
 fresh() { # a new checkout, holding installers left over from an earlier build
   rm -rf "$work" "$state"
@@ -266,10 +284,10 @@ fresh() { # a new checkout, holding installers left over from an earlier build
   : >"$state/dirty"
 }
 
-release() { # command, with FAIL, EMPTY, NO_RPM, DURING, QUEUED, DAMAGE, VISIBILITY, LEAK and EMAIL passed through
+release() { # command, with FAIL, EMPTY, NO_RPM, NO_WINDOWS, DURING, QUEUED, DAMAGE, VISIBILITY, LEAK and EMAIL passed through
   status=0
   env -i PATH="$bin" HOME="$tmp" STATE="$state" \
-    FAIL="${FAIL:-}" EMPTY="${EMPTY:-}" NO_RPM="${NO_RPM:-}" DURING="${DURING:-}" QUEUED="${QUEUED:-}" \
+    FAIL="${FAIL:-}" EMPTY="${EMPTY:-}" NO_RPM="${NO_RPM:-}" NO_WINDOWS="${NO_WINDOWS:-}" DURING="${DURING:-}" QUEUED="${QUEUED:-}" \
     DAMAGE="${DAMAGE:-}" VISIBILITY="${VISIBILITY:-}" LEAK="${LEAK:-}" EMAIL="${EMAIL:-}" \
     "$bin/bash" "$work/scripts/release.sh" "$1" >"$state/output" 2>&1 || status=$?
   if [ -e "$state/unexpected" ]; then
@@ -308,15 +326,15 @@ release build
 check "build succeeds" succeeded
 check "records the commit" [ "$(cat "$work/dist-release/commit" 2>/dev/null)" = good ]
 check "takes the new installers" no_stale_installer
-check "lists seven installers" [ "$(wc -l <"$work/dist-release/SHA256SUMS")" -eq 7 ]
+check "lists eight installers" [ "$(wc -l <"$work/dist-release/SHA256SUMS")" -eq 8 ]
 release publish
 check "publish succeeds" succeeded
 check "pushes the tag" says "tag v9.9.9 pushed"
 page=$state/private-release.json
 check "makes the release page with the notes" \
   [ "$(jq -r '.tag_name, .name, .description' "$page")" = "$(printf 'v9.9.9\nBeatCache 9.9.9\nnotes')" ]
-check "links to the eight files in the private project" \
-  [ "$(jq '[.assets.links[] | select(.url == "https://gitlab.com/api/v4/projects/86433557/packages/generic/beatcache/9.9.9/" + .name)] | length' "$page")" = 8 ]
+check "links to the nine files in the private project" \
+  [ "$(jq '[.assets.links[] | select(.url == "https://gitlab.com/api/v4/projects/86433557/packages/generic/beatcache/9.9.9/" + .name)] | length' "$page")" = 9 ]
 check "leaves no download behind" [ ! -e "$work/dist-release/download" ]
 cp "$page" "$state/before"
 cp "$state/published" "$state/published-before"
@@ -365,7 +383,7 @@ release publish
 check "publish fails" failed
 check "nothing is uploaded or tagged" nothing_published
 
-for step in pnpm-install cargo-test tauri-build codesign linux-check \
+for step in windows-download pnpm-install cargo-test tauri-build codesign linux-check \
   linux-build-arm64 smoke-arm64 smoke-rpm-arm64 linux-build-amd64 smoke-amd64 smoke-rpm-amd64; do
   echo "$step fails"
   fresh
@@ -391,6 +409,13 @@ for arch in arm64 amd64; do
   check "no commit is recorded" not_recorded
   check "no leftover installer is taken" no_stale_installer
 done
+
+echo "GitHub built other files for Windows"
+fresh
+NO_WINDOWS=1 release build
+check "build fails" failed
+check "says why" says "no successful Windows build of these files"
+check "no commit is recorded" not_recorded
 
 echo "the build writes no .rpm"
 fresh
@@ -435,7 +460,8 @@ beatcache_9.9.9_linux_amd64.rpm
 beatcache_9.9.9_linux_arm64.AppImage
 beatcache_9.9.9_linux_arm64.deb
 beatcache_9.9.9_linux_arm64.rpm
-beatcache_9.9.9_macos_arm64.dmg"
+beatcache_9.9.9_macos_arm64.dmg
+beatcache_9.9.9_windows_amd64.exe"
 released() { [ -e "$public/release.json" ]; }
 not_released() { ! released; }
 nothing_public() { [ ! -e "$public/uploads" ] && [ ! -e "$public/README.md" ] && not_released; }

@@ -38,6 +38,7 @@ It reads WAV, AIFF, FLAC, MP3, OGG, M4A and CAF files.
 | Your system | File |
 | --- | --- |
 | Mac with Apple silicon (M1 or newer) | `macos_arm64.dmg` |
+| Windows 10 or 11 (x86-64) | `windows_amd64.exe` |
 | Ubuntu 24.04, Debian 13 or newer | `linux_amd64.deb` |
 | Fedora 43 or newer, openSUSE, Red Hat 10 | `linux_amd64.rpm` |
 | Other recent Linux | `linux_amd64.AppImage`, runs without installing |
@@ -49,6 +50,9 @@ install commands.
 **First start on a Mac:** macOS blocks the app, because it is not notarized by
 Apple. Open it once, then go to System Settings, Privacy & Security, and choose
 **Open Anyway**.
+
+**First start on Windows:** the installer is not signed, so Windows may warn
+about an unknown publisher. Click **More info**, then **Run anyway**.
 
 ## First steps
 
@@ -69,7 +73,9 @@ them.
   BPM can come out at half or double the real one. You can correct both.
 - **Linux is less tested than the Mac.** It has been tried in containers, not
   yet on a real desktop with a DAW.
-- **No Windows and no Intel Macs** for now.
+- **Windows is new.** Each version is installed, started and tested on a Windows
+  server, but dragging into a DAW has not been tried on a real PC yet.
+- **No Intel Macs** for now.
 - **Some files cannot be read**, for example damaged ones. They are marked as
   failed, and the rest carries on.
 - **It checks for updates** by asking GitLab for the newest version, at most

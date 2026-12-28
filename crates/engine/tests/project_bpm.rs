@@ -511,12 +511,15 @@ fn only_the_latest_request_is_heard() {
     let (player, probe) = null_player();
     let slow = |project: f64| {
         let (player, path) = (player.clone(), path.clone());
+        let (started, running) = std::sync::mpsc::channel();
         let done = std::thread::spawn(move || {
+            started.send(()).unwrap();
             player
                 .play_as(&path, 0.5, heard(130.0, project, true))
                 .unwrap()
         });
-        std::thread::sleep(Duration::from_millis(5));
+        running.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
         done
     };
     // A tempo typed quickly; the last one is changed while it is rendered.
