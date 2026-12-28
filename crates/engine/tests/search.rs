@@ -6,6 +6,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use engine::analyze::tone::Tone;
+use engine::analyze::Mono;
 use engine::db::{
     AnalysisState, Descriptors, Library, Observation, ObserveOutcome, RootId, RootState, SampleId,
     VECTOR_DIM,
@@ -343,6 +345,95 @@ fn similarity_library_wide_ranks_the_near_duplicate_first_and_skips_the_referenc
 }
 
 #[test]
+fn similarity_prefers_the_same_tone_length_and_kind_among_equal_vectors() {
+    let f = fixture();
+    let root = f.root("Hits");
+    // A buzz with many overtones, or a hiss.
+    let tone = |hz: f32| {
+        let mut noise = 1u32;
+        let samples = (0..16_000).map(|i| {
+            let t = i as f32 / 32_000.0;
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let wave = if hz > 1000.0 {
+                noise as f32 / u32::MAX as f32 - 0.5
+            } else {
+                (t * hz).fract() - 0.5
+            };
+            (-t / 0.1).exp() * wave
+        });
+        Tone::of(&Mono {
+            sample_rate: 32_000,
+            duration_secs: 0.5,
+            samples: samples.collect(),
+        })
+        .unwrap()
+    };
+    let add = |name: &str, hz: Option<f32>, seconds: f64, is_loop: bool| {
+        let id = f.add(root, name, name);
+        f.lib.store_vector(id, &unit(0, 1.0)).unwrap();
+        let descriptors = Descriptors {
+            is_loop: Some(is_loop),
+            ..Default::default()
+        };
+        f.lib
+            .set_descriptors(id, Some(seconds), &descriptors)
+            .unwrap();
+        if let Some(hz) = hz {
+            f.lib.store_tones(&[(id, tone(hz))]).unwrap();
+        }
+        id
+    };
+    // The best match comes last, so that the order of adding does not decide.
+    let bright = add("bright.wav", Some(5000.0), 0.5, false);
+    let not_known = add("old.wav", None, 0.5, false);
+    let a_loop = add("loop.wav", Some(200.0), 1.0, true);
+    let long = add("long.wav", Some(200.0), 4.0, false);
+    let same = add("same.wav", Some(205.0), 0.5, false);
+    let reference = add("ref.wav", Some(200.0), 0.5, false);
+
+    let found = f.lib.similar(reference, &Scope::Library, 10).unwrap();
+    let neighbors = found.unwrap().neighbors;
+    let order: Vec<_> = neighbors.iter().map(|n| n.sample_id).collect();
+    assert_eq!(order[..3], [same, long, a_loop]);
+    assert!(order[3..].contains(&bright) && order[3..].contains(&not_known));
+    assert!(neighbors[0].distance < 0.05, "{:?}", neighbors[0]);
+
+    // A tone needs a vector.
+    let bare = f.add(root, "bare.wav", "bare");
+    f.lib.store_tones(&[(bare, tone(200.0))]).unwrap();
+    assert_eq!(f.lib.samples_without_tone(root).unwrap(), []);
+}
+
+/// 0.4.0 opens a newer library too, and stores vectors without a row in `tones`.
+#[test]
+fn sounds_added_by_an_older_version_are_found_and_get_their_tone() {
+    let f = fixture();
+    let root = f.root("Hits");
+    let (a, b) = (f.add(root, "a.wav", "a"), f.add(root, "b.wav", "b"));
+    for id in [a, b] {
+        f.lib.store_vector(id, &unit(0, 1.0)).unwrap();
+        f.lib
+            .set_analysis_state(id, AnalysisState::Embedded, None)
+            .unwrap();
+    }
+    let db = rusqlite::Connection::open(f._tmp.path().join("appdata/library.db")).unwrap();
+    db.execute("DELETE FROM tones", []).unwrap();
+
+    let found = f.lib.similar(a, &Scope::Library, 10).unwrap().unwrap();
+    assert_eq!(found.neighbors.len(), 1);
+    let without: Vec<_> = f.lib.samples_without_tone(root).unwrap();
+    assert_eq!(without.iter().map(|s| s.0).collect::<Vec<_>>(), [a, b]);
+    let silence = Mono {
+        sample_rate: 32_000,
+        duration_secs: 0.0,
+        samples: vec![],
+    };
+    let tone = Tone::of(&silence).unwrap();
+    f.lib.store_tones(&[(a, tone), (b, tone)]).unwrap();
+    assert_eq!(f.lib.samples_without_tone(root).unwrap(), []);
+}
+
+#[test]
 fn similarity_in_a_folder_scope_returns_nothing_from_other_folders() {
     let f = fixture();
     let root = f.root("Packs");
@@ -664,6 +755,9 @@ fn twenty_thousand_rows_answer_under_fifty_milliseconds() {
             let mut vec = tx
                 .prepare("INSERT INTO vec_samples (rowid, embedding) VALUES (?1, ?2)")
                 .unwrap();
+            let mut tone = tx
+                .prepare("INSERT INTO tones (sample_id, common, tone) VALUES (?1, ?2, ?3)")
+                .unwrap();
             for i in 0..N {
                 let r = rng();
                 let category = categories[(r % 8) as usize];
@@ -700,6 +794,9 @@ fn twenty_thousand_rows_answer_under_fifty_milliseconds() {
                     })
                     .collect();
                 vec.execute(rusqlite::params![id, bytes]).unwrap();
+                let bytes: Vec<u8> = (0..32).flat_map(|_| rng().to_le_bytes()).collect();
+                tone.execute(rusqlite::params![i as i64 + 1, 0.1, bytes])
+                    .unwrap();
             }
         }
         tx.commit().unwrap();

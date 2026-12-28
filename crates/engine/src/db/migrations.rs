@@ -23,6 +23,7 @@ const MIGRATIONS: &[Step] = &[
     Run(queries::discard_unusable_vectors),           // v0.1.0 could store NaN vectors
     Sql(include_str!("schema_v7_corrected_bpm.sql")), // the owner's tempo
     Sql(include_str!("schema_v8_retry_decode_failures.sql")), // re-list fixed decode failures
+    Run(queries::add_tones),                          // finer ranking of similar sounds
 ];
 
 /// The schema version this build of the engine expects.

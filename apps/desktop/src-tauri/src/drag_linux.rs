@@ -17,9 +17,21 @@ use gtk::{
     prelude::*,
 };
 
+thread_local! {
+    /// The signal handlers of the last drag, unless it has ended.
+    static HANDLERS: RefCell<Vec<glib::SignalHandlerId>> = const { RefCell::new(Vec::new()) };
+}
+
+fn disconnect_handlers(window: &gtk::ApplicationWindow) {
+    for id in HANDLERS.take() {
+        window.disconnect(id);
+    }
+}
+
 /// Starts a copy drag of `files` from `window`; the mouse button must be held.
-/// `on_end` is called once, after the target has read the data or the drag
-/// was cancelled, with `Dropped` or `Cancel` and the pointer position.
+/// `on_end` is called after the target has read the data or the drag was
+/// cancelled, with `Dropped` or `Cancel` and the pointer position. On Wayland
+/// it may never be called after a drop on an X11 program.
 pub fn start(
     window: &gtk::ApplicationWindow,
     files: &[PathBuf],
@@ -32,11 +44,12 @@ pub fn start(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
 
+    disconnect_handlers(window);
     let targets = gtk::TargetList::new(&[]);
     targets.add_uri_targets(0);
 
     let failed = Rc::new(Cell::new(false));
-    let handlers = Rc::new(RefCell::new(Vec::new()));
+    let released = Rc::new(Cell::new(false));
     let icon = pixbuf(icon);
     let mut ids = vec![
         // Before GTK looks for an icon of its own, which it reads from the
@@ -56,28 +69,34 @@ pub fn start(
     ];
     // `drag-end` comes last in every case, so only it cleans up.
     ids.push(window.connect_drag_end({
-        let handlers = Rc::clone(&handlers);
+        let released = Rc::clone(&released);
         move |window, _| {
-            for id in handlers.take() {
-                window.disconnect(id);
+            disconnect_handlers(window);
+            if !released.replace(true) {
+                release_button(window.upcast_ref());
             }
-            release_button(window.upcast_ref());
             let (x, y) = pointer(window).unwrap_or_default();
             let result = if failed.get() { "Cancel" } else { "Dropped" };
             on_end(result.to_string(), x, y);
         }
     }));
-    handlers.replace(ids);
+    HANDLERS.set(ids);
 
     let button = gdk::ffi::GDK_BUTTON_PRIMARY;
     let context =
         window.drag_begin_with_coordinates(&targets, gdk::DragAction::COPY, button, None, -1, -1);
-    if context.is_none() {
-        for id in handlers.take() {
-            window.disconnect(id);
-        }
+    let Some(context) = context else {
+        disconnect_handlers(window);
         return Err("GTK did not start the drag".into());
-    }
+    };
+    // Not only when the drag ends: GTK does not hear of that when a Wayland
+    // window's files are dropped on an X11 program, as most DAWs are.
+    let window = window.downgrade();
+    context.connect_drop_performed(move |_, _| {
+        if let Some(window) = window.upgrade().filter(|_| !released.replace(true)) {
+            release_button(window.upcast_ref());
+        }
+    });
     Ok(())
 }
 

@@ -634,6 +634,7 @@ impl Library {
 
 // ---- search (U9) ----------------------------------------------------------
 
+use crate::analyze::tone::Tone;
 use crate::search::{Filter, FolderNode, Page, Scope, SimilarResult, Sort};
 
 impl Library {
@@ -651,9 +652,9 @@ impl Library {
         self.read(|c| queries::search(c, scope, filter, sort, offset, limit))
     }
 
-    /// The `k` samples in `scope` nearest to `reference`'s vector, nearest
-    /// first, excluding the reference, missing samples, and samples with no
-    /// copy in an available root; identical files
+    /// The `k` samples in `scope` that sound most like `reference`, by vector,
+    /// tone and length, nearest first, excluding the reference, missing
+    /// samples, and samples with no copy in an available root; identical files
     /// share one sample row and so appear once. `None` when the reference
     /// has no vector (or does not exist).
     pub fn similar(
@@ -852,6 +853,17 @@ impl Library {
     /// Stores loudness for samples that have none, leaving the rest alone.
     pub fn fill_loudness(&self, measured: &[(SampleId, f64)]) -> Result<()> {
         self.with(|c| queries::fill_loudness(c, measured))
+    }
+
+    /// Embedded samples of `root` without a tone, each with its relative path:
+    /// versions before 0.5.0 did not store any.
+    pub fn samples_without_tone(&self, root: RootId) -> Result<Vec<(SampleId, String)>> {
+        self.read(|c| queries::samples_without_tone(c, root))
+    }
+
+    /// Stores tones, each for a sample that has a vector; others are skipped.
+    pub fn store_tones(&self, tones: &[(SampleId, Tone)]) -> Result<()> {
+        self.with(|c| queries::store_tones(c, tones))
     }
 
     /// Marks a sample failed unless it left the states with analysis ahead,

@@ -1,7 +1,8 @@
 // Similar sounds (R14, AE10): ranked neighbors of the reference within the
 // current folder scope or the whole library. Previewing a neighbor keeps the
-// reference and its ranking (F3). When the reference has no vector yet the query is unavailable and "analyze now" moves it to the
-// front of the queue.
+// reference and its ranking (F3). Sounds that are not close are left out. When
+// the reference has no vector yet the query is unavailable and "analyze now"
+// moves it to the front of the queue.
 
 import { useEffect, useState } from "react";
 import { api, type Root, type SampleDetail, type SampleRow, type Scope, type SimilarResult } from "../lib/api";
@@ -167,7 +168,7 @@ export default function SimilarPanel({
             </div>
           )}
           {result.neighbors.length === 0 ? (
-            <div className="empty">No other analyzed samples in this scope.</div>
+            <div className="empty">Nothing here sounds close to it.</div>
           ) : (
             <ul className="similar-list">
               {result.neighbors.map(({ row }) => {

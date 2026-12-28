@@ -20,6 +20,7 @@ pub mod pipeline; // U8
 pub mod queue; // U8
 pub mod seed_labels; // U7
 pub mod taxonomy; // U7
+pub mod tone;
 pub mod train; // U7
 
 use std::path::PathBuf;

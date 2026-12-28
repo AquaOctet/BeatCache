@@ -14,6 +14,7 @@ const PATHS = {
     </>
   ),
   loop: <path d="M3 8.5V7a2.5 2.5 0 0 1 2.5-2.5H12M10 2.5l2 2-2 2M13 7.5V9a2.5 2.5 0 0 1-2.5 2.5H4M6 13.5l-2-2 2-2" />,
+  grip: <path d="M6 4h.01M10 4h.01M6 8h.01M10 8h.01M6 12h.01M10 12h.01" strokeWidth="2" />,
   close: <path d="m4.5 4.5 7 7m0-7-7 7" />,
   plus: <path d="M8 3v10M3 8h10" />,
   right: <path d="m6 4 4 4-4 4" />,

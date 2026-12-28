@@ -261,6 +261,24 @@ describe("changing the listing (DESKTOP-04)", () => {
     expect(callsOf("play").at(-1)).toEqual({ sample: 2, start: 0.5 });
   });
 
+  it("drags the sample out of the player, whatever is selected in the list", async () => {
+    listing = [sample(1, "Drums/a.wav"), sample(2, "Synths/b.wav")];
+    render(<App />);
+    dragOut(screen.getByTestId("waveform-track"));
+    release();
+    click(await row("Synths/b.wav"));
+    fireEvent.click(await screen.findByText("Drums"));
+    await waitFor(() => expect(within(list()).queryByTitle("Synths/b.wav")).toBeNull());
+    const track = screen.getByTestId("waveform-track");
+    dragOut(track);
+    await waitFor(() => expect(drags()).toEqual([["/lib/Synths/b.wav"]]));
+    release();
+    // A click without travel only plays.
+    click(track);
+    dragOut(document.querySelector(".waveform-name") as HTMLElement);
+    await waitFor(() => expect(drags()).toEqual([["/lib/Synths/b.wav"], ["/lib/Synths/b.wav"]]));
+  });
+
   it("does not drag files selected in another folder", async () => {
     listing = [sample(1, "Drums/a.wav"), sample(2, "Drums/c.wav"), sample(3, "Synths/b.wav")];
     render(<App />);
@@ -1459,6 +1477,11 @@ describe("loops at the project's tempo", () => {
     dragOut(await row("a.wav"));
     await waitFor(() => expect(drags()).toHaveLength(1));
     expect(callsOf("start_drag")[0]).toMatchObject({ project: { bpm: 100, mode: "stretch" } });
+    release();
+    // The player hands over what it plays, too.
+    dragOut(screen.getByTestId("waveform-track"));
+    await waitFor(() => expect(drags()).toHaveLength(2));
+    expect(callsOf("start_drag")[1]).toMatchObject({ paths: ["/lib/a.wav"], project: { bpm: 100, mode: "stretch" } });
     expect(kept.get("project.mode")).toBe("stretch");
   });
 
